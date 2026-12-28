@@ -1,0 +1,71 @@
+# Database, service and a small local page. No port is open to the outside: the database has a socket file only, the page listens on 127.0.0.1.
+# Started by docker/dtao.sh with the settings of .env; the steps are in INSTALL.md.
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust          # only so that the image asks for no password; who may sign in is in docker/pg_hba.conf
+      POSTGRES_INITDB_ARGS: "--data-checksums --encoding=UTF8 --locale=C"
+    command: ["postgres", "-c", "listen_addresses=", "-c", "hba_file=/etc/dtao/pg_hba.conf", "-c", "wal_level=replica", "-c", "max_connections=20", "-c", "shared_buffers=1GB", "-c", "maintenance_work_mem=512MB",
+              "-c", "work_mem=32MB", "-c", "max_wal_size=4GB", "-c", "wal_compression=on", "-c", "checkpoint_timeout=15min", "-c", "random_page_cost=1.1"]
+    shm_size: 512mb
+    network_mode: "none"
+    cpus: ${DTAO_DB_CPUS:-2}
+    mem_limit: ${DTAO_DB_MEMORY:-5g}
+    memswap_limit: ${DTAO_DB_MEMORY:-5g}        # the same number = no swap on top
+    security_opt: ["no-new-privileges:true"]
+    logging: { options: { max-size: 20m, max-file: "5" } }
+    volumes:
+      - db:/var/lib/postgresql/data
+      - socket:/var/run/postgresql
+      - ./docker/init-db.sh:/docker-entrypoint-initdb.d/10-dtao.sh:ro
+      - ./docker/pg_hba.conf:/etc/dtao/pg_hba.conf:ro
+      - ./src/dtao_live/deploy/roles.sql:/roles.sql:ro
+    healthcheck:
+      test: ["CMD", "psql", "-U", "dtao_writer", "-d", "dtao", "-Atqc", "SELECT 1"]
+      interval: 10s
+      start_period: 600s                        # a slow disk needs its time for the first start
+
+  app:
+    build: .
+    image: ${COMPOSE_PROJECT_NAME:-dtao-live}-app
+    restart: unless-stopped
+    group_add: ["${DTAO_GID:-0}"]                # the group that may read config/ (docker/dtao.sh)
+    extra_hosts: ["host.docker.internal:host-gateway"]      # a node on this same machine: ws://host.docker.internal:9944
+    cpus: ${DTAO_APP_CPUS:-3}
+    mem_limit: ${DTAO_APP_MEMORY:-6g}
+    memswap_limit: ${DTAO_APP_MEMORY:-6g}
+    init: true                                  # so that a stop reaches every command, also one that does not wait for it
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: { options: { max-size: 20m, max-file: "5" } }
+    depends_on:
+      db: { condition: service_healthy }
+    command: ["python", "-u", "/app/docker/run_service.py"]
+    stop_grace_period: 5m                       # a stop waits for the pass that is running; killed earlier it loses nothing
+    volumes:
+      - socket:/var/run/postgresql
+      - data:/data
+      - ./config:/config:ro
+
+  web:
+    build: .
+    image: ${COMPOSE_PROJECT_NAME:-dtao-live}-app
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 256m
+    memswap_limit: 256m
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: { options: { max-size: 20m, max-file: "5" } }
+    command: ["python", "/app/viewer/serve.py", "/data/out", "8080", "/data/status"]
+    ports: ["127.0.0.1:${DTAO_PORT:-8080}:8080"]
+    volumes:
+      - data:/data:ro
+
+volumes:
+  db:
+  socket:
+  data:

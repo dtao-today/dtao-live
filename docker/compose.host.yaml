@@ -1,0 +1,5 @@
+# added by docker/dtao.sh when DTAO_HOST_NETWORK=1: the service shares the network of the machine, so that it reaches a node that listens on 127.0.0.1 only. It opens no port
+services:
+  app:
+    network_mode: host
+    extra_hosts: !reset []

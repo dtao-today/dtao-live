@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Alignment scores, local copy</title>
+<style>
+:root{color-scheme:light dark}
+body{font:15px/1.45 system-ui,sans-serif;margin:1.5rem auto;max-width:72rem;padding:0 1rem}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+.wide{overflow-x:auto}
+th,td{padding:.35rem .6rem;text-align:right;border-bottom:1px solid #8884;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th button{all:unset;cursor:pointer;font-weight:600}
+th button:focus-visible{outline:2px solid}
+select{font:inherit}
+#one{margin:1.5rem 0}
+#one td{text-align:left;white-space:normal;overflow-wrap:anywhere}
+.none{opacity:.6}
+#short{border:2px solid;padding:.6rem;font-weight:600}
+</style>
+<h1>Alignment scores of subnet owners</h1>
+<p id="short" role="note" hidden></p>
+<p id="head">Reading live.json ...</p>
+<p><a href="/status/">Status of the service</a></p>
+<p><label>View <select id="view"><option value="L">30 days, with linked wallets<option value="K">30 days, owner keys only<option value="L180">180 days, with linked wallets<option value="K180">180 days, owner keys only</select></label></p>
+<div class="wide"><table><thead><tr id="cols"></tr></thead><tbody id="rows"></tbody></table></div>
+<div id="one" aria-live="polite"></div>
+<script>
+// every text is put in as text, never as HTML: the files are data
+const KEY = {L: "30", K: "30k", L180: "180", K180: "180k"}, FILE = {L: "L30", K: "K30", L180: "L180", K180: "K180"};
+const COLS = [["Subnet", (n) => +n], ["Score", (n, s, v) => v && v.al[0]], ["Owner alpha lock", (n, s) => s && s[3]], ["Rug risk", (n, s) => s && s[2]], ["Owner cut lock", (n, s) => s && s[5]], ["Owner flow", (n, s) => s && s[1]], ["Price, TAO", (n, s, v, x) => x.price], ["Market cap, TAO", (n, s, v, x) => x.mcap]];
+let doc, by = 1, down = true;
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, more) => Object.assign(document.createElement(tag), {textContent: text ?? ""}, more || {});
+const cell = (v, k) => v && v[k] ? v[k][0] : "no value";
+function draw() {
+  const view = $("view").value;
+  $("cols").replaceChildren(...COLS.map(([name], i) => { const th = el("th"); th.append(el("button", name, {onclick: () => { down = by === i ? !down : true; by = i; draw(); }})); th.ariaSort = by === i ? (down ? "descending" : "ascending") : "none"; return th; }));
+  const rows = Object.entries(doc.subnets).map(([n, x]) => { const s = (x.show.s || {})[KEY[view]], v = (x.show.v || {})[view]; return {n, x, v, key: COLS[by][1](n, s, v, x)}; });
+  rows.sort((a, b) => (a.key == null) - (b.key == null) || (down ? b.key - a.key : a.key - b.key) || a.n - b.n);
+  $("rows").replaceChildren(...rows.map(({n, x, v}) => {
+    const tr = el("tr"), first = el("td");
+    first.append(el("a", "SN" + n, {href: "#sn" + n}));
+    tr.append(first, el("td", v && v.al[0] != null ? v.al[0] : "none"), el("td", cell(v, "lk")), el("td", cell(v, "rug")), el("td", cell(v, "ct")), el("td", cell(v, "bf")), el("td", x.show.pr), el("td", x.show.mc));
+    return tr;
+  }));
+}
+async function one() {
+  const n = (location.hash.match(/^#sn(\d+)$/) || [])[1], box = $("one");
+  box.replaceChildren();
+  if (!n) return;
+  box.append(el("h2", "SN" + n));
+  const r = await fetch("sn/" + n + ".json");
+  if (!r.ok) return box.append(el("p", "No file for this subnet yet (publish_details = true writes them)."));
+  const d = await r.json(), v = d.views[FILE[$("view").value]];
+  if (!v) return box.append(el("p", "No score at this block."));
+  box.append(el("p", "Block " + d.block + ". Score: " + (v.grade ?? "none, " + v.why)));
+  for (const [k, name] of [["lock", "Owner alpha lock"], ["rug", "Rug risk"], ["cut", "Owner cut lock"], ["flow", "Owner flow"], ["core_flow", "Core flow"]]) {
+    const c = v[k], t = el("table");
+    if (!c) continue;
+    box.append(el("h3", name + ": " + (c.value == null ? "not known" : (+c.value).toFixed(2)) + (c.grade == null ? "" : ", grade " + c.grade)));
+    for (const row of c.rows || []) { const tr = el("tr"); tr.append(...Object.entries(row).map(([a, b]) => el("td", a + ": " + (b !== null && typeof b === "object" ? JSON.stringify(b) : b)))); t.append(tr); }
+    box.append(t);
+  }
+}
+async function load() {
+  const r = await fetch("live.json");
+  if (!r.ok) { $("head").textContent = "There is no live.json yet: the service writes it after its first score block."; return; }
+  doc = await r.json();
+  $("head").textContent = "Block " + doc.block + ", " + doc.time + ", rules " + doc.rules + ". Made on this machine.";
+  $("short").hidden = !doc.short_test;
+  $("short").textContent = doc.short_test ? doc.short_test.text + "." : "";
+  draw();
+}
+$("view").onchange = () => { draw(); one(); };
+addEventListener("hashchange", one);
+load().then(one);
+setInterval(load, 60000);
+</script>
+</html>

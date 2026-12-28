@@ -1,0 +1,48 @@
+# Settings of dtao-live. No secret stands in this file: names that end in _file are file names in secrets_dir.
+# Every setting that is not here has its default and its range in src/dtao_live/settings.py. After a change: restart the service.
+
+dsn = "dbname=dtao user=dtao_writer host=/var/run/postgresql port=5432"      # the database is reached through its socket file only
+secrets_dir = "/config/secrets"
+
+# ---- folders
+data_dir = "/data/work"
+publish_dir = "/data/out"             # live.json, prices.json and sn/<netuid>.json are written here
+status_dir = "/data/status"           # status.html and status.json
+watch_dir = ""                        # only for the watcher (watch.py), which needs systemd
+backup_dir = ""                       # you make no backups: what is lost can be fetched again
+disk_warn_gb = 20
+disk_stop_gb = 10
+
+# ---- how many requests a second, all nodes together. A public node takes about 5 to 10. With your own node: 0 = no limit
+calls_s = 5.0
+catchup_procs = 0
+read_connections = 2
+
+# ---- what is written. "dry" uploads nothing, whatever the switches say
+publish_mode = "dry"
+publish_details = true                # one file per subnet beside live.json
+
+# ---- off unless you fill them in
+telegram_token_file = ""              # a file in secrets_dir with the token of your own bot, and:
+telegram_chat = ""
+deadman_url_file = ""                 # a file with a check-in address
+usd_price = false                     # the price of TAO in dollars, from TaoMarketCap; with your own free CoinGecko key in the file usd_key_file names it is compared
+sqd_url = "https://portal.sqd.dev/datasets/bittensor/stream"      # a second opinion on the events, and the source of the bootstrap. "" = off
+
+# ---- chain nodes, in order of preference; the first good one is used (these blocks stay at the end of the file).
+# keep_blocks: so many blocks of old state the node has; 0 = all (an archive node). external = true: a node of somebody else, asked as little as possible.
+# 1. your own node, when you have one:
+# [[endpoints]]
+# name = "own"
+# url = "ws://127.0.0.1:9944"
+# keep_blocks = 250
+# 2. an archive node. The bootstrap and old questions need one
+[[endpoints]]
+name = "archive"
+url = "wss://archive.chain.opentensor.ai:443"
+external = true
+# 3. a second node of another operator is worth it: every day random blocks are compared, and the first 600 blocks after a chain upgrade
+# [[endpoints]]
+# name = "second"
+# url_file = "second_node_url"       # one line, wss://..., when the address has a key in it
+# external = true

@@ -1,0 +1,9 @@
+# What the service needs. requirements.lock (exact versions, wheels only, sha256 of every wheel) is made from this list with network access.
+async-substrate-interface==2.2.1
+aiosqlite==0.22.1
+cyscale==0.8.0
+websockets
+xxhash==4.0.1
+psycopg[binary]>=3.2,<4
+# only for the database tests the installer runs
+pytest

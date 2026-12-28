@@ -1,0 +1,7 @@
+dTao Today (dtao.today)
+Copyright 2026 the dTao Today authors
+
+This product includes the software behind the scores of https://dtao.today, licensed under the Apache License, Version 2.0 (see LICENSE).
+The names "dtao.today" and "dTao Today" and the design of the site are not covered by that licence (see section 6 of the licence for names).
+
+The labels in src/dtao_live/exchanges.json whose source is api.taomarketcap.com come from the public API of TaoMarketCap. They are not covered by this licence.

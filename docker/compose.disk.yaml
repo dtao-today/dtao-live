@@ -1,0 +1,7 @@
+# added by docker/dtao.sh when DTAO_DISK_DEVICE is set
+services:
+  db: &limits
+    blkio_config:
+      device_read_bps: [{ path: "${DTAO_DISK_DEVICE}", rate: "${DTAO_DISK_READ:-200mb}" }]
+      device_write_bps: [{ path: "${DTAO_DISK_DEVICE}", rate: "${DTAO_DISK_WRITE:-100mb}" }]
+  app: *limits

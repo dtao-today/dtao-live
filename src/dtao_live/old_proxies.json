@@ -1,0 +1,234 @@
+[
+ {
+  "netuid": 3,
+  "reg_block": 4165565,
+  "wallets": [
+   "5FWC4VAXPpvNPtzRuMbPt8QpDwV8SNLy2i2wtoMG8Bzespan"
+  ]
+ },
+ {
+  "netuid": 5,
+  "reg_block": 2491604,
+  "wallets": [
+   "5CaQbXLy1f3QHqGdguLfq4ThExZAxopsAn7zgef529jdtfzj",
+   "5EMHSM9nkpS5CQ2yaayXQuYCHmc7A8ZrW2FSFRjcowKtxt4x"
+  ]
+ },
+ {
+  "netuid": 14,
+  "reg_block": 4848444,
+  "wallets": [
+   "5HNiGzJf7LFPqQNQUTGcLE6qiY7BCv2F8gtio29iiKE92kVF"
+  ]
+ },
+ {
+  "netuid": 16,
+  "reg_block": 9392863,
+  "wallets": [
+   "5HBpGoWpCX8zLuKyX96KXR1BfDttKMF58WTnDoXUCSGE4oPq"
+  ]
+ },
+ {
+  "netuid": 21,
+  "reg_block": 3156578,
+  "wallets": [
+   "5DF7en7MP2LHoBiVAeXx9tBS9V8LmyVL15S4BKJkWMUTGVsB"
+  ]
+ },
+ {
+  "netuid": 27,
+  "reg_block": 1727132,
+  "wallets": [
+   "5GHJ6XwsJ7TmV2ucWP5BgQkCepGExwtCGoiUi18aTXp1wrfu"
+  ]
+ },
+ {
+  "netuid": 30,
+  "reg_block": 3250216,
+  "wallets": [
+   "5CSbXMdyg5LndmPPeHvDHXL56eBb1UhJbqFJ6qaBeJ4JsqUz"
+  ]
+ },
+ {
+  "netuid": 34,
+  "reg_block": 3493948,
+  "wallets": [
+   "5Gggop5VZu8sGJKjRScaQG9ihQwJJsuscAb9YvCRHwKx2c3U"
+  ]
+ },
+ {
+  "netuid": 45,
+  "reg_block": 3633154,
+  "wallets": [
+   "5CcJLSXy67cGfBuommFMhWeN9A5a6KhHrSs7dSRPyJA6zvia"
+  ]
+ },
+ {
+  "netuid": 50,
+  "reg_block": 4763204,
+  "wallets": [
+   "5Cw3pwbA671z2VwmTLRputKKcGSddLci2yDuQW1QEJbvGzvD"
+  ]
+ },
+ {
+  "netuid": 53,
+  "reg_block": 4203869,
+  "wallets": [
+   "5EZXuXueHUy3AmXpKsoeaa84m5n4tF57Pw9SdjoYNRq3yUAY"
+  ]
+ },
+ {
+  "netuid": 55,
+  "reg_block": 4703386,
+  "wallets": [
+   "5DPuXmdPrsngnyHyhpnDSefYtZSPuFSfcqatgHzMbU8RvjuQ"
+  ]
+ },
+ {
+  "netuid": 61,
+  "reg_block": 4457976,
+  "wallets": [
+   "5CG2YooRKYZY29KTzG94Vt6ZLhxHfUjQN1XiPb4v8bsjPGpf"
+  ]
+ },
+ {
+  "netuid": 62,
+  "reg_block": 4474225,
+  "wallets": [
+   "5HmTqMBsgTGA9Cb4R4deG8wkvMhsKZb1SdjCwTMfz7R2w95U"
+  ]
+ },
+ {
+  "netuid": 64,
+  "reg_block": 4531295,
+  "wallets": [
+   "5EvYE2R9HhPpCk9M2hGgAy9HJ3seergi2cc14hqVkh3aeUy1",
+   "5FWBpMybWAYi2Sr2prk8vx4Ce9WhqmtTSZDLFhmxMG8zj9Lt"
+  ]
+ },
+ {
+  "netuid": 65,
+  "reg_block": 4950813,
+  "wallets": [
+   "5CQMcKULMvYT8Xw4qXfXbLFRE2Gn5HK1oEun6DZoqcjeTdpr",
+   "5GifwJVUN1QkdpGAGnFzQN69whkqQeZvbP7RxcuxuNNDz7Ng"
+  ]
+ },
+ {
+  "netuid": 69,
+  "reg_block": 8138182,
+  "wallets": [
+   "5C7ubFLMRfxsWWXeq144FRMkHMhPpgoSAnjexGeJwNcozMwG",
+   "5Ff9EL8VbAWmv5dZYEwzu6CL2bwPpaeCu7rrDophBHQPgT4A"
+  ]
+ },
+ {
+  "netuid": 72,
+  "reg_block": 5064327,
+  "wallets": [
+   "5GyDVXqfcXuKfMYk8oGK9hUvQHxttJoShLkhU8WuWBYYt9ak"
+  ]
+ },
+ {
+  "netuid": 75,
+  "reg_block": 5102795,
+  "wallets": [
+   "5DbjRLaeWTWtdmm3fA64KgdfWHKPLywm25YjErvK7k2V1Agn"
+  ]
+ },
+ {
+  "netuid": 76,
+  "reg_block": 9003844,
+  "wallets": [
+   "5FqAS2Q1ZQKWPCTmGHtegCnPF86UFmH9YTfff4jSgNHGHqKh"
+  ]
+ },
+ {
+  "netuid": 81,
+  "reg_block": 5203057,
+  "wallets": [
+   "5CdQz85bC8tLmigfDwMecgdsm2jysVBVS3RdDhTZi7SsPhiC",
+   "5DPAPHWZrmHRKW43BYNxbeZF3JGHTLRs59jcDjfmsbNDoGWi"
+  ]
+ },
+ {
+  "netuid": 90,
+  "reg_block": 8618670,
+  "wallets": [
+   "5DUD4U2q1fksBMNmo4ngkjgXfpH7uh4SEQUZr586SY7sUtEi",
+   "5ECdc67vzv5XDvXL5bjLedTQXVNxbknEqEdsmVr7CoGvc7Kx"
+  ]
+ },
+ {
+  "netuid": 93,
+  "reg_block": 5370681,
+  "wallets": [
+   "5E73oaiojMxXEgx3F6wEsjYUvgtbAYoMCQfPaXrdbHUS6Peu"
+  ]
+ },
+ {
+  "netuid": 96,
+  "reg_block": 7692872,
+  "wallets": [
+   "5FJwhCxmPYnYNiufKTkcFFErkg1CjDFzxyu5DYS6cjts9peb",
+   "5HYGHNZZmrLzRG3qxLLaJTToiHvKVVmKbGN5ekeVtSDgavMQ"
+  ]
+ },
+ {
+  "netuid": 97,
+  "reg_block": 7735450,
+  "wallets": [
+   "5DfFvGEZYB7E8V1p9rzm7mPB2JXb11VFVQob62uh7AgE5uV1"
+  ]
+ },
+ {
+  "netuid": 100,
+  "reg_block": 6693448,
+  "wallets": [
+   "5GQVghTWoBeWLsoLYRLZ1ibBDUcxSx2L3RwHqziKGsS6z5nR"
+  ]
+ },
+ {
+  "netuid": 105,
+  "reg_block": 6841399,
+  "wallets": [
+   "5FWybQ9ycRPCuKQwn5iVAqTNZD6xHdDVxKmbhZdKGWdgyJ3m"
+  ]
+ },
+ {
+  "netuid": 106,
+  "reg_block": 5558480,
+  "wallets": [
+   "5Esxxgire5XyXuru5W5ZLSR6TzXymPHackSWAFjrxogRfK9p"
+  ]
+ },
+ {
+  "netuid": 110,
+  "reg_block": 5606062,
+  "wallets": [
+   "5FqWZHt6KzsfodQUnZBG7dWBZTTYBQ2pw7EFE68TxZ6XKTxG"
+  ]
+ },
+ {
+  "netuid": 114,
+  "reg_block": 7312241,
+  "wallets": [
+   "5ES1TTSJshceSXgwVMXZNjxNjvoLM7s8kpDPe2EWj6w3Ad8e"
+  ]
+ },
+ {
+  "netuid": 117,
+  "reg_block": 5710859,
+  "wallets": [
+   "5CkTd1xNjD2Q7KgXFNf567x3ACipekk2kAUUK5iqntLQyzB2",
+   "5FeNXc1DLMpuUHT7N4eyRZtwFWLye9jhFUnAYy5KU1AoqCPL"
+  ]
+ },
+ {
+  "netuid": 120,
+  "reg_block": 5749344,
+  "wallets": [
+   "5Hgen5Q1Mc8RerusSSVDcs37SMooz3MSXMxeWqWoDnouJLgx"
+  ]
+ }
+]

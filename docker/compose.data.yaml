@@ -1,0 +1,4 @@
+# added by docker/dtao.sh when DTAO_DATA_DIR is set: the database and the files are in that folder and not where Docker keeps its volumes
+volumes:
+  db: { driver: local, driver_opts: { type: none, o: bind, device: "${DTAO_DATA_DIR}/db" } }
+  data: { driver: local, driver_opts: { type: none, o: bind, device: "${DTAO_DATA_DIR}/data" } }

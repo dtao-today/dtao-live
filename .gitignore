@@ -1,0 +1,10 @@
+config/
+.env
+report.txt
+facts/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.installation
+.lock

@@ -1,0 +1,642 @@
+"""One day part of one subnet (names: cut.py) from chain values, moves and events. Pure.
+
+make_day()    a new day: everything
+extend_day()  a stored day, for wallets that were linked after it was made. What belongs to the subnet (slots, pool legs, root sells) stays as it is; the new
+              wallets' mined alpha, take, payouts, recycled alpha and lock events are added, and payouts to a wallet that is linked now go out.
+edges()       lock and router states at a block that starts or ends a window
+What cannot be worked out is None with the reason in `gaps`, never 0. Every loop over a set of wallets is sorted: the same day gives the same bytes in every process."""
+from __future__ import annotations
+
+import bisect
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from . import class_change, cut as C, new_links
+from .bundles import carry_swaps
+from .cut_reads import DAY, HOUR, LOCKS, STAKE, NotRead, Values, day_point, epoch_points, grid, hour_point, inner
+from .contracts import Flows, final_keys, flows, last_keys, payout_contracts
+from .cut_trim import HOURS, trim_day
+from .old_keys import former_keys, held_at, lock_acts
+from .model import RAO, Cls, DayPart, Kind, Member, Move, SubnetId
+
+ZERO = C.ZERO
+MARK = "router_contract"                         # router_contract:<ck> = 1 on a day that was made with it as a payout contract
+AGAIN = "payouts_again"                          # = 1 on a stored day whose payouts are to be worked out again (paid_miners.py)
+NEW = "router_out:payouts_7_1"                   # = 1 on a day whose payouts were worked out by the rule of now. Under this head an older release drops it when it makes the day again
+WEIGHTS_SUM = (0.85, 1.0001)                     # total of the five emission weights; every set held since May 2026 is between 0.9 and 1
+MOVED = 1e-3 * RAO                               # a smaller difference between two lock reads is rounding
+
+
+@dataclass(frozen=True, slots=True)
+class Who:
+    """the linked wallets of one subnet"""
+    keys: frozenset[str] = frozenset()
+    side: frozenset[str] = frozenset()           # owner keys, controlled wallets, routers
+    routers: frozenset[str] = frozenset()
+    linked: frozenset[str] = frozenset()         # every settled class, the side too
+    maybe: frozenset[str] = frozenset()          # unsettled links: the days hold their own amounts like those of the side, no total counts them
+    old_routers: frozenset[str] = frozenset()    # routers that were swapped to another one of them: the days name a router by its last key
+    idle: frozenset[tuple[str, int, int]] = frozenset()       # (owner key swapped away, from, to): nothing of the subnet was its own in these blocks (swapped_keys.py)
+    contracts: frozenset[str] = frozenset()      # the payout contracts among `side` (contracts.py)
+    side_keys: frozenset[str] = frozenset()      # owner-side wallets under the keys of their rows: what these get is no payout
+
+    @property
+    def read(self) -> frozenset[str]:
+        return self.side | self.maybe
+
+    @property
+    def everyone(self) -> frozenset[str]:
+        return self.linked | self.maybe
+
+    @classmethod
+    def at(cls, members: Iterable[Member], block: int, swaps: Sequence[tuple[int, str, str]] = ()) -> Who:
+        """as the bundle has them at the block: a linked wallet stands under its final key (RULES 10.18)"""
+        raw = [m for m in members if m.from_block <= block and (m.to_block is None or m.to_block > block)]
+        live, _keys = carry_swaps(raw, [s for s in swaps if s[0] <= block])
+        by = {c: frozenset(m.coldkey for m in live if m.cls is c) for c in Cls}
+        return cls(by[Cls.OWNER_KEY], by[Cls.OWNER_KEY] | by[Cls.CONTROLLED] | by[Cls.ROUTER], by[Cls.ROUTER], frozenset(m.coldkey for m in live if m.cls is not Cls.PENDING),
+                   by[Cls.PENDING], by[Cls.ROUTER] - set(last_keys(by[Cls.ROUTER], [s for s in swaps if s[0] <= block]).values()), contracts=payout_contracts(live),
+                   side_keys=frozenset(m.coldkey for m in raw if m.cls in (Cls.OWNER_KEY, Cls.CONTROLLED, Cls.ROUTER)))
+
+
+class Events(Protocol):
+    """what the days need from our own history"""
+
+    def moves(self, sid: SubnetId, wallets: Iterable[str]) -> Sequence[Move]: ...                                  # whole life
+    def swaps(self) -> Sequence[tuple[int, str, str]]: ...
+    def burned(self, netuid: int, a: int, b: int) -> Sequence[tuple[str, int]]: ...                                # (coldkey, alpha) of AlphaBurned / AlphaRecycled
+    def emitted(self, netuid: int, a: int, b: int) -> int | None: ...                                              # alpha to miners in [a, b), every mechanism
+    def epochs(self, netuid: int, a: int, b: int) -> Sequence[int]: ...                                            # blocks of its epochs in (a, b]
+    def lock_events(self, netuid: int, wallets: Iterable[str], a: int, b: int) -> Sequence[C.LockEvent]: ...       # add, unlock, mode, move between own hotkeys
+    def transfer_tao(self, m: Move) -> Sequence[float]: ...                                                        # TAO values the chain wrote for this transfer
+    def basket_blocks(self, a: int, b: int) -> Sequence[int]: ...
+    def acts_of(self, sid: SubnetId, wallet: str) -> Iterable[tuple[int, set[str], bool]]: ...                       # (block, hotkeys, a swap) of every event that names it there
+    def locked_once(self, netuid: int) -> frozenset[str]: ...                                                      # wallets with a lock event ever
+    def weights_set(self, netuid: int, a: int, b: int) -> Sequence[tuple[int, list[int]]]: ...                     # (block, weights) of each SubnetEmissionWeightsSet in (a, b]
+
+
+@dataclass
+class World:
+    values: Values
+    events: Events
+    who: Mapping[int, Who]
+    miner_reads: Mapping[str, bool]              # "netuid|coldkey|block"
+    born: Mapping[int, int] = field(default_factory=dict)      # netuid -> activation block: no alpha, so no lock, before it
+    hubs: frozenset[str] = frozenset()           # wallets that serve many subnets: what a router sends them is no payout
+    _moves: dict[tuple[SubnetId, frozenset[str]], dict[str, list[Move]]] = field(default_factory=dict)      # 180 days of one subnet ask for the same ones
+    _flows: dict[tuple[SubnetId, Who], list[Flows]] = field(default_factory=dict)
+
+    def points(self, netuid: int, a: int, b: int) -> list[int]:
+        """the blocks at which the epochs of (a, b] are seen: the grid, and an epoch of its own block where the grid would miss it. The one list for reading and for working out"""
+        return epoch_points(grid(a, b), self.events.epochs(netuid, a, b))
+
+    def moves_of(self, sid: SubnetId, wallets: Iterable[str]) -> dict[str, list[Move]]:
+        key = sid, frozenset(wallets)
+        if key not in self._moves:
+            per = self._moves[key] = defaultdict(list)
+            for m in self.events.moves(sid, key[1]):
+                per[m.coldkey].append(m)
+        return self._moves[key]
+
+    def flows_of(self, sid: SubnetId, who: Who) -> list[Flows]:
+        """what went into each payout contract and what it sent back, over its whole life"""
+        key = sid, who
+        if key not in self._flows:
+            last = final_keys(self.events.swaps())
+            self._flows[key] = [flows(self.moves_of(sid, who.read).get(c, ()), who.side, who.routers, who.contracts, last) for c in sorted(who.contracts)]
+        return self._flows[key]
+    gaps: dict[tuple[int, int], list[str]] = field(default_factory=lambda: defaultdict(list))       # (netuid, day start) -> what was not read
+    asks: set[tuple[int, str, int]] = field(default_factory=set)      # miner reads a payout needs
+    lock_asks: set[tuple[int, str, int]] = field(default_factory=set)      # (netuid, coldkey, block): its lock at this block, which no event tells
+    keep_rates: bool = False                                          # settings.cheap_links: the days keep what a new link needs
+    plain: dict[int, dict[str, new_links.Plain]] = field(default_factory=dict)     # netuid -> wallet -> new_links.Plain: its old days need no full read
+    other_name: set[tuple[SubnetId, int]] = field(default_factory=set)             # days that name another owner for a hotkey than the chain did then
+
+
+
+class Day:
+    def __init__(self, w: World, sid: SubnetId, a: int, b: int, side: Iterable[str] | None = None):
+        self.w, self.v, self.sid, self.nu, self.a, self.b = w, w.values, sid, sid.netuid, a, b
+        self.who = w.who.get(sid.netuid, Who())
+        self.former = former_keys(self.who.everyone, w.events.swaps(), sid.reg_block)           # wallet -> the keys it had before its coldkey swaps
+        self.old = {k for olds in self.former.values() for k in olds}
+        self.own = self.who.side | self.who.side_keys | {k for ck in self.who.side for k in self.former.get(ck, ())}      # the owner side with all its keys
+        self.moves = w.moves_of(sid, self.who.read if side is None else side)
+
+    def gap(self, why: object) -> None:
+        self.w.gaps[self.nu, self.a].append(str(why))
+
+    def sent(self, ck: str) -> Iterator[Move]:
+        return (m for m in self.moves.get(ck, ()) if self.a < m.block <= self.b)
+
+    def slots(self) -> C.Rates:
+        """the emission weights of the day (burn, recycle, owner, validator, miner): those of its start, and each change from the block after its event on (a block hands
+        out its alpha before the calls in it run). They must be five numbers with a total near 1, and those of the day's end must follow from them and the events of the
+        day: a shifted or old read cannot pass."""
+        first, last = self.v.vector(self.a, f"EW|{self.nu}", 8), self.v.vector(self.b, f"EW|{self.nu}", 8)
+        changes = dict(self.w.events.weights_set(self.nu, self.a, self.b))
+        for block, got in ((self.a, first), *sorted(changes.items()), (self.b, last)):
+            if len(got) != 5 or not WEIGHTS_SUM[0] <= sum(got) / C.U64 <= WEIGHTS_SUM[1]:
+                raise NotRead(f"emission weights at block {block}: {len(got)} numbers with a total of {sum(got) / C.U64:.4f}")
+        if last != (changes[max(changes)] if changes else first):
+            raise NotRead(f"emission weights at block {self.b} are not those of block {self.a}, and no event set them")
+        out = [(self.a, first)]
+        for block, got in sorted(changes.items()):
+            if not C.same_weights(got, out[-1][1]) and block < self.b:
+                out.append((block, got))
+        return out
+
+    # ---------------------------------------------------------------- miners
+    def uids(self) -> dict[int, tuple[str | None, str | None]]:
+        """UID -> (hotkey, coldkey) of the linked wallets and of the owner's hotkey at the day's start. An owner of that time that is not linked today has a hotkey all the same, and the chain holds
+        its incentive back. A day that was read before this was asked for does not know it"""
+        out: dict[int, tuple[str | None, str | None]] = {}
+        if (own := self.v.account(self.a, f"SOH|{self.nu}")) and self.v.has(self.a, name := f"UID|{self.nu}|{own}") and (raw := self.v.get(self.a, name)) is not None:
+            out[int.from_bytes(raw, "little")] = (own, None)
+        for ck in sorted(self.who.everyone):
+            for hk in self.v.owned(self.a, ck):
+                if (raw := self.v.get(self.a, f"UID|{self.nu}|{hk}")) is not None:
+                    out[int.from_bytes(raw, "little")] = (hk, ck)
+        return out
+
+    def mechanisms(self, uids: Mapping[int, tuple[str | None, str | None]], block: int | None = None) -> list[C.Mechanism]:
+        """at a block, or at the day's start: ten subnets pay their miners through two of them (SN44 and SN93 the outside ones through the second alone)"""
+        x = self.a if block is None else block
+        first = self.v.vector(x, f"INC|{self.nu}")
+        n = self.v.num(x, f"MC|{self.nu}") or 1
+        if n <= 1:
+            return [C.Mechanism(1.0, first, uids)]
+        if n > 2:
+            raise NotRead(f"SN{self.nu} has {n} incentive mechanisms at block {x}, two are read")
+        split = self.v.vector(x, f"MS|{self.nu}")
+        part = [y / C.U16 for y in split] if len(split) == n else [1 / n] * n
+        return [C.Mechanism(part[0], first, uids), C.Mechanism(part[1], self.v.vector(x, f"INC|{4096 + self.nu}"), uids)]
+
+    def incentive(self, block: int) -> tuple[float, dict[int, float]]:
+        """(the part of the miner slot that is paid out: a mechanism without incentive pays nobody, UID -> its share of what is paid)"""
+        ms = [(m.share, sum(m.incentive), m.incentive) for m in self.mechanisms({}, block)]
+        paid = sum(s for s, total, _i in ms if total)
+        out: Counter[int] = Counter()
+        for s, total, inc in ms:
+            for u, i in enumerate(inc):
+                if i and s:
+                    out[u] += s / paid * i / total
+        return paid, dict(out)
+
+    def mined(self, emitted: float) -> C.Parts:
+        ms = self.mechanisms(self.uids())
+        return C.mined_parts(ms, emitted, self.v.account(self.a, f"SOH|{self.nu}"), self.v.account(self.a, f"SO|{self.nu}")) | {"mined_linked": 1}
+
+    # ---------------------------------------------------------------- validator take
+    def earners(self) -> dict[str, str]:
+        """hotkey -> coldkey of the owner side with dividends at any point of the day at which they were read (its ends, and every 1,800 blocks)"""
+        pairs = {hk: ck for x in (self.a, self.b) for ck in sorted(self.who.read) for hk in self.v.owned(x, ck)}
+        between = [x for x in self.v.by if self.a < x < self.b and inner(x)]
+        return {hk: ck for hk, ck in pairs.items() if any(self.v.num(x, lb) for lb in [f"AD|{self.nu}|{hk}"] for x in (self.a, self.b, *(y for y in between if self.v.has(y, lb))))}
+
+    def take_changes(self, new: Iterable[str]) -> bool:
+        """do these wallets own a hotkey that earns, or hold stake on one? If not, the day's take is what it was."""
+        new, earn = set(new), self.earners()
+        return any(ck in new for ck in earn.values()) or any(self.v.num(x, f"SH|{self.nu}|{hk}|{ck}") for hk in earn for ck in new for x in (self.a, self.b))
+
+    def take(self) -> C.Parts:
+        out = self.epochs(self.earners(), self.who.read)
+        return C.take_parts(out) | (C.take_rates(out) | {"rates": 1} if self.w.keep_rates else {})
+
+    def rates(self, hotkey: str, owner: str) -> C.Parts:
+        """of one hotkey, whoever has stake on it"""
+        return C.take_rates(self.epochs({hotkey: owner}, ()))
+
+    def epochs(self, earners: Mapping[str, str], side: Iterable[str]) -> list[C.Epoch]:
+        out: list[C.Epoch] = []
+        blocks, side = self.w.points(self.nu, self.a, self.b), sorted(side)
+        for hk, owner in sorted(earners.items()):
+            seen: set[int] = set()
+            for before, at in zip(blocks, blocks[1:], strict=False):
+                e = self.v.num(at, f"E|{self.nu}")
+                if e in seen or not self.a < e <= self.b:
+                    continue
+                seen.add(e)
+                if self.v.num(at, f"AD|{self.nu}|{hk}"):
+                    if not before < e:
+                        raise NotRead(f"SN{self.nu}: no read before the epoch at {e}")
+                    out.append(self._epoch(hk, owner, before, at, side))
+        return out
+
+    def _epoch(self, hk: str, owner: str, before: int, at: int, side: Iterable[str]) -> C.Epoch:
+        """dividends from the first read after the epoch, takes and stake shares from the read before it"""
+        v, nu = self.v, self.nu
+        ck = v.num(before, f"CK|{nu}|{hk}")
+        parents = tuple(C.Parent(v.num(at, f"AD|{nu}|{p}") + v.num(at, f"RAD|{nu}|{p}"), self._take(before, p), tuple(v.relatives(before, f"PCH|{nu}|{p}")),
+                                 v.account(before, f"POW|{p}")) for p in (v.relatives(before, f"PK|{nu}|{hk}") if ck else ()))
+        shares = {c: s for c in side if (s := v.share(before, f"SH|{nu}|{hk}|{c}"))}
+        return C.Epoch(hk, owner, v.num(at, f"AD|{nu}|{hk}"), self._take(before, hk), ck, v.num(before, "CKB") / C.U64, v.share(before, f"TS|{nu}|{hk}"), shares, parents, before)
+
+    def _take(self, block: int, hotkey: str) -> int:
+        return DEFAULT_TAKE if self.v.get(block, f"DT|{hotkey}") is None else self.v.num(block, f"DT|{hotkey}")
+
+    # ---------------------------------------------------------------- payouts
+    def payouts(self) -> C.Parts:
+        """what routers sent to wallets outside the owner side and into a payout contract, less what that sent back to the owner side; and what the other owner-side payers sent to
+        registered miners. A wallet that is linked as paid is outside too (RULES 10.8, 10.12). What a payout contract pays out is not counted again (contracts.py)"""
+        out: C.Parts = {"router_paid": 0.0}
+        tao: list[float | None] = []
+        for r, mine in self._routers().items():
+            ms = [m for k in sorted(mine) for m in self.sent(k) if m.peer not in mine]
+            paid = [m for m in ms if m.kind is Kind.XFER_OUT and m.peer and C.is_payout(True, m.peer, self.own, self.who.contracts, self.w.hubs, lambda: None)]
+            back = [(x.move, x.alpha) for f in self.w.flows_of(self.sid, self.who) for x in f.back if x.router in mine and self.a < x.move.block <= self.b]
+            out[f"router_paid:{r}"] = float(sum(m.alpha or 0 for m in paid) - sum(gone for _m, gone in back))
+            out["router_paid"] = (out["router_paid"] or 0.0) + (out[f"router_paid:{r}"] or 0.0)
+            tao += [self.tao_of(m) for m in paid] + [None if (t := self.tao_of(m)) is None else -t * gone / (m.alpha or 1) for m, gone in back]
+            out[f"router_out:{r}"] = sum(m.alpha or 0 for m in ms if m.kind in (Kind.SELL, Kind.XFER_OUT))
+            out[f"router_in_keys:{r}"] = sum(m.alpha or 0 for m in ms if m.kind is Kind.XFER_IN and m.peer in self.who.keys)
+        out["router_paid_tao"] = None if any(x is None for x in tao) else sum(x for x in tao if x is not None)
+        return out | {NEW: 1} | {f"{MARK}:{c}": 1 for c in sorted(self.who.contracts)} | self._wages()
+
+    def _routers(self) -> dict[str, set[str]]:
+        """last key -> keys: a swapped router is one router"""
+        final = last_keys(self.who.routers, self.w.events.swaps())
+        return {r: {k for k, e in final.items() if e == r} for r in sorted(set(final.values()))}
+
+    def _wages(self) -> C.Parts:
+        alpha: dict[str, float | None] = {}
+        tao: dict[str, float | None] = {}
+        for ck in sorted(self.who.read - self.who.routers - self.who.contracts):
+            for m in self.sent(ck):
+                if m.kind is Kind.XFER_OUT and (wage := self._is_wage(m)) is not False:
+                    alpha[ck], tao[ck] = _plus(alpha.get(ck, 0.0), None if wage is None else m.alpha or 0), _plus(tao.get(ck, 0.0), None if wage is None else self.tao_of(m))
+        return C._group("payroll", alpha) | C._group("payroll_tao", tao)
+
+    def _is_wage(self, m: Move) -> bool | None:
+        """a payout to a miner (cut.is_payout). None = not read. The owner side of ANOTHER subnet is a stranger here (SN51)"""
+        return bool(m.peer) and C.is_payout(False, m.peer or "", self.own, self.who.contracts, self.w.hubs, lambda: self._was_miner(m))
+
+    def _was_miner(self, m: Move) -> bool | None:
+        was = self.w.miner_reads.get(f"{self.nu}|{m.peer}|{m.block}")
+        if was is None:
+            self.w.asks.add((self.nu, m.peer, m.block))
+            self.gap(f"miner read of {m.peer} at {m.block}")
+        return was
+
+    def tao_of(self, m: Move) -> float | None:
+        """the chain's own TAO value of a transfer when it fits the pool price, else alpha x price; without a price the chain's value, which several transfers
+        between the same wallets in one block share by their alpha"""
+        got, p = self.w.events.transfer_tao(m), self.price(m.block)
+        if p is None:
+            same = [x.alpha or 0 for x in self.moves.get(m.coldkey, ()) if (x.block, x.kind, x.peer) == (m.block, m.kind, m.peer)]
+            return float(sum(got)) * (m.alpha or 0) / sum(same) if got and sum(same) else None
+        by_price = (m.alpha or 0) * p
+        near = [t for t in got if abs(t - by_price) <= 0.1 * by_price]
+        return min(near, key=lambda t: abs(t - by_price)) if near else by_price
+
+    def points(self) -> list[int]:
+        """the points of this day at which the pool was read"""
+        at = [b for b in self.v.by if self.a <= b <= self.b and (b in (self.a, self.b) or inner(b)) and all(self.v.has(b, f"{k}|{self.nu}") and self.v.num(b, f"{k}|{self.nu}") for k in ("TAO", "AIN"))]
+        return sorted(at)
+
+    def price(self, block: int) -> float | None:
+        """TAO per alpha at a block, between the two pool reads around it"""
+        at = self.points()
+        i = bisect.bisect_right(at, block)
+        if not at:
+            return None
+        lo, hi = at[max(i - 1, 0)], at[min(i, len(at) - 1)]
+        w = 0.0 if hi == lo else (block - lo) / (hi - lo)
+        tao, alpha = (self.v.num(lo, f"{k}|{self.nu}") * (1 - w) + self.v.num(hi, f"{k}|{self.nu}") * w for k in ("TAO", "AIN"))
+        return tao / alpha
+
+    def recycled(self) -> dict[str, float]:
+        out: Counter[str] = Counter()
+        for ck, amount in self.w.events.burned(self.nu, self.a, self.b):
+            if ck in self.who.read:
+                out[ck] += amount
+        for ck in sorted(self.who.read):
+            out[ck] += sum(m.alpha or 0 for m in self.sent(ck) if m.kind is Kind.XFER_OUT and m.peer == ZERO)
+        return dict(out)
+
+    # ---------------------------------------------------------------- locks
+    def lock_events(self, wallets: Iterable[str]) -> C.Parts:
+        """the day's lock events of these wallets; locks that went from one wallet to another are looked up for the owner side only"""
+        who = set(wallets)
+        names = who | {old for ck in who for old in self.former.get(ck, ())}                    # what an old key did up to its swap is the wallet's own
+        ev = [*self.w.events.lock_events(self.nu, names, self.a, self.b), *self._swapped(who & self.who.read), *self._taken_along(who & self.who.read),
+              *self._paid_gone(names - self.who.read)]
+        by = defaultdict(list)
+        for e in ev:
+            for k in {e.coldkey, e.to} & names:
+                by[k].append(e)
+        return dict(e.part() for ck in sorted(who) for e in lock_acts(ck, self.former, lambda k: by[k], self._mode_after, self.a, self.b))
+
+    def _mode_after(self, key: str, block: int, end: int | None) -> bool | None:
+        """read at the swap itself; `end` = the block at which this key was swapped on"""
+        return None if end is not None and end <= block else self.lock_mode(key, block)
+
+    def _paid_gone(self, who: set[str]) -> list[C.LockEvent]:
+        """locks that left a paid wallet with a transfer or a coldkey swap: they are not released (cut._paid_release). The receiver is not named, so that the
+        owner side's own sum stays: what comes from outside is new there already. Asked only for a wallet that locked itself or held a lock."""
+        docs = [self.v.doc(x, LOCKS)["locks"] for x in self.v.by if self.v.has(x, LOCKS)]
+        once = self.w.events.locked_once(self.nu)
+        who = {ck for ck in who if (ck in once or any(f"{self.nu}|{ck}" in d for d in docs)) and self.had_lock(ck)}
+        ours = self.who.everyone | self.old
+        out = {(b, x): C.LockEvent(b, 0, "swap", x, None, y if y in ours else None) for b, x, y in self.w.events.swaps() if x in who and self.a < b <= self.b}
+        for m in self.w.events.moves(self.sid, who) if who else ():
+            if m.kind is Kind.XFER_OUT and self.a < m.block <= self.b and (m.block, m.coldkey) not in out:
+                gone = self._lock_gone(m)
+                if gone is None or gone > MOVED:
+                    out[m.block, m.coldkey] = C.LockEvent(m.block, 0, "move", m.coldkey, gone)
+        return [e for _k, e in sorted(out.items())]
+
+    def _lock_gone(self, m: Move) -> float | None:
+        """how much of the sender's lock left with its transfer; None = not read yet"""
+        before, after = self.lock_at(m.coldkey, m.block - 1), self.lock_at(m.coldkey, m.block)
+        if before is None or after is None:
+            self.gap(f"lock of {m.coldkey} around its transfer at {m.block}")
+            return None
+        return before[1] - after[0]
+
+    def _taken_along(self, who: set[str]) -> list[C.LockEvent]:
+        """a stake transfer takes locked alpha along when the free part is too small, and no event says how much: the sender's lock before and after"""
+        out: dict[tuple[int, str, str], float | None] = {}
+        for ck in sorted(self.who.read):
+            for m in self.sent(ck):
+                if m.kind is not Kind.XFER_OUT or not m.peer or not {ck, m.peer} & who or not self.had_lock(ck):
+                    continue
+                gone = self._lock_gone(m)
+                if gone is None or gone > MOVED:
+                    out[m.block, ck, m.peer] = gone
+        return [C.LockEvent(b, 0, "move", x, a, y) for (b, x, y), a in sorted(out.items())]
+
+    def _swapped(self, who: set[str]) -> list[C.LockEvent]:
+        out = []
+        for b, x, y in sorted(self.w.events.swaps()):
+            if not self.a < b <= self.b or not {x, y} & who or x in self.old:                # an old key: lock_acts says what went over
+                continue
+            if x in self.who.side:
+                out.append(C.LockEvent(b, 0, "swap", x, None, y))
+                if y in self.who.side and self.had_lock(x):
+                    mode = self.lock_mode(y, b)
+                    out.append(C.LockEvent(b, 1, "mode", y, None if mode is None else int(mode)))
+            else:
+                lock = self.lock_at(x, b - 1) if self.had_lock(x) else (0.0, 0.0)      # the old key never had a lock here: nothing came along
+                out.append(C.LockEvent(b, 0, "move", x, None if lock is None else lock[1], y))
+        return out
+
+    def had_lock(self, ck: str) -> bool:
+        """can this wallet have had a lock on some block of the day?"""
+        name = f"{self.nu}|{ck}"
+        known = [self.v.doc(x, LOCKS)["locks"] for x in (self.a, self.b) if self.v.has(x, LOCKS)]
+        return not known or any(name in d for d in known) or bool(self.w.events.lock_events(self.nu, [ck], self.a, self.b))
+
+    def lock_at(self, ck: str, block: int) -> tuple[float, float] | None:
+        """(its lock at the block, the same lock one block later); None = not read yet: asked for"""
+        label = f"{LOCKS}|{self.nu}|{ck}"
+        if not self.v.has(block, label):
+            self.w.lock_asks.add((self.nu, ck, block))
+            return None
+        now, later = self.v.doc(block, label)["at"]
+        return now, later
+
+    def lock_mode(self, ck: str, block: int) -> bool | None:
+        """was the key's lock permanent right after a coldkey swap at `block`: a swap does not always carry the mode, so it is read, never assumed"""
+        label = f"{LOCKS}|{self.nu}|{ck}"
+        if self.v.has(block, label):
+            return bool(self.v.doc(block, label)["permanent"])
+        self.w.lock_asks.add((self.nu, ck, block))
+        self.gap(f"lock mode of {ck} at {block}")
+        return None
+
+    # ---------------------------------------------------------------- core flow
+    def core(self) -> C.Parts:
+        """the Core flow parts, one piece between each two pool reads of the day"""
+        out: C.Parts = dict.fromkeys(("miner_tao", "withheld", "inc_owner_hotkey", "chain_buys_tao", "root_sells_tao"))
+        try:
+            hours = self.root_sells()
+            out |= {"root_sells_tao": sum(hours.values())} | {f"{HOURS}{b}": x for b, x in hours.items()}
+        except NotRead as why:
+            self.gap(why)
+        at = [b for b in self.points() if all(self.v.has(b, f"{k}|{self.nu}") for k in ("PA", "AO", "MB", "INC", "MC", "MS")) and self.v.has(b, f"INC|{4096 + self.nu}")]
+        if self.a not in at or self.b not in at:
+            self.gap(f"pool of SN{self.nu} at {self.a} or {self.b}")
+            return out
+        uids, own = self.uids(), self.v.account(self.a, f"SOH|{self.nu}")
+        try:
+            slots = self.slots()
+        except NotRead:                                        # make_day names it
+            return out
+        try:
+            paid = {x: self.incentive(x) for x in at[:-1]}
+        except NotRead as why:
+            self.gap(why)
+            return out
+        buys = 0.0
+        for n, (x, y) in enumerate(zip(at, at[1:], strict=False)):
+            p = (self._price_at(x) + self._price_at(y)) / 2
+            buys += (self.v.num(y, f"PA|{self.nu}") - self.v.num(x, f"PA|{self.nu}")) * p
+            end = f"@{n}" if n else ""
+            part, inc = paid[x]
+            shares = Counter[str]()
+            for u, i in inc.items():
+                hk, ck = uids.get(u, (None, None))
+                shares["inc_owner_hotkey" if hk is not None and hk == own else f"inc:{ck}"] += i
+            issued = (self.v.num(x, f"AO|{self.nu}") + self.v.num(y, f"AO|{self.nu}")) / 2 * (y - x)
+            out |= {f"miner_tao{end}": issued * C.mean_weights(slots, x, y)[4] / C.U64 * p * part, f"inc_owner_hotkey{end}": shares.pop("inc_owner_hotkey", 0.0),
+                    f"withheld{end}": (self.v.num(x, f"MB|{self.nu}") + self.v.num(y, f"MB|{self.nu}")) / 2 / 2**32}
+            out |= {f"{k}{end}": s for k, s in shares.items() if s and k[4:] in self.who.read}
+        two = {"mechs": n} if (n := self.v.num(self.a, f"MC|{self.nu}")) > 1 else {}                  # days without it were made by the first mechanism alone (second_mech.py)
+        return out | {"chain_buys_tao": buys, "pieces": len(at) - 1} | two
+
+    def _price_at(self, block: int) -> float:
+        return self.v.num(block, f"TAO|{self.nu}") / self.v.num(block, f"AIN|{self.nu}")
+
+    def root_sells(self) -> dict[int, int]:
+        """last block of each hour -> TAO the chain sold for root holders in it: outside blocks with a basket event the protocol flow moves only by the
+        coinbase. By hour, because a window can start inside the day (cut_trim.py)"""
+        v, nu, out = self.v, self.nu, dict.fromkeys(range(hour_point(self.a) + HOUR, hour_point(self.b - 1) + HOUR + 1, HOUR), 0)
+        for b in self.w.events.basket_blocks(self.a, self.b):
+            out[hour_point(b - 1) + HOUR] -= v.num(b, f"PF|{nu}", True) - v.num(b - 1, f"PF|{nu}", True) - v.num(b, f"TIE|{nu}") - v.num(b, f"EXT|{nu}")
+        return out
+
+
+DEFAULT_TAKE = 0                                 # Delegates of a hotkey without an entry (default_dt of the 17 Dec run, read from the runtime)
+
+
+def _plus(a: float | None, b: float | None) -> float | None:
+    return None if a is None or b is None else a + b
+
+
+# ---------------------------------------------------------------- whole days
+def make_day(w: World, sid: SubnetId, a: int, b: int) -> DayPart:
+    d = Day(w, sid, a, b)
+    v, nu, side = w.values, sid.netuid, d.who.read
+    issued = (v.num(b, f"AO|{nu}") or v.num(a, f"AO|{nu}")) * (b - a)
+    slots = _try(d, d.slots)
+    emitted = w.events.emitted(nu, day_point(a), min(day_point(a) + DAY, b))
+    if emitted is None and b < day_point(a) + DAY and v.has(b, f"E|{nu}") and v.num(b, f"E|{nu}") < a:
+        emitted = 0                                              # a day that is not over: no epoch yet, by the chain's own count
+    pay = d.payouts()
+    part = C.day_parts(sid, a, b, issued=issued, slots=slots and C.mean_weights(slots, a, b), mined=_try(d, d.mined, emitted), take=_try(d, d.take),
+                       recycled=d.recycled(), locks=d.lock_events(d.who.everyone), core=_try(d, d.core), side=sorted(side), lock_wallets=sorted(d.who.everyone))
+    return DayPart(sid, a, b, dict(part.parts) | (C.rate_parts(slots, issued / (b - a)) if slots else {}) | pay | _no_state(w, sid, a, d.who.everyone) | edges(w, sid, a, "start") | edges(w, sid, b, "end"))
+
+
+def first_day(w: World, day: DayPart, x: int) -> DayPart:
+    """the part of a stored day behind block x, where a window starts: payouts and burned alpha by block from our events, the rest by cut_trim.py"""
+    d = Day(w, day.sid, x, day.to_block)
+    got = {k: v for k, v in d.payouts().items() if not k.startswith("router_balance")}
+    lost = {k.split(":")[0] for k, v in got.items() if v is None and k.split(":")[0].endswith("_tao")}          # its TAO value: then the share of the day's
+    return trim_day(day, x, {k: v for k, v in got.items() if k.split(":")[0] not in lost} | C._group("recycled", d.recycled()))
+
+
+def _try(d: Day, fn: Any, *args: Any) -> Any:
+    if None in args:
+        d.gap(f"{fn.__name__}: the day's miner emission has no event")
+        return None
+    try:
+        return fn(*args)
+    except NotRead as why:
+        d.gap(why)
+        return None
+
+
+def _no_state(w: World, sid: SubnetId, a: int, wallets: Iterable[str]) -> C.Parts:
+    """the start locks before any read: 0 where trading began at `a`, else None, because cut.py takes a name that is absent for 0"""
+    return {f"{name}:{ck}": 0 if w.born.get(sid.netuid) == a else None for ck in sorted(wallets) for name in ("lock_start_perm", "lock_start_rel")}
+
+
+def uncovered(part: DayPart, who: Who) -> tuple[frozenset[str], frozenset[str]]:
+    """(owner-side wallets, linked wallets) the day was made without, and that can have something in it"""
+    rest = empty(part, who)
+    return (frozenset(ck for ck in who.read - rest if not part.parts.get(f"covers:{ck}")) - class_change.keeps(part, who),
+            frozenset(ck for ck in who.everyone - rest if not part.parts.get(f"covers_lock:{ck}")) - class_change.keeps_locks(part, who))
+
+
+def empty(part: DayPart, who: Who) -> frozenset[str]:
+    """owner keys the day was made without that had nothing in it, by our own events: no chain read is needed to count them"""
+    return frozenset(ck for ck, a, b in who.idle if a <= part.from_block and part.to_block <= b and ck in who.keys
+                     and not (part.parts.get(f"covers:{ck}") and part.parts.get(f"covers_lock:{ck}")))
+
+
+def unlinked(part: DayPart, who: Who) -> frozenset[str]:
+    """wallets that were linked when the day was made and are not any more: a payout to them was left out then and is one now"""
+    return frozenset(ck for k in part.parts if k.startswith("covers_lock:") and (ck := k.split(":", 1)[1]) not in who.everyone)
+
+
+def left_side(part: DayPart, who: Who) -> bool:
+    """was a wallet on the owner side when the day was made that is not now? What the others sent it was left out then and can be a payout now, also when it is linked still"""
+    return any(k.startswith("covers:") and k[7:] not in who.read for k in part.parts)
+
+
+def paid_miners(part: DayPart, _who: Who) -> bool:
+    """was the day made by a release that left out the payouts to miners that are linked as paid (paid_miners.py)?"""
+    return AGAIN in part.parts
+
+
+def swapped_out(part: DayPart, who: Who) -> frozenset[str]:
+    """linked wallets that were on the owner side when the day was made and are not now, and changed their coldkey in it. A swap inside the owner side is
+    stored as one with its mode; for a paid wallet that would bar the credit for its locks"""
+    return frozenset(ck for k in part.parts if k.startswith("lock_ev:") and ":swap:" in k for ck in k.split(":")[4:]
+                     if ck in who.everyone and ck not in who.read and part.parts.get(f"covers:{ck}"))
+
+
+def rerouted(part: DayPart, who: Who) -> bool:
+    """were other wallets the payment routers, or the payout contracts, when the day was made? What they pay out counts otherwise than what a plain owner-side wallet does. All of it
+    follows from our own events"""
+    def names(start: str) -> set[str]:
+        return {k.split(":", 1)[1] for k in part.parts if k.startswith(start + ":")}
+    return names("router_paid") != who.routers - who.old_routers or names(MARK) != who.contracts
+
+
+def outdated(part: DayPart, who: Who) -> bool:
+    """was the day made with other links than those of now, so that it must be made again"""
+    return any(uncovered(part, who)) or any(f(part, who) for f in (empty, class_change.keeps, class_change.keeps_locks, unlinked, left_side, paid_miners, swapped_out, rerouted))
+
+
+def unpriced(d: Day) -> bool:
+    """did the owner side pay out alpha that day whose TAO value the chain did not write? Then the day needs the prices of its pool, which are not kept"""
+    return any(m.kind is Kind.XFER_OUT and m.peer and _counts(d, ck, m) and d.tao_of(m) is None for ck in d.who.read for m in d.sent(ck))
+
+
+def _counts(d: Day, ck: str, m: Move) -> bool:
+    """can a transfer of `ck` have a TAO value in the day? Of a payout contract: what goes back to the owner side"""
+    if ck in d.who.contracts:
+        return m.peer in (d.who.side | d.old) - d.who.contracts
+    if m.peer in d.who.contracts and ck in d.who.routers:
+        return True
+    return m.peer not in d.own | {ZERO} and (ck in d.who.routers or d.w.miner_reads.get(f"{d.nu}|{m.peer}|{m.block}") is not False)
+
+
+def extend_day(w: World, old: DayPart) -> DayPart:
+    """the day again for the links of now"""
+    d = Day(w, old.sid, old.from_block, old.to_block)
+    (side, linked), left, back = uncovered(old, d.who), unlinked(old, d.who) | swapped_out(old, d.who), class_change.keeps(old, d.who)
+    known = class_change.keeps_locks(old, d.who)
+    p = class_change.take_back(class_change.put_aside(old.parts, d.who.read, d.who.everyone), back, known)
+    if side:
+        p = class_change.forget(p, every=False)
+    if back:
+        p |= C._group("recycled", d.recycled())
+    if side and p.get("take") is not None and new_links.is_plain(w, (old.sid, d.a, d.b), side):
+        p |= new_links.take_of(d, p, side) | {f"covers:{ck}": 1 for ck in sorted(side)} | C._group("recycled", d.recycled())
+    elif side:
+        p |= _more_miners(d, p, side) | {f"covers:{ck}": 1 for ck in sorted(side)}
+        if p.get("take") is None or d.take_changes(side):
+            take = _try(d, d.take)
+            p = {k: v for k, v in class_change.forget(p, every=True).items() if k.split(":")[0] not in ("take", "rate", "rates")}
+            p |= take if take is not None else {"take": None}
+        gone = d.recycled()
+        p |= C._group("recycled", gone)
+    p = {k: v for k, v in p.items() if k.split(":")[0] not in ("payroll", "payroll_tao", "router_paid", "router_paid_tao", "router_out", "router_in_keys", MARK, AGAIN)} | d.payouts()
+    swaps = [(b, x, y) for b, x, y in w.events.swaps() if (left | side | back | known) & {x, y}]         # what a swap did to a lock, and whose the acts of the old key are, depends on the
+    if any(d.a < b <= d.b for b, _x, _y in swaps) or swaps and w.events.lock_events(d.nu, {k for _b, *xy in swaps for k in xy}, d.a, d.b):      # side of both keys
+        p = {k: v for k, v in p.items() if not k.startswith(("lock_ev:", class_change.WAS_LOCK))} | d.lock_events(d.who.everyone)
+    if before := {k for b, *xy in swaps if d.a < b for k in xy}:                                       # and whose the lock at the start is: read again where a window needs it
+        p = {k: v for k, v in p.items() if not (k.startswith("lock_start_") and k.split(":")[1] in before)}
+        p |= _no_state(w, old.sid, d.a, before & d.who.everyone) | edges(w, old.sid, d.a, "start")
+    if linked:
+        p |= d.lock_events(linked) | {f"covers_lock:{ck}": 1 for ck in sorted(linked)} | _no_state(w, old.sid, d.a, linked) | edges(w, old.sid, d.a, "start")
+    p |= {f"{k}:{ck}": v for ck in sorted(empty(old, d.who)) for k, v in (("covers", 1), ("covers_lock", 1), ("lock_start_perm", 0), ("lock_start_rel", 0), ("lock_start_mode", 0))}
+    return DayPart(old.sid, old.from_block, old.to_block, class_change.receivers(d, p, (side | back) - linked))
+
+
+def _more_miners(d: Day, p: Mapping[str, float | int | None], new: frozenset[str]) -> C.Parts:
+    """mined alpha and incentive shares of the new wallets. A wallet whose UIDs were read when it was a paid one has its mined alpha already; where the UIDs say otherwise, they are
+    right: up to release 0.2.13 a few days had rewards of the second mechanism under the name of another wallet. The shares of a day with several pieces are taken from the day's start: the pool legs are not graded."""
+    if (mined := p.get("mined")) is None:
+        return {}
+    got = _try(d, d.mined, mined)
+    if got is None:
+        return {"mined": None}
+    add = {k: got.get(k) or 0.0 for ck in sorted(new) if got.get(k := f"mined:{ck}") or k in p}
+    others = sum(x or 0.0 for k, x in p.items() if k.startswith("mined:") and k not in add)
+    unknown = (p.get("mined_unknown") or 0.0) - (sum(add.values()) - sum(p.get(k) or 0.0 for k in add))
+    out: C.Parts = add | {"mined_unknown": max(min(unknown, mined - others - sum(add.values())), 0.0)}
+    (_part, inc), uids, own = d.incentive(d.a), d.uids(), d.v.account(d.a, f"SOH|{d.nu}")
+    for u, (hk, ck) in uids.items():
+        if ck in new and hk != own and inc.get(u):
+            for n in range(int(p.get("pieces") or 1)):
+                name = f"inc:{ck}@{n}" if n else f"inc:{ck}"
+                out[name] = (out.get(name) or 0.0) + inc[u]
+    return out
+
+
+def edges(w: World, sid: SubnetId, block: int, which: str) -> C.Parts:
+    """lock and router states at a block, for the day that starts ("start") or ends ("end") there; {} when the block's locks were not read"""
+    v, nu, who, out = w.values, sid.netuid, w.who.get(sid.netuid, Who()), dict[str, float | int | None]()
+    if v.has(block, LOCKS):
+        doc = v.doc(block, LOCKS)
+        former = former_keys(who.everyone, w.events.swaps(), sid.reg_block)
+        for ck in sorted(who.everyone):
+            held = [(k, *doc["locks"].get(f"{nu}|{k}", (0, 0, []))[:2]) for k in held_at(block, ck, former)]
+            perm, rel = sum(p for _k, p, _r in held), sum(r for _k, _p, r in held)
+            holder = next((k for k, p, r in held if p + r), ck)                       # the mode is that of the key that holds the lock
+            mode = doc["modes"].get(f"{nu}|{holder}", False if perm + rel or which == "start" else None)  # no entry in the whole map = releasing, also for a lock made later
+            out |= {f"lock:{ck}": perm + rel} if which == "end" else {f"lock_start_perm:{ck}": perm, f"lock_start_rel:{ck}": rel}
+            if mode is not None and (which == "start" or perm + rel):
+                out["lock_mode:" + ck if which == "end" else "lock_start_mode:" + ck] = int(mode)
+    name = "router_balance" if which == "end" else "router_balance_start"
+    for r, mine in Day(w, sid, block, block, ())._routers().items():
+        if all(v.has(block, f"{STAKE}|{k}") for k in mine):
+            out[f"{name}:{r}"] = float(sum(a for k in mine for n, a in v.doc(block, f"{STAKE}|{k}").items() if int(n) == nu))
+    return out
