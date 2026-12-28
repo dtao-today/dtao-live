@@ -1,5 +1,11 @@
 # dtao-live
 
+**See which owners lock alpha and which sell.**
+
+dTao Today gives alpha holders one score per subnet: how aligned its owner is with them. It's open source on-chain forensics for the community, with a transparent methodology and numbers anyone can check.
+
+Visible alignment gives owners a reason to lock more and sell less. Aligned owners and holders win together.
+
 Aligned means the owner **builds for the long term and wins when alpha and TAO holders win**: keeps a large share of alpha locked,
 sells little on the market, and gets liquidity OTC, by selling locked alpha or the whole subnet.
 
@@ -9,8 +15,7 @@ and for anyone who wants to check those scores or run them on a machine of their
 
 Why the owner's behaviour matters to a holder: the owner earns part of the subnet's new alpha and decides what to do with it.
 Alpha sold in the pool takes TAO out of it and lowers the price for everyone who holds alpha. Alpha that stays locked can't be
-sold there, and it can pass to a new lead with its lock. An owner whose stake stays locked gains when the alpha is worth more
-later, as the holders do.
+sold there, and it can pass to a new lead with its lock.
 
 ## What the program does
 
@@ -44,8 +49,9 @@ steps for the whole past ran one by one on 27 December, some of them with helper
 
 [INSTALL.md](INSTALL.md): one command on a machine with Docker. It needs no file and no key from us. The past comes from the free
 [SQD](https://sqd.dev) portal and an archive node, and every link comes out of the rules. That takes hours to days, so there is a
-**short test** first: `docker/dtao.sh start --short` goes through every step in about an hour, when SQD is not busy. It shows the
-values of the checks for the newest subnets alone; new subnets have no score yet. Then:
+**short test** first: `docker/dtao.sh start --short` goes through every step. It takes about an hour with a paid archive node or your own,
+and an estimated 5 to 6 hours with the free public one, longer when SQD is busy ([what we measured](INSTALL.md#a-short-test-first)). It
+shows the values of the checks for the newest subnets alone; new subnets have no score yet. Then:
 
 - **Your scores against ours**, at the same block, with every difference named: `docker/dtao.sh report`
 - **One subnet again**, chain values read afresh: `docker/dtao.sh recompute 51`

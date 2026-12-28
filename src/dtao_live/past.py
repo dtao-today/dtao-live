@@ -1,6 +1,6 @@
 """Where the history of this installation begins: at the first block with alpha, or, in a SHORT TEST (docker/dtao.sh start --short), some days ago.
 
-A short test goes through every step of a real start in about an hour, when SQD is not busy. It works on the subnets that were registered after its first block, and on no other: of those no trade, no
+A short test goes through every step of a real start (how long it takes: INSTALL.md). It works on the subnets that were registered after its first block, and on no other: of those no trade, no
 lock and no day is missing. What can still be missing is what happened before between wallets, because a linked wallet is found by who paid it first. So:
   an owner key was in use before the first block                 no value of the subnet is known (short test)
   a wallet linked to the owner was in use before                 no value with Tracing on is known (short test)

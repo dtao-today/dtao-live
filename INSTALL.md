@@ -35,9 +35,11 @@ service that follows the chain, the page. It works on the subnets that were regi
 
 - **It needs** about 14,000 requests to the archive node (800 for each day, 4,000 for the rest), under 1 GB for files and database.
   Keep 10 GB free.
-- **Time:** about an hour at 5 requests a second, when SQD is not busy. SQD is busy at times, and then waiting for it can take much
-  of the time: in our own run it took 39 of 80 minutes. A short test never takes the events from the archive node, because that
-  would be 200,000 requests.
+- **Time with a paid archive node or your own:** about an hour, when SQD is not busy. Measured: 80 minutes, 39 of them waiting for SQD (our own
+  run below).
+- **Time with the free public archive node:** about 5 to 6 hours. This is an estimate from the first 100 minutes of a run on 28 December 2026: that
+  node answered only about 0.5 requests a second for old blocks.
+- **When SQD is busy,** it takes longer. A short test never takes the events from the archive node, because that would be 200,000 requests.
 - **Our own run** (26 December 2026, version 0.2.13, before there was the step "locks"; 14 days, 6 requests a second to a paid archive node): 80 minutes to the first scores and 12,240
   requests, with one crash (`kill -9`) on the way. Then the service followed the chain for about 25 minutes, each score online about a
   minute after its block. 8 subnets, 4 of them trading. The report compared 6 of them with dtao.today at the same block: all values

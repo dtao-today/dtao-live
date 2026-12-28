@@ -72,7 +72,7 @@ LATER_SAMPLE = 10                             # blocks of the last step compared
 SEARCHES = 8                                  # until nothing changes: 2 to 4 are usual
 SAMPLE = 60                                   # blocks compared with the second source
 SHORT_DAY, SHORT_REST = 800, 4_000              # requests of a short test: each day (measured: most are for the basket trades of the whole network, however few subnets there are), everything else
-SHORT_NEEDS = ("a short test of {days} days: about {calls:,} requests to the archive node, {minutes:.0f} minutes at this pace (the public archive is slower at times), "
+SHORT_NEEDS = ("a short test of {days} days: about {calls:,} requests to the archive node, {minutes:.0f} minutes at this pace (the free public archive node is slower: an estimated 5 to 6 hours for 14 days), "
                "and some minutes of SQD when it is not busy; under 1 GB of files and database, keep 10 GB free")
 LATER_LEAST = 600                             # blocks: fewer are left to the service
 DAY_CALLS, MINER_CALLS, LOCK_CALLS = 700, 85_000, 20_000          # requests, measured: chain values of one day of all subnets; "was it a miner" of the whole history

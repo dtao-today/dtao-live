@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Everything in containers of their own: names, volumes and network begin with the project name, nothing else on this machine is touched, no port is open to the outside.
 #   docker/dtao.sh start      the past (hours to days), the first scores, then the service and the page on http://127.0.0.1:8080. Stopped or failed: type it again, it goes on
-#   docker/dtao.sh start --short   a short test of all of this in about an hour: only the subnets of the last 14 days (DTAO_SHORT_DAYS). Everything it shows says so
+#   docker/dtao.sh start --short   a short test of all of this: only the subnets of the last 14 days (DTAO_SHORT_DAYS). About an hour with a paid archive node or your own, an estimated 5 to 6 hours with the free public one. Everything it shows says so
 #   docker/dtao.sh plan       what that needs: requests, hours, disk. Starts only the database
 #   docker/dtao.sh report     a score at the block of https://dtao.today and the list of differences, in report.txt; the service pauses meanwhile
 #   docker/dtao.sh status     what runs, the newest lines of the log
