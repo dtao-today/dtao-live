@@ -8,6 +8,7 @@ import pytest
 from dtao_live import cut_days as CD
 from dtao_live import cut_reads as CR
 from dtao_live.cut import LockEvent
+from dtao_live.cut_live import DailyChecks as Checks
 from dtao_live.cut_reads import DAY, G0, LOCKS, Values
 from dtao_live.model import RAO, Kind, Move, SubnetId
 from dtao_live.tests import test_db_reads as TR
@@ -31,6 +32,14 @@ class Events:
 
     def lock_events(self, _nu, wallets, a, b):
         return [e for e in self._locks if e.coldkey in set(wallets) and a < e.block <= b]
+
+    def stake_moves(self, _nu, hotkey, a, b):
+        return [(at, x, ck) for at, hk, x, ck in self.traded if hk == hotkey and a < at <= b]
+
+    def swapped_from(self, _nu, hotkey, a, b):
+        return next((old for at, old, new in self.rekeyed if new == hotkey and a < at <= b), None)
+
+    traded = rekeyed = ()
 
     def locked_once(self, _nu):
         return frozenset({OLD, PAID})
@@ -219,6 +228,26 @@ def test_a_mechanism_without_incentive_pays_nobody_and_is_no_zero_for_the_other(
     assert two_mechanisms((), ()).core()["miner_tao"] == 0
 
 
+def test_a_wallet_linked_later_has_the_share_of_each_piece_of_the_day():
+    """SN67: until 0.2.16 the first share stood in all four pieces"""
+    d = two_mechanisms((1, 1), (), split=(), n=1)
+    miner = next(i for i, (_hk, ck) in d.uids().items() if ck == MINER)
+    mids, paid = CR.mids(A, B), [1, 2, 3, 4]
+    assert len(mids) == 3
+    for x, share in zip([A, *mids], paid, strict=True):
+        shares = [0] * (miner + 1) + [10 - share]
+        shares[miner] = share
+        d.v.by.setdefault(x, {}).update({"INC|8": vector(*shares), "MC|8": num(1), "MS|8": vector(), f"INC|{4096 + 8}": None})
+    d.mined = lambda _emitted: {f"mined:{MINER}": 5.0}
+    old = {"mined": 10.0, "mined_unknown": 10.0, "pieces": 4}
+    got = CD._more_miners(d, old, frozenset({MINER}))
+    assert [got[f"inc:{MINER}{at}"] for at in ("", "@1", "@2", "@3")] == pytest.approx([0.1, 0.2, 0.3, 0.4])
+    del d.v.by[mids[1]]["INC|8"]
+    got = CD._more_miners(d, old, frozenset({MINER}))
+    assert [got[f"inc:{MINER}{at}"] for at in ("", "@1", "@2", "@3")] == pytest.approx([0.1, 0.2, 0.1, 0.4]), "not read: the share of the day's start"
+    assert CD.piece_starts(A, B, 2) == [A, A], "two pieces: where the second one begins is not known"
+
+
 def test_a_third_mechanism_or_an_unread_second_one_is_no_value():
     d = two_mechanisms((1,), (1,), n=3)
     assert d.core()["miner_tao"] is None and "3 incentive mechanisms" in str(d.w.gaps)
@@ -353,7 +382,7 @@ def test_what_the_chain_held_back_is_taken_off_once_when_a_mechanism_pays_nobody
 
     class Window:
         days = [CD.DayPart(SID, A, B, p)]
-    assert p["withheld"] == 0.25 and _miner_emission(Window, ()) == [pytest.approx(0.75 * 32_768 / 65_535 * whole)]
+    assert p["withheld"] == 0.25 and _miner_emission(Window, lambda _block: frozenset()) == [pytest.approx(0.75 * 32_768 / 65_535 * whole)]
 
 
 def test_root_sells_are_known_by_hour():
@@ -568,6 +597,137 @@ def test_the_take_of_a_subnet_with_short_epochs_counts_all_of_them():
         else:
             with pytest.raises(CR.NotRead):                        # without their points the day says so instead of leaving two of three out
                 d.take()
+
+
+def between(paid=5):
+    """a hotkey of the owner that earns in one epoch alone, the `paid`th of the day, between two points of the 1,800 blocks: SN104, day from 8,658,209"""
+    epochs, hot = list(range(A + 7, B, 360)), TR.ck(90)
+    points = CR.epoch_points(CR.grid(A, B), epochs)
+
+    def at(x):
+        e = max((e for e in epochs if e <= x), default=A - 353)
+        return {"E|8": num(e), "CKB": None, f"AD|8|{hot}": num(3 * RAO) if e == epochs[paid] else None, f"DT|{hot}": (6554).to_bytes(2, "little"), f"CK|8|{hot}": None, f"PK|8|{hot}": None,
+                f"TS|8|{hot}": (100).to_bytes(16, "little") + bytes(8), f"SH|8|{hot}|{OWNER}": None}
+    v = Values({x: at(x) | {f"OH|{OWNER}": bytes([1 << 2]) + TR.raw(90)} for x in {A, B, *points, *CR.mids(A, B)}})
+    who = CD.Who(frozenset({OWNER}), frozenset({OWNER}), linked=frozenset({OWNER}))
+    return CD.Day(CD.World(v, Whole(emitted=[(e, 1) for e in epochs]), {8: who}, {}), SID, A, B), f"AD|8|{hot}"
+
+
+def test_a_hotkey_that_earns_in_one_epoch_alone_counts():
+    d, name = between()
+    assert not any(d.v.num(x, name) for x in (A, B, *CR.mids(A, B))), "none of the points every 1,800 blocks shows it"
+    assert d.take()[f"take:{OWNER}"] == pytest.approx(0.1 * 3 * RAO / 0.9, rel=1e-3)
+    for x in set(d.looked()) - {A, B}:
+        del d.v.by[x][name]
+    assert d.take() == {"take": 0.0}, "an old day whose points between were never read stays as it is"
+    del d.v.by[B][name]
+    with pytest.raises(CR.NotRead):
+        d.take()
+
+
+def test_every_point_at_which_a_day_looks_for_dividends_is_asked_for():
+    d, name = between()
+    hot = name.split("|")[2]
+    asked = {(x, lb) for x, lb in Checks._points_of(None, d.w, [(SID, A, B)])}
+    assert {x for x, lb in asked if lb == name} == set(d.looked()) and {A, B, *CR.mids(A, B)} < set(d.looked())
+    assert {x for x, lb in asked if lb == "TAO|8"} == {A, B, *CR.mids(A, B)}, "the pools stay those of every 1,800 blocks"
+    d.v.by[A][f"UID|8|{hot}"] = None
+    assert d.may_earn([OWNER]) == [], "without a UID it earns nothing"
+    d.v.by[A][f"UID|8|{hot}"] = (3).to_bytes(2, "little")
+    assert d.may_earn([OWNER]) == [hot]
+    d.v.by[A][f"OH|{OWNER}"] = None
+    assert d.may_earn([OWNER]) == [hot], "it came in the day"
+
+
+def test_a_trade_between_the_point_and_the_epoch_counts_with_the_stake_right_before_the_epoch():
+    """SN58, day from 8,550,209: the owner's share fell several times. The owner sells half his stake two blocks before the 6th epoch; a trade in the block of the epoch itself comes after it"""
+    d, name = between()
+    hot, e = name.split("|")[2], A + 7 + 5 * 360
+    before = max(x for x in CR.grid(A, B) if x < e)
+    share = lambda x: x.to_bytes(16, "little") + bytes(8)  # noqa: E731
+    for x in d.v.by:
+        d.v.by[x][f"SH|8|{hot}|{OWNER}"] = share(80)
+    whole = 0.1 * 3 * RAO / 0.9
+    assert d.exact(hot) == [] and sum(d.take().values()) == pytest.approx(whole * 0.2, rel=1e-3)
+    assert d.not_looked() == []
+    d.w.events.traded = [(e - 2, hot, 40, OWNER), (e, hot, 40, OWNER), (before, hot, 40, OWNER), (e - 2, "another", 40, OWNER)]
+    assert d.exact(hot) == [e - 1] and sum(d.take().values()) == pytest.approx(whole * 0.2, rel=1e-3), "a block nobody read any more: the point before it, as until now"
+    assert d.not_looked() == [e - 1]
+    d.v.by[e - 1] = d.v.by[before] | {f"SH|8|{hot}|{OWNER}": share(40), f"TS|8|{hot}": share(60)}
+    assert sum(d.take().values()) == pytest.approx(whole / 3, rel=1e-3)
+    for trade, asked in ((0.099, OWNER), False), ((0.11, OWNER), True), ((0.12, MINER), False), ((0.13, MINER), True):                      # somebody else's moves only the 80% the owner has
+        d.w.events.traded = [(e - 2, hot, *trade)]
+        assert bool(d.exact(hot)) is asked, trade
+    d.w.events.traded = [(e - 3, hot, 50, MINER), (e - 2, hot, 50, MINER)]
+    assert d.exact(hot) == [e - 1], "all of the stake may have left in between"
+    d.w.events.traded = [(e - 2, hot, 0.099, OWNER)]
+    assert d.exact(hot) == [] and sum(d.take().values()) == pytest.approx(whole * 0.2, rel=1e-3), "at most 0.1% of the stake: not asked for"
+
+
+def test_the_first_epoch_after_a_hotkey_swap_has_the_stake_that_came_along():
+    """SN14, day from 8,715,809: at the point before the epoch the new hotkey had no stake yet, and the fee of that epoch was lost"""
+    d, name = between()
+    hot, e = name.split("|")[2], A + 7 + 5 * 360
+    before, whole = max(x for x in CR.grid(A, B) if x < e), 0.1 * 3 * RAO / 0.9
+    full = d.v.by[before] | {}
+    for x in (x for x in d.v.by if x < e):                                       # nor at any point before: those epochs paid it nothing, and no block is asked for them
+        d.v.by[x] |= {f"TS|8|{hot}": None, f"SH|8|{hot}|{OWNER}": None}
+    assert d.exact(hot) == [e - 1] and sum(d.take().values()) == 0 and d.not_looked() == [e - 1]
+    d.v.by[e - 1] = full
+    assert sum(d.take().values()) == pytest.approx(whole, rel=1e-3)
+
+
+def test_a_swap_between_the_epoch_and_the_point_behind_it_leaves_the_fee_with_the_stake_of_the_old_hotkey():
+    """SN111, epoch 8,915,396: the chain moves the dividend of the last epoch to the new hotkey, which had no stake when it was paid"""
+    d, name = between()
+    new, old, e = name.split("|")[2], TR.ck(91), A + 7 + 5 * 360
+    before, at = max(x for x in CR.grid(A, B) if x < e), min(x for x in CR.grid(A, B) if x >= e)
+    share = lambda x: x.to_bytes(16, "little") + bytes(8)  # noqa: E731
+    for x in d.v.by:
+        d.v.by[x] |= {f"AD|8|{old}": None, f"CK|8|{old}": None, f"PK|8|{old}": None, f"DT|{old}": None, f"TS|8|{old}": share(100) if x < e else None, f"SH|8|{old}|{OWNER}": share(40) if x < e else None}
+        d.v.by[x] |= {f"TS|8|{new}": None, f"SH|8|{new}|{OWNER}": None} if x < e else {}
+    d.w.events.rekeyed = [(at, old, new)]
+    t = 11_796 / 65_535                                                          # of the old one, which has no entry: not the 10% of the new one
+    assert d.exact(new) == [] and sum(d.take().values()) == pytest.approx(t * 3 * RAO / (1 - t) * 0.6)
+    assert [x.hotkey for x in d.epochs({new: OWNER}, [OWNER])] == [old], "the rate for a wallet linked later stands with the stake it had there"
+    d.w.events.rekeyed = [(e - 1, old, new)]
+    assert d.exact(new) == [e - 1], "swapped before the epoch: the new one has the stake at the block before it"
+    d.w.events.rekeyed = [(at, old, new)]
+    d.v.by[before] |= {f"TS|8|{new}": share(100), f"SH|8|{new}|{OWNER}": share(20)}
+    assert sum(d.take().values()) == pytest.approx(0.1 * 3 * RAO / 0.9 * 0.8, rel=1e-3), "a new one with stake of its own earned it itself (the chain can swap a hotkey and leave the stake where it is)"
+    d.v.by[before] |= {f"TS|8|{new}": None, f"SH|8|{new}|{OWNER}": None}
+    for name in (f"SH|8|{old}|{OWNER}", f"TS|8|{old}"):
+        del d.v.by[before][name]
+        assert sum(d.take().values()) == 0, "a value of the old one is missing: the day has its other epochs, as until now"
+
+
+def test_a_hotkey_without_an_entry_takes_the_chains_18_percent():
+    """SN117, from 9,167,000: the owner's hotkey was swapped, the new one had no entry in Delegates for a month, and its dividends stayed what they were. The days had no fee at all"""
+    d, name = between()
+    hot = name.split("|")[2]
+    for x in d.v.by:
+        d.v.by[x][f"DT|{hot}"] = None
+    t = 11_796 / 65_535                                                          # SubtensorInitialDefaultTake of the runtime, the same in specs 413, 430, 467, 509 and 603
+    assert d.take()[f"take:{OWNER}"] == pytest.approx(t * 3 * RAO / (1 - t))
+    for x in d.v.by:
+        d.v.by[x][f"DT|{hot}"] = bytes(2)
+    assert d.take()[f"take:{OWNER}"] == 0, "an entry of 0 is a take of 0"
+    for x in d.v.by:
+        del d.v.by[x][f"DT|{hot}"]
+    with pytest.raises(CR.NotRead):
+        d.take()                                                                 # no answer is no entry: "none" stands in the values only when two connections said so (cut_reads.read_plan, uids.twice)
+
+
+def test_a_day_says_at_which_blocks_it_did_not_look():
+    d, name = between()
+    at = d.looked()[3]
+    assert d.not_looked() == []
+    del d.v.by[at][name]
+    assert d.not_looked() == [at]
+    del d.v.by[A][name]
+    assert d.not_looked() == [], "without its ends, or"
+    del d.v.by[A][f"OH|{OWNER}"]
+    assert d.not_looked() == [], "without the owner's hotkeys the day has no take, and says so itself"
 
 
 def test_an_owner_that_is_not_linked_has_its_own_hotkey_all_the_same():

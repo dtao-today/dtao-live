@@ -48,6 +48,9 @@ class Audit:
 
 
 # ---- the parts
+BAD_RANGE = "audit:range"                        # sync_cursor: first block of the archive range that differed, and its layer
+
+
 def stored_ranges(source: PgSource, block: int, rng: random.Random) -> tuple[str, str | None]:
     s = source.store
     if (gap := s.first_gap(block)) is not None:
@@ -55,9 +58,14 @@ def stored_ranges(source: PgSource, block: int, rng: random.Random) -> tuple[str
     if bad := s.damaged(max(1, block - 7200), block):
         return "", f"{len(bad)} blocks of the last day do not give their checksum, first {bad[0]}"
     rows = s.conn.execute("SELECT layer, lo, hi, checks FROM archive_range ORDER BY layer, lo").fetchall()
-    for layer, lo, hi, checks in rng.sample(rows, min(ARCHIVE_RANGES, len(rows))):
+    kept = source.points.mark(BAD_RANGE)                                        # one that differed last time comes first: others being equal does not settle it
+    again = [r for r in rows if kept is not None and kept[0] and (r[1], bytes([r[0]]) * 32) == (kept[0], bytes.fromhex(kept[1]))]
+    for layer, lo, hi, checks in [*again, *rng.sample(rows, min(ARCHIVE_RANGES, len(rows)))]:
         if s.range_checks(lo, hi, layer) != checks:
+            source.points.set_mark(BAD_RANGE, lo, (bytes([layer]) * 32).hex())
             return "", f"stored events of blocks {lo} to {hi} changed since the load"
+    if again:
+        source.points.set_mark(BAD_RANGE, 0, "00" * 32)
     return f"7,200 blocks and {min(ARCHIVE_RANGES, len(rows))} archive ranges", None
 
 

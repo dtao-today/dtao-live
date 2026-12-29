@@ -22,7 +22,7 @@ from .class_change import WAS, WAS_LOCK
 from .cut_days import Day, Who, World, outdated
 from .cut_hourly import Kept, HourlyChecks, _ends_of, _lock_doc, _marked
 from .cut_live import DbEvents, S, both_checks, covers_of, settled_for
-from .cut_reads import DAY, LOCKS, MID, STAKE, G0, NotRead, Values, day_point
+from .cut_reads import DAY, LOCKS, STAKE, NotRead, Values, day_point, mids
 from .model import Bundle, DayPart, SubnetId
 from .reads import ReadError
 from .redact import clean
@@ -105,8 +105,10 @@ class EpochChecks(HourlyChecks):
     def _ready(self, s: SubnetId, block: int, a: int, since: int) -> tuple[Who, list[int], list[DayPart]] | None:
         """(wallets, window starts, finished days); None: they are not whole yet, the hour or the day makes them"""
         who, starts = self._who(s, block), self._starts(s, block)
+        assert self._events is not None
+        known = World(self._held(), self._events, {s.netuid: who}, {}, before=self._before([s], block))
         rows = [p for p in self.points.day_parts(s, min(starts) - DAY, a) if p.to_block > min(starts)]
-        if any(outdated(p, who) for p in rows) or since < a and not any(p.to_block == a for p in rows):                   # a new link, or the day before is not done yet
+        if any(outdated(p, known.who_at(s.netuid, p.from_block, p.to_block)) for p in rows) or since < a and not any(p.to_block == a for p in rows):                   # a new link, or the day before is not done yet
             return None
         return who, starts, rows
 
@@ -117,7 +119,7 @@ class EpochChecks(HourlyChecks):
         at = dict(self._held().by.get(block, {}))
         docs = [_doc(_lock_doc(s.netuid, DayPart(s, a, block, _ends_of(bundles[s], who[s])), who[s])) for s in past]          # the locks of the score block were read already
         at[LOCKS] = _raw({k: {x: y for d in docs for x, y in d[k].items()} for k in ("locks", "modes", "pledged")})
-        w = World(Values({**self._held().by, block: at}), self._events, {s.netuid: who[s] for s in past}, {}, hubs=self.hubs, keep_rates=self.cheap_links)
+        w = World(Values({**self._held().by, block: at}), self._events, {s.netuid: who[s] for s in past}, {}, hubs=self.hubs, before=self._before(past, block), keep_rates=self.cheap_links)
         w.miner_reads = {k: v for s in past for k, v in self.points.miner_reads(s.netuid).items()}
         w.born = self._born(block)
         self._stakes(w, block)
@@ -146,7 +148,7 @@ class EpochChecks(HourlyChecks):
             ends = _ends_of(b, who)
             part = replace(made[0], parts={k: v for k, v in made[0].parts.items() if k not in ends} | ends)         # a holding that was not read is None, not 0
             firsts, filled = self._first_days(w, s, past, starts)
-            b.day_parts = [*(filled.get(p.from_block, p) for p in past), *firsts, part]
+            b.day_parts = self._days_for(w, b, [*(filled.get(p.from_block, p) for p in past), *firsts, part])
             b.missing.pop("day_parts", None)
             cut, core = both_checks(b)
         except (ReadError, NotRead, KeyError, ValueError) as e:
@@ -223,7 +225,7 @@ class EpochChecks(HourlyChecks):
         """(chain buys, root sales) of (a, b] as Day.core has them, with the pools of the score blocks"""
         assert self._events is not None
         nu, held = sid.netuid, self._held()
-        at = [a, *range(G0 + ((a - G0) // MID + 1) * MID, b, MID), b]
+        at = [a, *mids(a, b), b]
         pool = self.points.pools_at(sid, at)
         for x in at:
             if x not in pool:

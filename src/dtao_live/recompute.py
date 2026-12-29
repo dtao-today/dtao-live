@@ -1,10 +1,16 @@
 """One subnet's score once more, with chain values read afresh from a public archive node.
 
     python -m dtao_live.recompute 51 --config FILE                      after the bootstrap: the subnet at the last score block, all four checks and the score. The wallets, their
-                                                                        trades and the parts of the days come from the database, holdings, locks and pools afresh from the node
+                                                                        trades, the trail of the owner's alpha and the parts of the days come from the database, holdings, locks and
+                                                                        pools afresh from the node
     python -m dtao_live.recompute 51 --node wss://... [--wallets FILE] [--block N]
                                                                         without a database: Owner alpha lock and Rug risk, the two checks that need the state of one block alone.
-                                                                        FILE: JSON [["<coldkey>", "controlled" | "paid" | "passed_on" | "router"], ...]; the owner's keys are read
+                                                                        FILE: JSON [["<coldkey>", "owner_key" | "controlled" | "router" | "other"], ...]. owner_key = a further key of the
+                                                                        owner: the two the chain names at the block, of the subnet and of its owner hotkey, are read and need no line;
+                                                                        controlled = a wallet of the owner side with Tracing on, a payout contract too; router = the subnet's payment
+                                                                        router, which is owner side as well; other = any other wallet: it counts in Rug risk alone, when it holds more
+                                                                        than 10% of circulating. A wallet the owner's alpha went to is no class: it is an "other" one.
+                                                                        It takes about 350 requests to the node, for 35 to 70 wallets, and one to two minutes
     python -m dtao_live.recompute --compare MINE THEIRS                 two live.json files (a path or an https address): every value that differs
 
 The rules are in RULES_FINAL_7_0.md, the formulas in score.py and cut.py."""
@@ -29,6 +35,7 @@ from .score import lock_check, rug_check
 
 VIEWS = {"L": "30", "K": "30k", "L180": "180", "K180": "180k"}      # live.json: the score is show.v.<view>.al[0], the numbers are show.s.<key>, of which the first is the place in the list
 SORT = ("place", "Owner flow", "Rug risk", "Owner alpha lock", "Mcap", "Owner cut lock", "Core flow", "price change")           # the numbers of live.json, show.s
+KINDS = {"owner_key": Cls.OWNER_KEY, "controlled": Cls.CONTROLLED, "router": Cls.ROUTER, "other": None}               # of the list of wallets
 PART, SMALL = 0.005, 0.002                                        # two values are equal when they differ by less than this part or this much: prices move between two blocks
 
 
@@ -51,9 +58,26 @@ def from_state(st: State, netuid: int, wallets: Iterable[tuple[str, str]]) -> Bu
         raise SystemExit(f"STOP: there was no SN{netuid} at block {st.block}")
     keys = {ck for ck in (sub.owner_coldkey, sub.hotkey_coldkey) if ck}
     rows = [Member(sub.sid, ck, Cls.OWNER_KEY, sub.sid.reg_block) for ck in sorted(keys)]
-    rows += [Member(sub.sid, ck, Cls(kind), sub.sid.reg_block) for ck, kind in wallets if ck not in keys]
+    rows += [Member(sub.sid, ck, cls, sub.sid.reg_block) for ck, kind in wallets if ck not in keys and (cls := KINDS[kind]) is not None]
     st.near[netuid] = [ck for ck, _ in wallets]
     return Reads(json.loads(json.dumps(to_json(st)))).bundle(sub.sid, rows, (), lambda *_a: [])
+
+
+def owner_keys(st: State, netuid: int, wallets: Sequence[tuple[str, str]]) -> list[str]:
+    """whose keys were taken as the owner's: a further one that is not in the list would otherwise be missing without a word"""
+    sub = st.subnets[netuid]
+    named = sorted({ck for ck in (sub.owner_coldkey, sub.hotkey_coldkey) if ck})
+    further = sorted({ck for ck, kind in wallets if kind == "owner_key"} - set(named))
+    return [f"owner's wallets: {', '.join(named) or 'none'} (the chain names them), {', '.join(further) or 'none'} (from the list)",
+            "CHECK: an earlier key of the owner is not named by the chain. If the subnet's page on the site shows another one under Owner's wallets, add it to the list as owner_key, or the values are off"]
+
+
+def listed(rows: Iterable[Sequence[str]]) -> list[tuple[str, str]]:
+    """the list of wallets; a class these rules don't have stops it, instead of counting for nothing"""
+    out = [(str(ck), str(kind)) for ck, kind in rows]
+    if bad := sorted({kind for _ck, kind in out} - KINDS.keys()):
+        raise ValueError(f"no such class of a wallet: {', '.join(bad)}. It is one of {', '.join(KINDS)}")
+    return out
 
 
 def amount(check: str, part: str, x: float) -> str:
@@ -118,6 +142,7 @@ def without_database(netuid: int, node: str, block: str, wallets: Sequence[tuple
         link = Link(connector(node))
         at = pin(link, "finalized") if block == "finalized" else pin_older(link, int(block))
         return read_state(link, at.block, [(netuid, ck) for ck, _ in wallets], near="off", at=at)
+    print(f"SN{netuid}: about 350 requests to the node, one to two minutes", file=sys.stderr, flush=True)
     return of_block(patient(read), netuid, wallets)
 
 
@@ -134,8 +159,8 @@ def patient(read: Callable[[], State], sleep: Callable[[float], None] = time.sle
 
 def of_block(st: State, netuid: int, wallets: Sequence[tuple[str, str]]) -> list[str]:
     bundle = from_state(st, netuid, wallets)
-    out = [f"SN{netuid} at block {st.block} ({sum(st.calls.values())} requests), {len(bundle.members)} linked wallets"]
-    for tracing, name in ((True, "with linked wallets"), (False, "owner keys only")):
+    out = [f"SN{netuid} at block {st.block}, {len(bundle.members)} wallets of the owner side", *owner_keys(st, netuid, wallets)]
+    for tracing, name in ((True, "Tracing on, the whole owner side"), (False, "Tracing off, the owner's keys alone")):
         out += [f"{name}:", *lines("Owner alpha lock", lock_check(bundle, tracing)), *lines("Rug risk", rug_check(bundle, tracing))]
     if bundle.pool is not None:
         out.append(f"price {bundle.pool.price_rao / RAO:.6f} TAO. Large holders that are not in the list are not looked for: they can raise Rug risk")
@@ -192,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
         elif a.netuid and a.config:
             out = with_database(a.netuid, a.config)
         elif a.netuid and a.node:
-            out = without_database(a.netuid, a.node, a.block, [(str(ck), str(kind)) for ck, kind in json.loads(a.wallets.read_text())] if a.wallets else [])
+            out = without_database(a.netuid, a.node, a.block, listed(json.loads(a.wallets.read_text())) if a.wallets else [])
         else:
             ap.error("a subnet with --config or --node, or --compare")
     except (ReadError, OSError, ValueError) as e:

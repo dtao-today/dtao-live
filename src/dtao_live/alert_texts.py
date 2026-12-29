@@ -1,6 +1,7 @@
 """What the owner reads in Telegram: one table, alert key -> how it is told and in which words, and the functions that make a message of it.
 
-  LOUD    a message with sound and his tag: the site shows something wrong or old, or he has to do something
+  LOUD    a message of its own: the site shows something wrong or old, or he has to do something. With sound and his tag when he can do something, now or because it is still open
+          after three hours; without both when there is nothing to do yet
   DAILY   no message of its own: one line in the silent summary of the day, when it is still open then
   LOG     only in the log and on the status page
 
@@ -48,6 +49,7 @@ class Rule:
     group: str = ""                          # the incident it belongs to; "" = the first word of its key
     what: str = ""                           # its name under "Affected"
     detail: bool = False                     # the caller's words as well: they are needed to act
+    sound: bool = False                      # with a sound from the first message on, also when he has nothing to do
 
 
 # the order inside SITE is the order of the causes: the first one that is open gives the message its words
@@ -68,13 +70,17 @@ RULES: dict[str, Rule] = {
     # ---- the public numbers
     "nodes:none": Rule(LOUD, "the site is old", "No chain node answers", OLD, "The service asks all nodes again every few seconds and goes on as soon as one answers.",
                        "See which node is down, then start it again:", CHECK, 300, SITE, "all numbers"),
+    "nodes:fork": Rule(LOUD, "the site is old", "Our nodes disagree about the chain", OLD, "The service asks all nodes again every few seconds and goes on as soon as most of them agree.", FORWARD, "", 300, SITE,
+                       "all numbers", True),
     "nodes:stale": Rule(LOUD, "the site is old", "Our nodes get no new blocks", OLD, "The service goes on by itself with the next block.",
                         "Look at a block explorer. If it shows new blocks, restart your own node. If not, the chain itself stands still: then there is nothing to do.", "", 0, SITE, "all numbers"),
-    "events:read": Rule(LOUD, "the site is old", "The chain cannot be read", OLD, "The service tries again with every block, on each of our nodes.", "", "", 900, SITE, "all numbers"),
+    "events:read": Rule(LOUD, "the site is old", "The chain cannot be read", OLD, "The service tries again with every block, on each of our nodes.", "", "", 900, SITE, "all numbers", True),
     "events:gap": Rule(LOUD, "the site is old", "Some blocks are missing", OLD, "The service reads them again.", "", "", 900, SITE, "all numbers"),
     "behind": Rule(LOUD, "the site is old", "The service is still catching up with the chain", OLD, "It reads the missing blocks. The scores go on by themselves after that.", "", "", 900, SITE, "all numbers"),
     "mass": Rule(LOUD, "publishing is stopped", "Publishing is stopped: the prices of many subnets cannot be read", OLD,
                  "The service reads them again every minute, and publishing starts again by itself when at most 20% of the subnets lack their price.", "", "", 0, SITE, "all numbers", True),
+    "mass:held": Rule(LOUD, "so many old scores have one cause: something stands still", "Many subnets show an old score", "These subnets show their last scores with their date. All others are live.",
+                      "The service tries again with every new score.", FORWARD, wait=3 * 3600, detail=True),
     "mass:subnets": Rule(LOUD, "so many at once have one cause most of the time", "Many subnets have a problem at once", "These subnets show their last scores since {since}. All others are live.",
                          "The repairs run by themselves.", FORWARD, detail=True),
     "publish": Rule(LOUD, "publishing fails", "The new numbers cannot be uploaded", OLD, "The service tries again every minute.", "This shows what the file store (Vercel Blob) answers:",
@@ -82,7 +88,7 @@ RULES: dict[str, Rule] = {
     "publish:check": Rule(LOUD, "the site shows something wrong", "The site shows other numbers than the service sent", "Since {since} the public file is not the one the service made.",
                           "Every upload is read back and compared, and the next one replaces it.", "", "", 900, SITE, "scores"),
     "scores": Rule(LOUD, "the scores on the site are old", "The scores on the site are old", "The last scores went up at {since}.",
-                   "The service tries again with every block.", "", "", 0, SITE, "scores"),
+                   "The service tries again with every block.", "", "", 0, SITE, "scores", sound=True),
     "prices": Rule(LOUD, "the prices on the site are old", "The prices on the site are old", "The last prices went up at {since}. The scores are updated separately.",
                    "The service asks for new prices every 30 seconds.", "", "", 0, SITE, "prices"),
     "pools": Rule(LOUD, "the site shows no price", "Some subnets have no price: {subnets}", "They say \"pending\" since {since}. All other subnets are live.", "The service reads them again every minute.", "", "", 1800,
@@ -91,29 +97,47 @@ RULES: dict[str, Rule] = {
                           "The service tries again with every update.", "", "", 1800, SITE, "subnet pages"),
     "parts": Rule(LOUD, "the subnet pages are old", "The subnet pages get no new numbers", "The table on the front page is live. The subnet pages are as they were at {since}.",
                   "The service makes them again after every score.", "", "", 1800, SITE, "subnet pages"),
+    # ---- something is wrong inside, and the site is live
+    "values": Rule(LOUD, "what depends on this value stands still until a new release", "The chain gives a value in another form", "What depends on it keeps its last numbers with their time. Everything else is live.",
+                   "The service looks again at every new chain version.", CODE, wait=300, detail=True),
+    "error": Rule(LOUD, "a part of the service fails again and again", "A part of the service does not work", "The site is live. If scores are affected, there is a separate message.",
+                  "The service tries this part again, at least once an hour.", FORWARD, wait=1800, detail=True),
+    "events:hole": Rule(LOUD, "some numbers can be wrong", "Blocks are missing in the database", "The site is live and goes on. Some numbers can be wrong.",
+                        "The service asks all nodes for these blocks every hour.", "An archive node has them: look whether one is in config.toml and answers.", wait=1800, detail=True),
+    "events:unread": Rule(LOUD, "some numbers can be wrong", "The events of some blocks cannot be decoded", "The site is live and goes on without these events. Some numbers can be wrong.",
+                          "The service tries these blocks again every 10 minutes.", CODE, detail=True),
+    "nodes:key": Rule(LOUD, "the paid node is the only help when our own one fails", "A node refuses us: {text}", FINE, "The other nodes do its work.",
+                      "Look at the account of this provider: the key or the plan may have ended.", wait=3600),
+    "nodes:away": Rule(LOUD, "nobody would notice until the last node fails too", "A node is of no use for more than a day: {text}", FINE, "The other nodes do its work.", "Look what is wrong with it, or take it out of config.toml:", CHECK),
+    "clock": Rule(LOUD, "times on the site and all delays are measured with it", "The clock of this server is wrong", FINE, "", "Set the time of the server, then look at the answer:", "timedatectl", wait=1800, detail=True),
     # ---- publishing or scores on hold
     "audit": Rule(LOUD, "some numbers can be wrong", "The daily check found a difference", "The site is live and goes on. Some numbers can be wrong.",
                   "The service reads again from the nodes what differs, works the scores out again and repeats the check every hour. This message changes when it is clean.", FORWARD, detail=True),
     "unknown": Rule(LOG, "of releases before 0.2.15: their open message still has to end", "The scores are paused: the chain sends an event the service does not know", group="paused", what="scores"),
     "upgrade": Rule(LOG, "of releases before 0.2.15: their open message still has to end", "The scores are paused since the chain upgrade", group="paused", what="scores"),
-    "hold": Rule(LOUD, "publishing is stopped", "Publishing is on hold: {last}", OLD, "It was stopped by hand and stays so until somebody releases it.", "When the reason is over:", "docker/dtao.sh service release {last}", detail=True),
+    "hold": Rule(LOUD, "publishing is stopped", "Publishing is on hold: {last}", OLD, "It was stopped by hand. The service ends the hold by itself after 24 hours.", "When the reason is over earlier:", "docker/dtao.sh service release {last}", detail=True),
     # ---- single subnets: one message for all of them (subnets_fact)
     "subnets": Rule(LOUD, "the message made of the four below", "", does="The service tries again with every new score, about once a minute.", group=SUBNETS),
-    "expired": Rule(LOUD, "the service had 36 to 48 hours to repair it and could not; the public score is gone", "", you=FORWARD, group=SUBNETS),
+    "expired": Rule(LOUD, "its score is gone from the site: somebody has to look why there is no new one", "", you=FORWARD, group=SUBNETS),
     "subnet": Rule(LOUD, "the repairs did not help; the subnet gets no new score until somebody looks at it", "", you=FORWARD, wait=900, group=SUBNETS, detail=True),
     "fell": Rule(LOUD, "a subnet has no score for more than 15 minutes", "", wait=900, group=SUBNETS),
     "held": Rule(LOUD, "a subnet shows an old score for more than 15 minutes", "", wait=900, group=SUBNETS),
     # ---- the host
-    "disk": Rule(LOUD, "the service stops when the disk is full", "{text}", FINE, "The service stops itself before the disk is full.", "Free some space. This shows what is big:", "du -xhd2 / 2>/dev/null | sort -h | tail -20"),
-    "disk:database": Rule(LOUD, "the service stops when the disk is full", "{text}", FINE, "The service stops itself before the disk is full.", "Free some space. This shows what is big:",
+    "disk": Rule(LOUD, "no new numbers when the disk is full", "{text}", FINE, "The service stops writing before the disk is full, and goes on by itself when there is room.", "Free some space. This shows what is big:", "du -xhd2 / 2>/dev/null | sort -h | tail -20"),
+    "disk:database": Rule(LOUD, "no new numbers when the disk is full", "{text}", FINE, "The service stops writing before the disk is full, and goes on by itself when there is room.", "Free some space. This shows what is big:",
                           "docker system df -v"),
     "disk:backups": Rule(LOUD, "no new backup fits", "{text}", FINE, "", "Free some space in backup_dir.", wait=1800),
     "backup": Rule(LOUD, "without a backup a broken disk costs days", "{text}", FINE, "It touches LAST_OK in backup_dir after each good backup.", "Look at your backup job.", ""),
+    "backup:place": Rule(LOUD, "a broken disk would take the database and its backup", "The newest backup is on the disk of the database", FINE, "The next backup, tomorrow, is moved when there is room.",
+                         "Free some space on the disk of the backups.", detail=True),
     "backup:disk": Rule(LOUD, "no backup is made", "The disk of the backups is not mounted", FINE, "No backup is made until it is back.", "Mount the disk and make a backup:",
                         "mount -a"),
     "quota": Rule(LOUD, "subnet pages stop when the month's uploads are used up", "The uploads of this month are nearly used up", "The site is live. The subnet pages are updated less often.",
                   "The service saves uploads, so that the front page stays live until the end of the month.", "Look at the usage page of Vercel Blob. The limit is blob_puts_month in config.toml.", detail=True),
     # ---- the silent summary
+    "nodes:odd": Rule(DAILY, "the numbers come from the nodes that agree", "One node follows another chain and is not used: {text}", wait=0),
+    "events:two": Rule(DAILY, "the block most nodes name is stored", "Two nodes gave different answers for a block, please forward: {text}", wait=0),
+    "hold:ended": Rule(DAILY, "only a person opens a hold", "{text}", wait=0),
     "nodes:switch": Rule(DAILY, "the numbers are live from the next node, and the service goes back by itself", "Our first node is not used, another one does its work: look at the first one", wait=3600),
     "chain": Rule(DAILY, "nothing stops and nothing changes by itself; it can wait for the morning", "The chain has changed, please open an issue with this line: {text}"),
     "lent": Rule(DAILY, "no market cap on a few subnets; read again every minute", "No market cap, because open longs could not be read: {subnets}", wait=3600),
@@ -121,17 +145,23 @@ RULES: dict[str, Rule] = {
     "parts:some": Rule(DAILY, "a few subnet pages are older, all others are live", "Some subnet pages are not up to date: {subnets}", wait=3600),
     "slow": Rule(DAILY, "the numbers are live, only later than planned", "New numbers come up later than planned", wait=3600),
     "search": Rule(DAILY, "a new wallet of an owner is found later", "The hourly search for wallets of the owners is late", wait=3600),
-    "cut": Rule(DAILY, "the last value is shown for 36 hours; after that \"expired\" is loud", "Owner cut lock and Core flow are not up to date", wait=3600),
-    "cut:hour": Rule(DAILY, "the last value is shown for 36 hours; after that \"expired\" is loud", "The hourly update of Owner cut lock and Core flow is late", wait=3600),
+    "cut": Rule(DAILY, "the last value is shown, with its date", "Owner cut lock and Core flow are not up to date", wait=3600),
+    "cut:hour": Rule(DAILY, "the last value is shown, with its date", "The hourly update of Owner cut lock and Core flow is late", wait=3600),
     "cut:second": Rule(DAILY, "a second calculation that nothing on the site waits for", "The daily second calculation of Owner cut lock is late", wait=24 * 3600),
-    "cut:archive": Rule(DAILY, "the last value is shown for 36 hours; after that \"expired\" is loud", "Old days are missing that only an archive node has: {subnets}", wait=3600),
+    "cut:archive": Rule(DAILY, "the last value is shown, with its date", "Old days are missing that only an archive node has: {subnets}", wait=3600),
     "cut:epoch": Rule(DAILY, "the value of the last hour is used", "The two ways to count Owner cut lock differ, the hourly value is used: please forward", wait=0),
     "cut:check": Rule(DAILY, "the value of the daily check is used", "The hourly and the daily Owner cut lock differ, the daily value is used: please forward", wait=0),
     "cut:loop": Rule(DAILY, "the hourly values go on", "One day of Owner cut lock never gets done: please forward", wait=3600),
     "cut:lock": Rule(DAILY, "one owner has no Owner cut lock, all other subnets go on", "It is not known who got a lock, please forward: {text}", wait=0),
     "second": Rule(DAILY, "the other checks of the audit passed", "The stored events could not be compared with SQD for days", wait=0),
+    "miners": Rule(DAILY, "the lists of before are used; only a wallet of an owner that registered since is linked later", "The lists of miners are not up to date", wait=0),
+    "trail:files": Rule(DAILY, "only the tracing page shows older files, it says of which block", "The files of the tracing page are not up to date: {text}", wait=0),
+    "trail": Rule(DAILY, "the last score of the subnet stays, with its date; it is asked for again every hour", "No node could answer for a day what Owner flow needs from an old block: {text}", wait=0),
+    "old_data": Rule(DAILY, "the site runs with the data of before; only price changes and charts of old days are less exact", "The update could not repair the old data, please forward: {text}", wait=0),
+    "pools:other": Rule(DAILY, "the first read is kept and used from then on", "A pool was read twice with different values, please forward: {text}", wait=0),
     "sqd": Rule(DAILY, "our own nodes count, nothing on the site waits for it", "SQD has other events than our nodes, please forward: {text}", wait=0),
     "second:node": Rule(DAILY, "the other checks of the audit passed", "No second node has confirmed the stored events for more than a day", wait=0),
+    "values:unseen": Rule(DAILY, "what is read still says what it is, and an empty map is noticed", "The present chain version could not describe itself, please forward: {text}"),
     "clean": Rule(DAILY, "only old rows stay longer in the database", "The daily clean-up of the database was not finished", wait=24 * 3600),
     "tables": Rule(DAILY, "the database works, only with more disk or time than it needs", "Tables of the database need care, please forward: {text}"),
     "publish:old": Rule(DAILY, "no page asks for these files", "Old copies of subnet pages could not be deleted", wait=24 * 3600),
@@ -140,7 +170,7 @@ RULES: dict[str, Rule] = {
     "former": Rule(LOG, "known for weeks and over by itself; on the status page", "Owner cut lock and Core flow say \"pending\" after a change of owner: {subnets}"),
 }
 DEFAULT = Rule(LOUD, "a key that is not in this table: better once too often", "The service reports a problem", "See the status page.", "", "Open an issue with this message.", detail=True)
-CAUSES = ("nodes:none", "nodes:stale", "events:read", "events:gap", "behind")       # these give a site incident its words even while their own waiting time still runs
+CAUSES = ("nodes:none", "nodes:fork", "nodes:stale", "events:read", "events:gap", "behind")       # these give a site incident its words even while their own waiting time still runs
 RANK = {k: i for i, k in enumerate(RULES)}
 
 
@@ -269,6 +299,12 @@ def subnets_fact(facts: Sequence[Fact], now: float) -> Fact:
     return Fact("subnets:" + ",".join(sorted(f.key for f in facts)), first.text if rule(first.key).detail else "", min(f.since for f in facts), title=said, lines=tuple(lines), asks=any(asks(f) for f in facts))
 
 
+def held_line(facts: Sequence[Fact], now: float) -> Fact:
+    """for the summary: subnets that show an old score, all in one line"""
+    since = min(f.since for f in facts)
+    return Fact("held", "", since, title=f"{names([f.key for f in facts])}: the last score is shown, the oldest is of {when(since, now)}")
+
+
 def title(f: Fact, now: float) -> str:
     return f.title or _fill(rule(f.key).title, f, now)
 
@@ -291,7 +327,7 @@ def problem(f: Fact, now: float, tag: Tag, remind: float | None = None, back: fl
         lines.append(f"<b>You:</b> {_fill(you, f, now)}" + (f"\n<code>{run}</code>" if run else ""))
     elif remind is None:
         lines.append("Nothing to do now. This message changes when it is over.")
-    return "\n".join([*lines, *([t] if (t := tag.html()) else [])])
+    return "\n".join([*lines, *([t] if (you or r.sound or f.asks or remind is not None) and (t := tag.html()) else [])])
 
 
 def news(versions: Sequence[tuple[int, int, int]], kinds: Mapping[str, tuple[bool, int, set[int]]], tag: Tag) -> str:
@@ -309,7 +345,9 @@ def news(versions: Sequence[tuple[int, int, int]], kinds: Mapping[str, tuple[boo
 
 
 def asks(f: Fact) -> bool:
-    return f.asks or bool(rule(f.key).you)
+    """does the message come with a sound and his name"""
+    r = rule(f.key)
+    return f.asks or bool(r.you) or r.sound
 
 
 def solved(x: Incident, now: float) -> str:

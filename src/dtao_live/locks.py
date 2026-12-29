@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from .model import RAO, LockPoint
-from .reads import PinnedReader, ReadError, account, integer, key_account, lock_now, plain, prefix, rules, ss58
+from .reads import Lost, PinnedReader, ReadError, account, integer, key_account, lock_now, plain, prefix, rules, ss58
 
 ROUNDING = 10**6                                      # 0.001 alpha, or 1e-6 of the total: every change of a total rounds once
 
@@ -29,12 +29,21 @@ def read_locks(r: PinnedReader) -> Locks:
     tau = integer(r.link.do("UnlockRate", lambda s: s.query("SubtensorModule", "UnlockRate", block_hash=r.pin.hash),
                             lambda v: None if plain(v) else "zero"), "UnlockRate")
     decays = {(account(k[0]), integer(k[1], "netuid")): bool(plain(v)) for k, v in modes}
-    every = [((account(k[0]), integer(k[1], "netuid"), account(k[2])), integer(v["locked_mass"], "locked_mass"), integer(v["last_update"], "last_update"), False) for k, v in rows]
+    every, odd = [], dict[int, str]()
+    for k, v in rows:                                       # one odd lock is the matter of its own subnet
+        n = integer(k[1], "netuid")
+        try:
+            every.append(((account(k[0]), n, account(k[2])), integer(v["locked_mass"], "locked_mass"), integer(v["last_update"], "last_update"), False))
+        except (KeyError, TypeError, ReadError) as e:
+            odd.setdefault(n, f"a lock has another form: {type(e).__name__} {str(e)[:100]}")
+    if not every:
+        raise Lost(f"no lock can be read: {next(iter(odd.values()))}")
     every += [((ck, n, hk), mass, last, True) for (n, ck), (hk, mass, last) in read_pledged(r).items()]
     out: dict[tuple[str, int, str], LockPoint] = {}
     for (ck, n, hk), mass, last, pledged in every:
         if not 0 < last <= r.pin.block:
-            raise ReadError(f"lock of {ck} on {n}: last_update {last}")
+            odd.setdefault(n, f"lock of {ck} on {n}: last_update {last}")
+            continue
         perpetual = decays.get((ck, n), True) is False
         now = lock_now(mass, perpetual, r.pin.block - last, tau)
         if now:
@@ -43,7 +52,7 @@ def read_locks(r: PinnedReader) -> Locks:
     by: dict[int, list[LockPoint]] = defaultdict(list)
     for (_ck, n, _hk), x in sorted(out.items()):
         by[n].append(x)
-    return Locks(dict(by), compare_totals(by, read_totals(r, tau)))
+    return Locks(dict(by), compare_totals(by, read_totals(r, tau)) | odd)
 
 
 def read_pledged(r: PinnedReader) -> dict[tuple[int, str], tuple[str, int, int]]:

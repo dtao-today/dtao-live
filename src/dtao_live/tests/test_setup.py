@@ -35,9 +35,11 @@ def load(tmp_path, text):
     return settings.load(tmp_path / "c.toml")
 
 
-def test_without_settings_it_is_the_example(make, tmp_path):
-    a, b = load(tmp_path, make()), load(tmp_path, TEMPLATE)
-    assert a == b and a.calls_s == 5 and a.publish_mode == "dry"
+def test_the_two_example_files_name_the_same_nodes_and_settings(make, tmp_path):
+    env = script("make_config").settings((ROOT / ".env.example").read_text())
+    a, b = load(tmp_path, make(**env)), load(tmp_path, TEMPLATE)
+    assert a == b and a.calls_s == 5 and a.publish_mode == "dry" and [(e["name"], e.get("keep_blocks", 0)) for e in a.endpoints] == [("own", 250), ("archive", 0)]
+    assert [e["name"] for e in load(tmp_path, make()).endpoints] == ["archive"], "without a node for the present the archive node does it"
 
 
 def test_the_nodes_of_the_environment(make, tmp_path):

@@ -140,10 +140,10 @@ class Teller:
             top = T.subnets_fact(mine, now)
         else:
             top = min([*mine, *(f for f in facts if f.key in T.CAUSES)], key=lambda f: T.rank(f.key))
-            top = replace(top, since=min(f.since for f in mine))
+            top = replace(top, since=min(f.since for f in mine), asks=any(T.asks(f) for f in mine if f.ripe))            # the cause gives the words, but the sound is that of all that is open
         other = x is not None and bool(top.lines) and not {f.key for f in mine} & set(x.keys)          # other subnets than those of the solved message
         if x is None or x.solved is not None and (other or now - x.solved > REOPEN_S):
-            n = self.send(T.problem(top, now, self.tag), True)
+            n = self.send(T.problem(top, now, self.tag), T.asks(top))              # nothing for him to do: no sound. The reminder after REMIND_S always has something, and a sound
             if n is None:
                 return x
             x = Incident(now, since=top.since, ids=[n], told=now, asked=T.asks(top))
@@ -164,6 +164,8 @@ class Teller:
         if top.key != x.top or not {f.key for f in mine} <= set(x.keys):
             self._show(x, top, mine, now)
         wait = BACK_S if x.back is not None and not x.reminders else DAY_S if x.reminders else REMIND_S
+        if all(f.key.startswith("held:") for f in mine):                     # its last score stays for as long as it takes: told once, then a line in the summary
+            return x
         if now - x.told >= wait and (n := self.send(T.problem(top, now, self.tag, now - (x.back or x.since)), True, x.ids[0])) is not None:
             x.ids.append(n)
             x.told, x.reminders = now, x.reminders + 1
@@ -188,7 +190,7 @@ class Teller:
             if done is None:
                 return False
             if not done:                                                 # the message is gone from the chat
-                n = self.send(T.problem(fact, now, self.tag, back=x.back), True)
+                n = self.send(T.problem(fact, now, self.tag, back=x.back), T.asks(fact))
                 if n is None:
                     return False
                 x.ids[0] = n
@@ -277,7 +279,10 @@ class Alerts:
         """for information: a line in the next summary that is sent for another reason"""
         log.info("%s: %s", key, text)
         now = self.clock()
-        self.memory.put(f"{key}:{now:.0f}", Open(clean(text)[:MAX_STORED], now, gone=now))
+        at = f"{key}:{now:.0f}"
+        if (had := self.memory.all().get(at)) is not None:                       # two of the same second
+            text = had.text if text in had.text else f"{had.text}; {text}"
+        self.memory.put(at, Open(clean(text)[:MAX_STORED], now, gone=now))
 
     def tick(self) -> None:
         now = self.clock()
@@ -356,9 +361,11 @@ class Alerts:
             """not just what an incident left behind"""
             return now - x.opened >= DAY_S or not any(a <= x.opened <= b for a, b in windows)
         due = [Fact(k, x.text, x.opened) for k, x in rows.items() if x.gone is None and now - x.opened >= T.rule(k).wait and own(x)]
+        if held := [Fact(k, x.text, x.opened) for k, x in self.open().items() if k.startswith("held:") and now - x.opened >= REMIND_S]:
+            due.append(T.held_line(held, now))
         over = [(Fact(k, x.text, x.opened), x.gone - x.opened) for k, x in rows.items() if x.gone is not None and not k.startswith("links") and own(x)]
         links = [x.text for k, x in sorted(rows.items()) if k.startswith("links")]
-        text = T.summary(due, over, links, sum(x.solved is None for x in incidents), now)
+        text = T.summary(due, over, links, sum(x.solved is None and not all(k.startswith("held:") for k in x.keys) for x in incidents), now)
         if text is not None and self.teller.send(text, False) is None:
             return
         for k, x in rows.items():

@@ -1,5 +1,5 @@
-"""The stake of the payout routers at the ends of the old days, from the release: with Tracing off, Owner cut lock needs it where a window begins (cut.router_payouts), and those days
-were made before the service read it. Later days have it from the daily check. So no window start asks an archive for it."""
+"""The stake of the payout routers at the ends of the old days, from the release. No check of this release reads it: with Tracing off the owner's part of what a router paid out is
+told by the trail (cut.miner_pay). Releases up to 0.2.15 need it where a window begins, so the days keep it as long as a host can go back to one of them."""
 from __future__ import annotations
 
 import gzip

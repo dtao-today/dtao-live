@@ -144,6 +144,7 @@ class PriceStep:
     stop: threading.Event = field(default_factory=threading.Event)
     packs: dict[str, int] | None = None                    # the same: the packs of subnet files that are online (packs.py)
     charts: dict[str, int] | None = None                   # the same: the packs of price charts that are online (price_chart.py)
+    trail: dict[str, list[Any]] | None = None              # the same: the trail files that are online (trail_files.py)
     usd: Callable[[], dict[str, Any]] = dict                                     # {"usd": ...} or {}: usd.py
     told: threading.Event = field(default_factory=threading.Event)              # a new live.json is online and this file does not name it yet
     told_at: float = 0.0
@@ -198,7 +199,7 @@ class PriceStep:
 
     def _signs(self) -> dict[str, Any]:
         """what the page is told beside the prices. While scores are on hold no new packs are made and the last good ones stay named"""
-        return self.usd() | ({"ask": self.ask_s} if self.ask_s else {}) | ({"packs": self.packs} if self.packs else {}) | ({"charts": self.charts} if self.charts else {})
+        return self.usd() | ({"ask": self.ask_s} if self.ask_s else {}) | ({"packs": self.packs} if self.packs else {}) | ({"charts": self.charts} if self.charts else {}) | ({"trail": self.trail} if self.trail else {})
 
     def _once(self) -> bool:
         told = self.told.is_set()
@@ -224,7 +225,7 @@ class PriceStep:
             at = pin(node.link(), "finalized")
         if self.block is not None and at.block <= self.block:
             if told and self.doc is not None:                                  # no newer block yet: the same prices, with the name of the new live.json
-                return self._send(out, {**{k: v for k, v in self.doc.items() if k not in ("packs", "usd", "charts")}, "live": self.live, **self._signs()}, told)
+                return self._send(out, {**{k: v for k, v in self.doc.items() if k not in ("packs", "usd", "charts", "trail")}, "live": self.live, **self._signs()}, told)
             raise ReadError(f"no block after {self.block} at {node.name}")
         with _short():
             x = read_step(PinnedReader(node.link(), at), basis)

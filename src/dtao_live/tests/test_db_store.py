@@ -15,7 +15,7 @@ from dtao_live.db import load_archive as LA
 from dtao_live.db import migrate
 from dtao_live.db.codec import EXTRA_IDX, LAYOUTS, Row, decode, digest, encode, from_chain, trouble, wanted
 from dtao_live.db.points import Points
-from dtao_live.db.store import Block, Conflict, EventStore
+from dtao_live.db.store import Block, EventStore
 from dtao_live.follower import NEW_FORM, old_rules
 from dtao_live.model import CheckValue, Cls, DayPart, LockPoint, Member, PoolPoint, Result, SubnetId, View, WalletPoint
 from dtao_live.nodes import Stop
@@ -134,11 +134,11 @@ def test_commit_is_read_back_exactly_and_twice_is_nothing(store):
     assert len(store.rows(10, 10)) == 4
 
 
-def test_the_same_block_with_other_content_stops_and_changes_nothing(store):
+def test_a_stored_block_that_comes_with_other_content_stays_and_is_told(store):
     store.commit_blocks([block(10, [added(K[0], 100)])], (10, h(10)))
-    with pytest.raises(Conflict, match="block 10"):
-        store.commit_blocks([block(10, [added(K[0], 101)]), block(11, [added(K[0], 5)])], (11, h(11)))
-    assert store.cursor() == (10, h(10)) and [r.amount2 for r in store.rows(10, 11)] == [100]
+    said = []
+    assert store.commit_blocks([block(10, [added(K[0], 101)]), block(11, [added(K[0], 5)])], (11, h(11)), other=said.append) == 1
+    assert store.cursor() == (11, h(11)) and [r.amount2 for r in store.rows(10, 11)] == [100, 5] and len(said) == 1 and said[0].startswith("block 10: stored")
 
 
 def test_a_kill_inside_the_commit_leaves_no_half_block():
@@ -159,8 +159,33 @@ def test_reads_by_wallet_subnet_and_inflow(store):
     raw = [bytes.fromhex(k[2:]) for k in K]
     assert [r.name.split(".")[1] for r in store.wallet_rows([raw[1]], 0, 99)] == ["StakeAdded", "StakeTransferred"]
     assert len(store.subnet_rows(7, 0, 99)) == 2 and store.subnet_rows(7, 10, 99) == []
+    assert [[r.name.split(".")[1] for r in store.wallet_rows(raw[:2], 0, 99, n)] for n in (7, 8, 9)] == [["StakeAdded", "StakeTransferred"]] * 2 + [[]], "both sides of a move name their subnet"
     assert len(store.extrinsic_rows({(10, 2)})) == 2
+    assert [(r.block, r.xt) for r in store.extrinsic_rows({(10, 1), (10, None), (11, 1), (11, 2)})] == [(b, x) for b, x in ((10, 1), (11, 1))], "a pair, not each block with each extrinsic"
     assert store.inflows(7, 0, 99, 100) == [raw[0]] and store.inflows(7, 0, 99, 101) == []
+
+
+def test_a_transfer_to_another_hotkey_counts_with_its_legs_alone(store):
+    """the amount of StakeAndHotkeyTransferred is TAO, not alpha: until 0.2.15 it was added to the alpha received"""
+    from dtao_live.cut_live import DbEvents
+    from dtao_live.model import Kind, Move
+    from dtao_live.pgsource import PgSource
+    move = ev(S + "StakeAndHotkeyTransferred", {"originColdkey": K[0], "destinationColdkey": K[1], "originHotkey": K[7], "destinationHotkey": K[6], "originNetuid": 1, "destinationNetuid": 1,
+                                                         "amount": str(77 * 10**9)}, 2)
+    b = 8_420_700
+    store.set_cursor(b - 1, None)
+    store.commit_blocks([block(b, [ev(S + "StakeRemoved", [K[0], K[7], str(77 * 10**9), str(5 * 10**9), 1, "0"], 2), added(K[1], 5 * 10**9, 1, 2), move])], (b, h(b)))
+    assert store.inflows(1, 0, b, 5 * 10**9) == [bytes.fromhex(K[1][2:])] and store.inflows(1, 0, b, 5 * 10**9 + 1) == []
+    p = Points(store)
+    p.refresh_estimates([A], b)
+    assert store.conn.execute("SELECT alpha FROM holder_estimate").fetchall() == [(5 * 10**9,)]
+    m = Move(sid=A, block=b, event_idx=2, coldkey=AD[0], hotkey=AD[7], kind=Kind.XFER_OUT, alpha=5 * 10**9, tao=None, peer=AD[1])
+    assert DbEvents(PgSource(store), b).transfer_tao(m) == [77 * 10**9]
+
+
+def test_the_holes_of_a_range(store):
+    store.commit_blocks([block(n, []) for n in (10, 11, 14, 15, 19)], (19, h(19)))
+    assert store.gaps(19) == [12, 13, 16, 17, 18] and store.gaps(19, 3) == [12, 13, 16] and store.gaps(14) == [12, 13] and store.gaps(11) == []
 
 
 def test_damage_and_holes_are_found(store):
@@ -311,20 +336,22 @@ def test_a_miner_deposit_comes_back_and_a_row_of_0_2_8_reads_not_known(store):
     assert p.load_state(1000).wallets[1, AD[2]].miner_deposit is None
 
 
-def test_a_pool_of_the_past_never_changes(store):
-    p, st = Points(store), state()
+def test_a_pool_that_was_read_never_changes_and_a_start_that_was_worked_out_does(store):
+    """0.2.16: nothing stops for it. A window start is worked out from the reads around it: with more of them it is worked out better"""
+    p, st, told = Points(store), state(), []
+    p.note = lambda *x: told.append(x)
     p.save_state(st, "own")
     again = state(1010)
     p.save_state(again, "own")                                             # the same window starts, the same values
-    bad = state(1020)
-    bad.pool_starts[180][1] = pool(A, 70, x=1)
-    with pytest.raises(Conflict):
-        p.save_state(bad, "own")
-    assert p.last_state_block() == 1010
+    better = state(1020)
+    better.pool_starts[180][1] = pool(A, 70, x=1)
+    p.save_state(better, "own")
+    assert told == [] and p.load_state(1020).pool_starts[180][1] == pool(A, 70, x=1) == p.load_state(1000).pool_starts[180][1]
     other = state(1030)                                                    # a later block has 1010 as its window start
     other.starts[30][1], other.pool_starts[30][1] = 1010, dataclasses.replace(again.pools[1], repay_alpha=5)
-    with pytest.raises(Conflict):
-        p.save_state(other, "own")
+    p.save_state(other, "own")
+    assert p.last_state_block() == 1030 and p.load_state(1030).pool_starts[30][1] == again.pools[1]
+    assert told == [("pools:other", "block 1030: 1 pools were read before with other values, the first one is SN1 at block 1010")]
 
 
 def test_member_rows_are_closed_not_changed(store):
@@ -380,6 +407,7 @@ def test_miner_reads_estimates_and_day_parts(store):
     assert sorted(p.candidates(A, 2)) == sorted([AD[0], AD[3]]) and p.candidates(A, 10)[2:] == [AD[1]] and p.candidates(B, 10) == []
     p.refresh_estimates([A], 100)                                          # again: replaced, not added
     assert len(p.candidates(A, 10)) == 3
+    assert p.estimates([A, B], [AD[1], AD[2], AD[3], AD[7]]) == {(1, AD[1]): 10**9, (1, AD[3]): 9 * 10**9} and p.estimates([B], AD) == {}
     store.commit_blocks([block(101, [ev(S + "StakeRemoved", [K[0], K[7], "1", str(9 * 10**9), 1, "0"]), added(K[2], 20 * 10**9, 1)])], (101, h(101)))
     p.refresh_estimates([A, B], 101)                                       # only the new block is read for A, the whole life for B
     assert p.candidates(A, 10) == [AD[2], AD[1]] and p.candidates(B, 10)[0] == AD[2]
@@ -532,3 +560,13 @@ def test_the_same_again_writes_nothing(store):
             asked.append(versions())
         assert asked[0] == asked[1] != asked[2]
     assert p.kept_checks(A, "cut", 900) or type(store.conn).__name__ == "Duck"
+
+
+def test_the_rows_of_an_hour_before_the_update_have_no_groups_the_pages_do_not_know(store):
+    """rehearsal of 28 Dec 2026: until the first hour with the new rules a page could not be made on 25 subnets"""
+    from dtao_live.db.points import Points
+    from dtao_live.model import CheckValue, SubnetId, View
+    p, sid = Points(store), SubnetId(1, 5)
+    p.keep_check(sid, View.L30, "cut", 10, CheckValue(50.0, 3, rows=[{"group": "paid", "coldkey": "a"}, {"group": "owner_key", "coldkey": "b"}, {"group": "passed_on", "coldkey": "c"}]), "hourly")
+    block, value, _covers = p.kept_checks(sid, "cut", 20)[View.L30]
+    assert (block, value.value, value.as_of) == (10, 50.0, 10) and [r["coldkey"] for r in value.rows] == ["b"]

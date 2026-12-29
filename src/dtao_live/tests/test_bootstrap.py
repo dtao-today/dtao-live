@@ -12,6 +12,7 @@ import pytest
 from dtao_live import bootstrap as B
 from dtao_live import cut as C
 from dtao_live import cut_days as CD
+from dtao_live import miner_lists as ML
 from dtao_live import cycle, miner_facts, nodes, past, reads, sign_inputs, slow_price
 from dtao_live.cut_reads import HOUR, Values, hour_point
 from dtao_live.cut_trim import HOURS
@@ -71,9 +72,9 @@ def test_pools_and_slow_prices_of_recorded_answers():
 def test_the_miners_of_a_day_from_recorded_answers():
     """SN43: the owner's coldkey has 80% of the incentive with a second hotkey, and that is held back by the chain. SN44 has two mechanisms"""
     x = 9_695_009
-    got = B.miner_day(Link(Recorded()), x, x + 7200, [s.sid for s in SUBNETS.values()], lambda n, _a, _b: None if n == 44 else 1000)
+    got = ML.miner_day(Link(Recorded()), x, x + 7200, [s.sid for s in SUBNETS.values()], lambda n, _a, _b: None if n == 44 else 1000)
     assert set(got) == {43} and got[43] == pytest.approx(DOC["expect"]["miners"]["43"]) and sum(got[43].values()) == pytest.approx(200, rel=0.01) and got[43]["?"] == 0
-    both = B.miner_day(Link(Recorded()), x, x + 7200, [s.sid for s in SUBNETS.values()], lambda *_: 1000)
+    both = ML.miner_day(Link(Recorded()), x, x + 7200, [s.sid for s in SUBNETS.values()], lambda *_: 1000)
     assert both[44] == pytest.approx(DOC["expect"]["miners"]["44"]) and "5HjMs5JDrLH3Hknmfm1gDq7nFYAv6M7t9v3EWMctSRXJS9HC" not in both[43]
 
 
@@ -86,15 +87,15 @@ def test_a_zero_only_one_connection_saw_is_an_error():
 # ---------------------------------------------------------------- what is worked out from them
 def test_large_miners_and_days_that_tell_nothing():
     day = {"7": {"a": 97.0, "b": 2.0, "c": 1.0, "?": 0.0}, "8": {"a": 1.0, "?": 1.0}}
-    got = B.big_miners([day, {"7": {"c": 100.0, "?": 50.0}}], ())
+    got = ML.big_miners([day, {"7": {"c": 100.0, "?": 50.0}}], ())
     share = miner_facts.BIG * 100
     assert got == {7: sorted(k for k, x in day["7"].items() if k != "?" and x >= share)}              # neither SN8 nor the second day: too much of it has no known owner
 
 
 def test_a_registration_soon_after_the_first_tao():
-    sub = {5: Subnet(SubnetId(5, 1000), None, None, 1100)}
+    sub = {5: SubnetId(5, 1000)}
     seen = {(5, "a"): {900, 2000}, (5, "b"): {1500 + miner_facts.WITHIN + 1}, (5, "c"): {3000}, (6, "a"): {2000}}
-    assert B.registered({"a": 500, "b": 1500}, seen, sub) == {5: {"a": 2000} if 2000 - 500 <= miner_facts.WITHIN else {}}
+    assert ML.registered({"a": 500, "b": 1500}, seen, sub) == {5: {"a": 2000} if 2000 - 500 <= miner_facts.WITHIN else {}}
 
 
 # ---------------------------------------------------------------- days of older runtimes
@@ -369,7 +370,7 @@ def test_a_registration_is_listed_once_under_the_key_of_its_block(b, monkeypatch
         if silent and r.pin.block == D - 34:
             return {}
         return {TR.ck(h): TR.ck(then if r.pin.block == D - 34 else now) for h, (then, now) in hot.items() if TR.ck(h) in hotkeys}
-    monkeypatch.setattr(B, "owners_of", owners_of)
+    monkeypatch.setattr(ML, "owners_of", owners_of)
     everything(b, B.STEPS[:3])
     asked.clear()
     everything(b, B.STEPS[:4])

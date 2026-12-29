@@ -16,6 +16,7 @@ from .inputs import known as lent_known
 Doc = dict[str, Any]
 CHECKS = (("size", "lock"), ("rug", "rug"), ("nc", "cut"), ("imp", "flow"))      # name on the page data, field of Result
 SIDE = ("owner_key", "controlled")
+GOT = ("from_owner", "former_owner")               # set A of the rules: wallets outside the owner side with alpha from the owner (10.3), and those of a former owner (10.16)
 SHOWN = 0.005                                                                    # %, half of the last decimal the page shows
 BLOCKED = {"size": "size", "rug": "rug", "nc": "received_locked", "imp": "impact"}
 TAKE_PARTS = {"cut": "owner_slot", "router": "router_mining", "self_mine": "self_mining", "validator": "validator_take"}
@@ -109,21 +110,33 @@ def next_blocked_by(grade: int | None, res: Doc) -> list[str]:
     return [BLOCKED[k] for k, _ in CHECKS if g[k] is not None and g[k] < grade + 1]
 
 
-def rug_without_unpaid(res: Doc, paid: frozenset[str]) -> tuple[float | None, float, int | None]:
-    """(Rug risk, their unlocked alpha, final grade) when the large holders with no link and no payment from the owner are left out"""
+def rug_without_unpaid(res: Doc, got: frozenset[str]) -> tuple[float | None, float, int | None]:
+    """(Rug risk, their unlocked alpha, final grade) when the large holders with no link to the owner and no alpha from the owner are left out"""
     rug = res["rug"]
     if rug["value"] is None:
         return None, 0.0, None
-    loose = total([r for r in rug["rows"] if r["group"] == "large_holder" and r["coldkey"] not in paid], "unlocked")
+    away = [r for r in rug["rows"] if r["group"] == "large_holder" and r["coldkey"] not in got and not r.get("has_account")]
+    loose = total(away, "unlocked")
     p = rug["parts"]
-    owed = [p.get(k, 0.0) - total([r for r in rug["rows"] if r["group"] == "large_holder" and r["coldkey"] not in paid], k) / RAO for k in ("borrowed_tao", "lent_alpha")]
+    owed = [p.get(k, 0.0) - total(away, k) / RAO for k in ("borrowed_tao", "lent_alpha")]
     value = rug_pct(p["alpha_in"], p["unlocked"] - loose, p.get("tao_in", 0.0), *(max(x, 0.0) for x in owed))
     nums = {"size": res["lock"]["value"], "rug": value, "nc": res["cut"]["value"], "imp": res["flow"]["value"],
             "nothing_kept": bool(res["cut"]["parts"].get("nothing_kept"))}
     return value, loose, RULES.grade(nums) if res["grade"] is not None else None
 
 
-def lock_block(res: Doc, paid: frozenset[str], c: Ctx) -> Doc:
+def got_wallets(*views: Doc) -> frozenset[str]:
+    """the wallets with alpha from the owner, by the flow rows of these views"""
+    return frozenset(r["coldkey"] for res in views for r in res["flow"]["rows"] if r["coldkey"] and r["group"] in GOT)
+
+
+def score_without_unlinked(res: Doc, got: frozenset[str]) -> int | None:
+    """the score without the large holders that have no link to the owner and no alpha from the owner, the last line under the score on a subnet's page; None = the same as the score, or there is none"""
+    grade = rug_without_unpaid(res, got)[2] if res["grade"] is not None else None
+    return None if grade == res["grade"] else grade
+
+
+def lock_block(res: Doc, got: frozenset[str], c: Ctx) -> Doc:
     """the lock parts of one view, alpha and % of circulating; {} when the check has no value"""
     lock = res["lock"]
     if lock["value"] is None:
@@ -134,7 +147,7 @@ def lock_block(res: Doc, paid: frozenset[str], c: Ctx) -> Doc:
         return total(rows, key, groups) / RAO
     side, side_rel, back, back_rel = part(SIDE), part(SIDE, "releasing"), part(("backer",)), part(("backer",), "releasing")
     keys, controls = part(("owner_key",)), part(("controlled",))
-    by_paid = total([r for r in rows if r["group"] == "backer" and r["coldkey"] in paid], "locked") / RAO
+    by_paid = total([r for r in rows if r["group"] == "backer" and r["coldkey"] in got], "locked") / RAO
     out = {"own_keys_alpha": keys, "controls_alpha": controls, "owner_side_alpha": side, "owner_side_releasing_alpha": side_rel,
            "owner_side_permanent_alpha": side - side_rel, "backers_alpha": back, "backers_releasing_alpha": back_rel,
            "backers_permanent_alpha": back - back_rel, "backers_paid_by_owner_alpha": by_paid, "backers_third_party_alpha": back - by_paid,
@@ -202,6 +215,7 @@ def take(res: Doc, c: Ctx) -> Doc:
         "not_measured_reason": unread_cut(res, c)}
     if p.get("nothing_kept"):
         out["noise_floor_applied"] = True
+    out |= {f"{k}_alpha": p[k] for k in FORMER_PARTS if p.get(k)}
     return out | as_of(res["cut"], c)
 
 
@@ -213,6 +227,9 @@ def as_of(check: Doc, c: Ctx, name: str = "as_of") -> Doc:
 
 def share_of(x: float | None, e: float) -> float | None:
     return None if x is None or not e else x / e
+
+
+FORMER_PARTS = ("lock_release_former_owner", "new_locks_former_owner")      # after a change of owner without a key swap: what of these two is the former owner's (rules 10.17)
 
 
 def own_unlocked(row: Doc) -> float:
@@ -236,20 +253,20 @@ def _rug_parts(res: Doc, c: Ctx) -> Doc:
     return out
 
 
-def _v6(res: Doc, c: Ctx, paid: frozenset[str]) -> Doc:
+def _v6(res: Doc, c: Ctx, got: frozenset[str]) -> Doc:
     v6: Doc = {"block": c.block, "rule": f"v{RULES_VERSION}", "lock_null_reason": res["lock"]["why_null"], "rug_null_reason": res["rug"]["why_null"]}
     if res["rug"]["value"] is not None:
         v6["rug_parts"] = _rug_parts(res, c)
         v6["line_pct"] = 10.0
     if c.tracing and res["rug"]["value"] is not None:
-        value, loose, grade = rug_without_unpaid(res, paid)
+        value, loose, grade = rug_without_unpaid(res, got)
         v6 |= {"rug_without_untied": value, "untied_above_line_unlocked_alpha": loose, "grade_without_untied": grade}
     return v6
 
 
-def score(res: Doc, c: Ctx, paid: frozenset[str]) -> Doc:
-    """rows[].score. `paid` = wallets the owner side paid or that got owner alpha passed on"""
-    lk, tk = lock_block(res, paid, c), take(res, c)
+def score(res: Doc, c: Ctx, got: frozenset[str]) -> Doc:
+    """rows[].score. `got` = wallets with alpha from the owner"""
+    lk, tk = lock_block(res, got, c), take(res, c)
     p, net = res["cut"]["parts"], tk["net_real"]
     e, circ, rug = tk["e_alpha_window"], c.circulating, res["rug"]["value"]
     side_free = total(res["rug"]["rows"], "unlocked", SIDE) if rug is not None else None
@@ -277,7 +294,7 @@ def score(res: Doc, c: Ctx, paid: frozenset[str]) -> Doc:
         "nc_locked_alpha": p.get("new_locks"), "nc_net_alpha": net_alpha, "net_real_alpha": net_alpha, "net_real_pct": _pct(net, 1.0),
         "net_scored_pct": _pct(net, 1.0) or 0.0, "paid_out_router_alpha": p.get("router_paid"), "paid_out_payroll_alpha": p.get("payroll"),
         "paid_out_real_alpha": paid_out, "paid_out_real_pct": _pct(paid_out, e), "recycled_alpha": p.get("recycled"),
-        "recycled_pct": _pct(p.get("recycled"), e), "no_income": bool(p.get("nothing_kept")) and c.traded, "v6": _v6(res, c, paid),
+        "recycled_pct": _pct(p.get("recycled"), e), "no_income": bool(p.get("nothing_kept")) and c.traded, "v6": _v6(res, c, got),
         "window_start_block": c.start, "window_days_used": c.used, "window_days_actual": int(c.used),
         "mcap": {"block": c.block, "price_tau": price, "all_alpha": circ, "protocol_alpha": prot, "value_tau": cap, "supply": supply(c.pool),
                  "source": "pool and price reads at the score block"}} | as_of(res["cut"], c, "nc_as_of")

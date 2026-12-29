@@ -15,12 +15,15 @@ from dtao_live import status_page
 from dtao_live.cut import CORE_LEGS
 from dtao_live.cut_hourly import HourlyChecks
 from dtao_live.cut_live import differences
+from dtao_live.db.codec import encode
+from dtao_live.ledger_feed import NOT_READ
 from dtao_live.model import Cls, Member, SubnetId, View
 from dtao_live.nodes import Nodes
 from dtao_live.reads import ReadError
 from dtao_live.tests import test_db_reads as TR
 from dtao_live.tests.pgtest import BOTH, connect
 from dtao_live.tests.test_cut_live import ACTIVE, D, SID, SM, W, CutWorld, link, routers, weights  # noqa: F401 - routers is a fixture
+from dtao_live.tests.test_db_store import ev
 from dtao_live.tests.test_service import acc, event, pay
 
 RAO, HOUR, DAY = TR.RAO, CR.HOUR, CR.DAY
@@ -236,6 +239,43 @@ def test_a_lock_change_counts_in_the_next_score_block(w):
     assert "acts_at" not in w.cut().parts and w.cut().as_of == D + 2 * HOUR
 
 
+def test_a_check_that_was_held_back_keeps_the_other_one_from_nothing(w):
+    """Owner cut lock is still of the hour before, whose open day is gone: it waits. Core flow is of this hour and counts the sale since"""
+    from dtao_live.model import View
+    w.begin()
+    w.emissions(D + 40)
+    w.hour(D + HOUR)
+    old = w.points.kept_checks(SID, "cut", D + HOUR)
+    w.emissions(D + HOUR + 40)
+    w.hour(D + 2 * HOUR)
+    w.lock(w.chain.head + 3, 300, 50_300)
+    seen, acts = [], w.svc.hourly.acts_now
+
+    def held_back(b, cut, core):
+        got = acts(b, old if b.sid == SID else cut, core)
+        if b.sid == SID:
+            seen.append([(per[View.L30][0], per[View.L30][1].parts) for per in got])
+        return got
+    w.svc.cycle.acts_now = held_back
+    w.step()
+    (h_cut, cut), (h_core, core) = seen[-1]
+    assert (h_cut, h_core) == (D + HOUR, D + 2 * HOUR) and cut["acts_wait"] == 1 and "acts_wait" not in core and core["acts_at"] == w.svc.outcome.block
+
+
+def test_a_day_whose_payouts_wait_to_be_worked_out_again_keeps_the_value_of_the_hour(w):
+    """paid_miners.py marks the days of an older release at the start: until the next hour made them again their payouts are not those of now"""
+    from dtao_live.cut_days import AGAIN
+    w.begin()
+    w.emissions(D + 40)
+    w.hour(D + HOUR)
+    w.points.add_day_parts([dataclasses.replace(p, parts=dict(p.parts) | {AGAIN: 1}) for p in w.points.day_parts(SID, 0, D)])
+    w.lock(w.chain.head + 3, 300, 50_300)
+    w.step()
+    assert w.cut().parts["acts_wait"] == 1 and "acts_at" not in w.cut().parts and (w.cut().value, w.cut().as_of) == (0.0, D + HOUR)
+    w.hour(D + 2 * HOUR)
+    assert not any(AGAIN in p.parts for p in w.points.day_parts(SID, 0, D)) and round(w.kept()["L30"][1].parts["new_locks"]) == 300
+
+
 def test_a_lock_that_left_without_an_event_counts_too(w):
     """a stake transfer takes a lock along; only the chain's own lock tells"""
     w.to(D - 10, deep=True)
@@ -331,7 +371,7 @@ def test_a_failed_read_leaves_the_last_hour_and_is_told_after_three_hours(w):
     w.svc.cycle.acts_now = None
     w.to(D + 2 * HOUR + 3)
     w.step(blocks=2)
-    assert w.points.hour_cursor() == D + HOUR and "lock maps empty" in w.svc.hourly.note and w.svc.hourly.failed
+    assert w.points.hour_cursor() == D + HOUR and any("lock maps empty" in t for t in w.said), "no state of the hour, so no hour either"
     assert w.kept()["L30"][0] == D + HOUR
     w.to(D + 4 * HOUR + 40)
     w.svc.care()
@@ -436,6 +476,63 @@ def test_our_own_node_is_enough_for_the_hours(w):
     assert [n for name, n in asked if name == "checks"] == []
 
 
+# ---- a chain read of the trail that is not there yet
+def no_trail(w, monkeypatch) -> list[bool]:
+    """while the first entry is True, the trail of SN1 lacks a chain read"""
+    real, lost = w.source.bundle, [True]
+
+    def bundle(sid, block, *a, **kw):
+        b = real(sid, block, *a, **kw)
+        if lost[0] and sid == SID:
+            b.ledgers, b.missing["ledger"] = {}, NOT_READ
+        return b
+    monkeypatch.setattr(w.source, "bundle", bundle)
+    return lost
+
+
+def test_a_check_that_waits_for_a_read_of_the_trail_never_takes_the_place_of_a_value(w, monkeypatch):
+    def core():
+        block, x = w.kept(name="core_flow")["L30"]
+        return block, x.value
+    w.begin()
+    w.emissions(D + 40)
+    first = w.hour(D + HOUR)["L30"]
+    had = core()
+    assert had[0] == D + HOUR and had[1] is not None
+    lost = no_trail(w, monkeypatch)
+    w.to(D + 2 * HOUR + 3)
+    w.step(blocks=2)
+    assert w.points.hour_cursor() == D + HOUR and w.kept()["L30"] == first and core() == had and NOT_READ in w.svc.hourly.note, "the hour is tried again, and nothing was stored"
+    lost[0] = False
+    w.step(blocks=2)
+    had = core()
+    assert w.points.hour_cursor() == had[0] == w.kept()["L30"][0] == D + 2 * HOUR and had[1] is not None
+
+    held = w.kept()["L30"]                                                     # both checks need the trail: miner pay comes from it (RULES 10.3.6)
+    lost[0] = True                                                             # and now nobody ever answers: the others get their hours, and SN1 keeps what it has, with its time
+    w.to(D + 3 * HOUR + 3)
+    for _ in range(4):
+        w.step(blocks=2)
+    assert w.points.hour_cursor() == D + 3 * HOUR and w.kept()["L30"] == held and core() == had
+    w.to(D + DAY + 3)
+    for _ in range(8):
+        w.step(blocks=2)
+    assert w.points.cut_cursor() == D + DAY and w.kept()["L30"] == held and core() == had, "nor does the daily check store it"
+
+
+def test_the_first_check_of_all_says_that_it_waits_for_the_trail(w, monkeypatch):
+    """a subnet without any value before: the page needs the reason"""
+    no_trail(w, monkeypatch)
+    w.states.passed = lambda _sid: None
+    w.to(D + 6, deep=True)
+    for _ in range(4):
+        w.step(blocks=2)
+    assert w.points.cut_cursor() == D
+    for name in ("cut", "core_flow"):
+        block, x = w.kept(name=name)["L30"]
+        assert block == D and x.value is None and x.why_null == NOT_READ, name
+
+
 # ---- commands
 def test_the_service_is_built_with_both(monkeypatch):
     import inspect
@@ -443,26 +540,25 @@ def test_the_service_is_built_with_both(monkeypatch):
     assert "HourlyChecks(source, nodes, cycle.lists.hubs)" in text and "DailyChecks(source, nodes, cycle.lists.hubs)" in text
 
 
-def test_a_paid_wallet_that_locks_gets_its_credit_with_its_holding_of_the_score_block(w):
+def test_what_a_wallet_with_alpha_from_the_owner_locks_is_no_new_lock_of_the_owner(w):
+    """rule 7.4 has no credit for it: only locks the owner side made count, in both views"""
     w.state.modes[777, 1] = False                                               # set to permanent long before it locks anything: no change of mode in the window
     w.begin()
     w.emissions(D + 40)
     pay(w, 1, 1001, 777, 5_000, D + 60)
     before = w.hour(D + HOUR)["L30"][1]
-    assert before.parts["new_locks"] == 0
     at = w.chain.head + 4
     w.state.locks.append((777, 1, 3001, 0, at))
     w.lock(at, 4_000, 4_000, -1)
     w.step()
-    x = w.cut()
-    row = next(r for r in x.rows if r["coldkey"] == TR.ck(777) and "new_locks" in r)
-    assert x.parts["acts_at"] == w.svc.outcome.block and row["cap"] == row["new_locks"] == pytest.approx(4_000)      # 5,000 got, 1,000 of it not locked
-    assert w.cut("K30").parts["new_locks"] == 0
+    for v in ("L30", "K30"):
+        x = w.cut(v)
+        assert x.parts["acts_at"] == w.svc.outcome.block and x.value is not None and x.parts["new_locks"] == before.parts["new_locks"] == 0 and TR.ck(777) not in {r["coldkey"] for r in x.rows}
 
 
 # ---- a window that starts exactly where a stored day starts
 def empty_start(w):
-    """a paid wallet without a lock where the window starts; the stored day there knows its amounts and not its mode, as the days of our start folder"""
+    """a wallet without a lock where the window starts; the stored day there knows its amounts and not its mode, as the days of our start folder"""
     pay(w, 1, 1001, 777, 5_000, D + 60)
     w.hour(D + HOUR)
     first = w.points.day_parts(SID, ACTIVE, D + HOUR)[0]
@@ -475,6 +571,8 @@ def empty_start(w):
 def test_the_mode_of_an_empty_lock_at_the_window_start_is_read_when_the_day_lacks_it(w):
     """SN106 got no value, SN9 18.2 instead of 14.2, SN28 another release. The daily check read that block for other subnets"""
     w.state.modes[777, 1] = False                                               # permanent since before the window
+    w.points.apply_detection([Member(SID, TR.ck(777), Cls.CONTROLLED, 9_771_500, None, "first_tao", ((9_771_500, 1),), "made")], [], w.points.detect_cursor())
+    w.source.store.copy_rows([encode(ACTIVE - 10, 0, ev(SM + ".PerpetualLockUpdated", {"coldkey": acc(777), "netuid": 1, "enabled": True}))])
     w.begin()
     w.emissions(D + 40)
     name = empty_start(w)
@@ -483,7 +581,7 @@ def test_the_mode_of_an_empty_lock_at_the_window_start_is_read_when_the_day_lack
     w.lock(at, 4_000, 4_000, -1)
     x = w.hour(D + 2 * HOUR)["L180"][1]
     row = next(r for r in x.rows if r["coldkey"] == TR.ck(777) and "new_locks" in r)
-    assert x.why_null is None and row["cap"] == row["new_locks"] == pytest.approx(4_000) and w.points.day_parts(SID, ACTIVE, D)[0].parts[name] == 1
+    assert x.why_null is None and row["new_locks"] == pytest.approx(4_000) and w.points.day_parts(SID, ACTIVE, D)[0].parts[name] == 1
 
 
 def test_the_daily_check_reads_that_mode_too(w):
@@ -590,7 +688,7 @@ def test_exact_reads_of_a_day_leave_a_silent_node_at_once(w, monkeypatch, name):
     monkeypatch.setattr(CL, "make_day", lambda world, *a: (world.asks.add(miner) if "|".join(map(str, miner)) not in world.miner_reads else None,
                                                            world.lock_asks.add(lock) if D - 60 not in world.values.by else None, ("day", a))[-1])
     assert real is not CL.make_day
-    world = World(CR.Values({}), None, {1: Who()}, {})
+    world = World(CR.Values({}), CL.DbEvents(w.source, D), {1: Who()}, {})
     assert x._make(world, [(SID, D - DAY, D)], []) == [("day", (SID, D - DAY, D))]
     assert two.asked == ["own", "paid", "paid"]
 

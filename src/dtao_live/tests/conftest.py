@@ -26,6 +26,8 @@ if "DTAO_FACTS" not in os.environ:
     price = {str(n): 214_748_365 for n in range(1, 144)}                       # 0.05 TAO for every subnet on every day
     (folder / "slow_prices.json.gz").write_bytes(gzip.compress(json.dumps({str(b): price for b in range(4_924_800, 9_800_000, 7_200)}).encode(), 1))
 
+from dtao_live.tests import key_check
+
 OURS = ("/data/work/", "/data/out/", "/data/status/", "/config/", "/var/lib/", "/var/backups/", "/run/postgresql/", "/var/run/postgresql/")
 OPENS = {"open", "os.listdir", "os.scandir", "os.mkdir", "os.rename", "os.remove", "os.rmdir", "os.chmod", "os.link", "os.symlink", "os.truncate", "shutil.rmtree"}
 HERE = str(Path(__file__).resolve().parents[3]) + "/"             # the code itself may lie there
@@ -46,6 +48,7 @@ def _watch(event: str, args: tuple) -> None:
 
 
 sys.addaudithook(_watch)
+key_check.watch()
 
 
 @pytest.fixture(autouse=True)
@@ -53,3 +56,10 @@ def own_folders_only():
     seen.clear()
     yield
     assert not seen, f"this test touches the service: {sorted(set(seen))}"
+
+
+@pytest.fixture(autouse=True)
+def keys_of_the_real_chain():
+    key_check.wrong.clear()
+    yield
+    assert not key_check.wrong, f"the chain has no such key: {key_check.wrong[:3]}"

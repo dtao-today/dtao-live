@@ -10,6 +10,7 @@ import logging
 import math
 import re
 import time
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -28,15 +29,17 @@ from .db.points import Points
 from .detect import Detection, Swap, apply, detect_live, is_keyless, is_open
 from .detect_signs import LATER, MADE, RULES_NOW, detect_deep, other_side
 from .holders import LINE, NEAR_FRAC
+from .ledger_reads import LedgerReads
 from .model import RAO, Bundle, CheckValue, Cls, Member, Result, SubnetId, View, WalletPoint
 from .nodes import Nodes, within
 from .old_questions import CONTRACT, MINER, PRICES, UPLOADER, USED, OldQuestions, undecided
 from .pgsource import PgSource, address
 from .pool_grid import PoolGrid
 from .publish import SCORES_ONLY
-from .reads import REG_UNREAD, Link, Pin, PinnedReader, ReadError, State, Subnet, read_deposits, read_state, read_subnets, trading, with_deposits
+from .reads import REG_UNREAD, Link, Lost, Pin, PinnedReader, ReadError, State, Subnet, read_deposits, read_state, read_subnets, trading, with_deposits
 from .score import score
 from .settings import Settings
+from .one_wallet import wallets_of
 from .owner_links import Owners
 from .payout_status import Judged
 from .sign_inputs import EVENT_SIGNS, Known, known, sign_inputs
@@ -52,6 +55,8 @@ TOP_CANDIDATES = 4000
 DEPOSITS_S = 10                      # seconds for each node, when the miner deposits could not be read with the block
 SLOW_S = 5                           # a subnet that takes longer is named in the log
 SEARCH_S = 10                        # seconds of a cycle for full wallet searches (all wallets, whole history); 142 subnets need 140 to 260 s (23 Dec), an hour has 60 cycles
+LEDGER_S = 40.0                      # seconds for all chain reads of one score that the trail of the owner's alpha asks for
+LEDGER_ROUNDS = 4                    # an answer for the trail of the owner's alpha can lead to one more question; then the subnet waits for the next score
 AGAIN_S = 300                        # a subnet is searched after an act at most this often: an owner can send a grain of alpha in every block
 PROOF_AHEAD = 50                     # blocks: a subnet is searched again when its near-10% list would not hold this much longer (a small one: before the hour is over)
 PROOF_AGAIN_S = 600                  # but not more often than this, when no search can prove it
@@ -60,7 +65,7 @@ CONTRACTS_S = 3600                   # the list of all contracts is read again
 PRICE_DAYS = 40                      # days of slow prices read in one search, when a release is older than that
 ASK_MOST = 200                       # exact reads of one round, the oldest first: they use up what a wallet can pass on, and most later ones are then not needed
 NEED_ROUNDS = 4                      # exact miner reads asked for by the detection, then once more over the same range
-KEEP_DAILY = 10_800                  # blocks (36 h) a kept Owner cut lock may be shown
+KEEP_DAILY = 10_800                  # blocks (36 h) a kept Owner cut lock counts in a new score. After that the last whole score stays, with its date (held.py)
 TOO_OLD = "older than 36 hours"
 
 
@@ -96,10 +101,12 @@ class Cycle:
         self.prices = slow_price.SlowPrices(slow_price.packed() | self.points.slow_prices())
         self.store = source.store
         self.grid = PoolGrid(self.points, source.pool_trades)
+        self.held: dict[tuple[int, str], int] = {}                             # (netuid, wallet) -> rao it held at the last score block, of those that were read
         self.proofs: dict[int, tuple[SubnetId, int, list[str], int]] = {}      # netuid -> the last proven list near 10%: its block, wallets, circulating
         self.circulating: dict[int, int] = {}                  # netuid -> alpha in circulation at the last score block
         self.searched: dict[int, tuple[SubnetId, float]] = {}  # netuid -> its last full wallet search
         self.open_links: dict[int, dict[str, str]] = {}        # netuid -> wallet -> why its link could not be decided in the last full search: it stays as it is
+        self.replaced: dict[int, int] = {}                     # netuid -> the block behind which its events were replaced, of this cycle (points.links_again)
         self.wanted: dict[int, str] = {}                       # netuid -> the act after which it is to be searched, until that is done
         self.tested: set[int] = set()                          # subnets this process has searched
         self.saved_at: dict[int, float] = {}                   # netuid -> its last search because its list would soon have run out
@@ -118,6 +125,9 @@ class Cycle:
         self.between: Callable[[], Any] = lambda: None         # called once, when the block's state is stored and before its scores: the subnet pages of the block before are finished by then
         self.took: tuple[float, ...] = ()                      # seconds of the last cycle: wallets, chain reads, scores
         self.epochs: Any = None                                 # cut_epochs.py: reward values of every epoch up to the score block; None = switched off
+        self.trail_turn: Collection[SubnetId] = ()              # whose bundle the service wants after the scores, for the tracing page (trail_files.py)
+        self.trail_bundles: dict[SubnetId, Bundle] = {}
+        self.ledger: LedgerReads | None = None                  # chain reads for the trail of the owner's alpha
         self.acts_now: Callable[[Bundle, Any, Any], Any] | None = None         # cut_hourly.py: both checks with what happened since their hour
 
     # ---- connections
@@ -219,6 +229,10 @@ class Cycle:
         lo = self.points.detect_cursor()
         if lo is None:
             raise LookupError("no wallet classes: run the bootstrap first")
+        marks = self.points.links_again()
+        self.replaced = {n: b for n, b in marks.items() if n in subnets and b >= subnets[n].sid.reg_block}
+        self.points.links_done({n: b for n, b in marks.items() if n in subnets and n not in self.replaced})            # of the subnet that had this number before
+        self.wanted |= dict.fromkeys(self.replaced, "events that were replaced")
         late = self.old.begin({s.sid for s in subnets.values()})
         self.points.add_miner_reads(late.get(MINER, {}))
         self.points.add_account_reads(late.get(USED, {}))
@@ -274,6 +288,7 @@ class Cycle:
         rows = [difference(w.members, w.rows) for w in ready]
         with self.points.conn.transaction():
             self.points.apply_detection([m for new, _ in rows for m in new], [m for _, closed in rows for m in closed], pin.block)
+            self.points.links_done({w.sid.netuid: self.replaced[w.sid.netuid] for w in ready if w.sid.netuid in self.replaced})
         self._first_use(m for w in ready for m in w.rows)
         self._uploaders(m for w in ready if w.sid.netuid in found for m in w.rows)
         return {n: w.notes for n, w in work.items()}, frozenset(n for n in found if n in due)
@@ -315,6 +330,11 @@ class Cycle:
                                     [*self.source.owner_changes(lo, hi), *fresh])
         self.wanted |= {n: why for n, why in now.items() if n in subnets}
 
+    def search(self, nets: Mapping[int, str]) -> None:
+        """these subnets are searched with one of the next scores: netuid -> why"""
+        if self._on_acts():
+            self.wanted = dict(nets) | self.wanted
+
     def _told(self, found: Mapping[int, Detection], work: Mapping[int, Work], due: Collection[int], acted: Mapping[int, str]) -> None:
         """the hourly search is the check on the other one: a link that only it finds is written down"""
         for n in found:
@@ -355,14 +375,15 @@ class Cycle:
             raise ReadError("the owner was not read at the block")
         before = swapped_keys.missing(sid, members, swaps, owner.no_keys)       # each of them can have paid somebody at any time since the registration
         rows = [*members, *before]
-        start = min(lo, was.lo or lo) if members and not before else sid.reg_block             # not ok: from the start of the suspicious range, every payee again
+        back = self.replaced.get(sid.netuid)                                   # events behind it were replaced: a link from one that is gone ends only when every payee is looked at
+        start = max(min(lo, was.lo or lo, lo if back is None else back), sid.reg_block) if members and not before else sid.reg_block      # not ok: from the start of the suspicious range, every payee again
         miners = self.lists.mined.get(sid.netuid, frozenset())                  # their whole TAO history is read: hourly, and when a linked wallet paid one just now
         linked = {m.coldkey for m in members if is_open(m)}
-        mined = miners if deep or start < lo or any(dst in miners and src in linked for src, dst in reached) else None
+        mined = miners if deep or start < lo or back is not None or any(dst in miners and src in linked for src, dst in reached) else None
 
         def live(rows: Sequence[Member], reads: Mapping[str, bool], again: bool) -> Detection:
             return detect_live(sid, start, block, rows, owner, self.source.moves, miner_reads=reads, tao_transfers=self.source.tao_transfers, mined=mined, rebuild=again)
-        whole = was.status != OK or bool(before) or (deep and self.old.look_again(sid))
+        whole = was.status != OK or bool(before) or back is not None or (deep and self.old.look_again(sid))
         d = self._settled(sid, lambda reads: live(rows, reads, whole), held=rows, whole=whole)
         return Work(sid, members, apply(rows, d), dict(d.not_evaluated), lambda rows: self._settled(sid, lambda reads: live(rows, reads, True), held=rows))
 
@@ -404,11 +425,12 @@ class Cycle:
     def _signs(self, w: Work, block: int, swaps: tuple[Swap, ...], owners: Owners) -> Detection:
         """the control signs on whole histories, with the inputs of the snapshot (sign_inputs.py)"""
         accounts, keys = self.points.account_reads(), {m.coldkey for m in w.rows if m.cls is Cls.OWNER_KEY and is_open(m)}
+        sub = next((s for s in (self.all.get(w.sid.netuid),) if s is not None and s.sid == w.sid), None)
         x = sign_inputs(self.lists, self.facts, w.sid, owners=owners, slow_price=self.prices, alpha_from=lambda ws: self.source.alpha_from(ws, block),
                         acts_on=lambda ws: self.source.acts_on(ws, block), tests=EVENT_SIGNS,
-                        first_trade=lambda wallets: self.source.first_acts(wallets, block), accounts=accounts, no_keys=old_proxies.no_keys(w.sid, w.rows, keys, swaps), contracts=self.contracts,
+                        first_trade=lambda wallets: self.source.first_acts(wallets, block), accounts=accounts, no_keys=self.source.no_keys(sub, w.rows, keys, swaps, block) if sub else old_proxies.no_keys(w.sid, w.rows, keys, swaps), contracts=self.contracts,
                         contract_reads=self.contract_reads, judged=self.source.judged.setdefault(w.sid, Judged()),
-                        key_spans=self.source.key_spans(sub, swaps, block, owners.eras) if (sub := self.all.get(w.sid.netuid)) is not None and sub.sid == w.sid else None)
+                        key_spans=self.source.key_spans(sub, swaps, block, owners.eras) if sub else None)
         d = self._settled(w.sid, lambda reads: detect_deep(w.sid, block, w.rows, swaps, self.source.moves, self.source.tao_transfers, miner_reads=reads, inputs=x), accounts, w.rows)
         w.notes |= d.not_evaluated
         self.open_links[w.sid.netuid] = {k.removeprefix("wallet:"): why for k, why in d.not_evaluated.items() if "second owner not decided" in why or "no slow price" in why}
@@ -489,8 +511,16 @@ class Cycle:
         swaps = [(s.block, s.old, s.new) for s in self.source.swaps(pin.block)]
         pairs = set(pairs_needed(members, swaps))
         watch: dict[int, tuple[int, set[str]]] = {}
+        partners: dict[int, set[str]] = {}
         if before is not None:
             watch = self._watch(before, pin.block, subnets, swaps)
+            if not self.held:                                                       # after a start
+                self.held = _holdings(self.points.load_state(before))
+            partners = self._same_wallets(subnets, {n: cks for n, (_from, cks) in watch.items()}, swaps)
+            for n, more in partners.items():
+                if n in watch:
+                    watch[n][1].update(more)                                      # not read = no proof
+                pairs |= {(n, ck) for ck in more}
             pairs |= {(n, ck) for n, (_from, cks) in watch.items() for ck in cks}
         candidates = {n: self.points.candidates(s.sid, TOP_CANDIDATES) for n, s in subnets.items() if n in near_of}
 
@@ -506,20 +536,26 @@ class Cycle:
                 del per[n]
         if before is not None:
             carry_near(st, watch, {n: p[3] for n, p in self.proofs.items()})
+        for n, more in partners.items():                                          # an address of such a wallet was not read: nobody knows what the wallet holds
+            if n in st.subnets and (lost := sorted(ck for ck in more if st.wallets.get((n, ck)) is None)):
+                st.near[n], st.missing[f"near:{n}"] = None, f"holding of {', '.join(lost[:3])} not read: another address of a wallet that can be near 10%"
         self._remember(st)
+        self.held = {at: rao for at, rao in self.held.items() if at in st.wallets and st.wallets[at] is None} | _holdings(st)          # asked and not answered: the last known one stays
         self.circulating = {n: x for n, p in st.pools.items() if p is not None and (x := p.circulating) is not None}
         return st
 
     def _deposits(self, pin: Pin, st: State) -> None:
-        """the miner deposits were not read with the block: every node is asked once more, the one that failed last, each for a few seconds. When none has them Rug risk is not known,
-        the last settled values stay, and the next score block asks again"""
+        """the miner deposits were not read with the block: every node is asked once more, the one that failed last, each for a few seconds. When none has them no subnet can have
+        a score: the last ones stay with their time, and the next score block asks again"""
+        why = st.missing["deposits"]
         for node in sorted(self.nodes.order(pin.block), key=lambda n: n is self.nodes.active):
             try:
                 with within(DEPOSITS_S):
                     with_deposits(st, read_deposits(PinnedReader(node.link(), pin)))
                 return
             except (ReadError, TimeoutError, KeyError, TypeError, ValueError) as e:                 # also an answer of another form
-                log.warning("block %s: the miner deposits were not read at %s: %s", pin.block, node.name, clean(str(e))[:200])
+                log.warning("block %s: the miner deposits were not read at %s: %s", pin.block, node.name, why := clean(f"{type(e).__name__}: {e}")[:200])
+        raise Lost(f"the miner deposits cannot be read at any node: {why}")
 
     def _remember(self, st: State, only: Container[int] | None = None) -> None:
         """the lists (only: of these subnets) that were proven at this very block; a carried list keeps the block, the wallets and the circulating alpha of its proof"""
@@ -557,6 +593,19 @@ class Cycle:
             out[n] = (start, {*near, *got, *(ck for b, ck in aside.get(n, ()) if b > start), *(new for b, _old, new in swaps if b > start)})
         return out
 
+    def _same_wallets(self, subnets: Mapping[int, Subnet], watch: Mapping[int, Collection[str]], swaps: Sequence[tuple[int, str, str]]) -> dict[int, set[str]]:
+        """netuid -> all addresses of each wallet with more than one that is watched, or that by our own count can be near 10% with all of them together: one wallet has one line (RULES 10.3.2)"""
+        w, sums, out = wallets_of(swaps), Counter[tuple[int, str]](), defaultdict[int, set[str]](set)
+        who = w.addresses()
+        about, seen = self.points.estimates([s.sid for s in subnets.values()], who), {at: rao for at, rao in self.held.items() if at[1] in who and at[0] in subnets}
+        for n, ck in about.keys() | seen.keys():                                   # the estimates are of the last daily list and know no miner pay; what was read with the last score counts too
+            sums[n, w.at(ck)] += max(about.get((n, ck), 0), seen.get((n, ck), 0))
+        near = {(n, name) for (n, name), rao in sums.items() if n in self.circulating and rao >= NEAR_FRAC * LINE * self.circulating[n]}
+        for n, name in near | {(n, w.at(ck)) for n, cks in watch.items() for ck in cks}:
+            if len(group := w.group(name)) > 1:
+                out[n].update(group)
+        return out
+
     def _aside(self, lo: int, hi: int) -> dict[int, list[tuple[int, str]]]:
         """netuid -> (block, wallet) of basket, gamma and lending events: they can move alpha without a stake event. Those that name no subnet pay TAO."""
         out: dict[int, list[tuple[int, str]]] = {}
@@ -570,23 +619,37 @@ class Cycle:
     def score_all(self, out: Outcome, before: int | None) -> None:
         bad = self.states.not_ok()
         prev = self.points.load_state(before) if before is not None else None
-        for sid in self.source.subnets(out.block):
-            self.alive()
-            try:
-                gaps = self._reconcile(sid, prev, out.state)
-                if gaps:
-                    self.states.problem(sid, "reconcile", "; ".join(map(str, gaps[:3])), prev.block if prev else None, out.block)
-                bundle = self.source.bundle(sid, out.block)
-                results = self.score_one(bundle)
-                wrong = totals(results)
-                if wrong:
-                    self.states.problem(sid, "totals", "; ".join(wrong[:3]), None, out.block)
-                out.results += results.values()
-                if not gaps and not wrong and sid in bad and bad[sid].status != FAILED:
-                    self.states.passed(sid)
-            except Exception as e:  # noqa: BLE001
-                log.exception("score SN%s", sid.netuid)
-                self.states.problem(sid, "scorer", f"{type(e).__name__}: {clean(str(e))[:200]}", None, out.block)
+        made: dict[SubnetId, list[Result]] = {}
+        todo = self.source.subnets(out.block)
+        left = LEDGER_S                                                         # for the reads alone: the first walk of all trails after a start takes minutes
+        for _ in range(LEDGER_ROUNDS):                                          # once, and again for those whose trail of the owner's alpha asked for a read that is there now
+            asks: dict[SubnetId, Collection[Any]] = {}
+            for sid in todo:
+                self.alive()
+                try:
+                    gaps = self._reconcile(sid, prev, out.state)
+                    if gaps:
+                        self.states.problem(sid, "reconcile", "; ".join(map(str, gaps[:3])), prev.block if prev else None, out.block)
+                    results = self.score_one(b := self.source.bundle(sid, out.block))
+                    if sid in self.trail_turn:
+                        self.trail_bundles[sid] = b
+                    if self.source.trail is not None and (more := self.source.trail.asks.get(sid)):
+                        asks[sid] = more
+                    wrong = totals(results)
+                    if wrong:
+                        self.states.problem(sid, "totals", "; ".join(wrong[:3]), None, out.block)
+                    made[sid] = list(results.values())
+                    if not gaps and not wrong and sid in bad and bad[sid].status != FAILED:
+                        self.states.passed(sid)
+                except Exception as e:  # noqa: BLE001
+                    log.exception("score SN%s", sid.netuid)
+                    self.states.problem(sid, "scorer", f"{type(e).__name__}: {clean(str(e))[:200]}", None, out.block)
+            t0 = time.monotonic()
+            if not self._read_ledger([x for per in asks.values() for x in per], t0 + left):
+                break
+            left -= time.monotonic() - t0
+            todo = list(asks)
+        out.results += [r for per in made.values() for r in per]
         out.withheld = {sid: s.reason for sid, s in self.states.not_ok().items()}
         out.results = [r if r.sid not in out.withheld or r.grade is None else dataclasses.replace(r, grade=None, why_unrated=f"withheld: {out.withheld[r.sid]}") for r in out.results]
         out.unread = [s.sid for n, s in out.state.subnets.items() if n and trading(out.state, n) is None]
@@ -595,6 +658,18 @@ class Cycle:
         if doubt := sorted(self.points.open_holds().keys() & SCORES_ONLY):     # somebody doubts them: such a score is never "the last settled one"
             out.results = [r if r.grade is None else dataclasses.replace(r, why_unrated=f"made while a hold was open: {', '.join(doubt)}") for r in out.results]
         self.points.save_results(out.results)
+
+    def _read_ledger(self, asks: Sequence[Any], until: float) -> bool:
+        """is there anything new for the subnets that asked? Whatever goes wrong here costs no subnet its score"""
+        if self.ledger is None:
+            return False
+        try:
+            return self.ledger.read(asks, until) > 0
+        except Stopped:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("reads for the trail of the owner's alpha")
+            return False
 
     def rescore(self, sid: SubnetId) -> dict[View, Result]:
         """the last score block again, from the tables alone (audit)"""
@@ -667,6 +742,10 @@ def name_unread(subnets: dict[int, Subnet], known: Mapping[int, SubnetId]) -> No
 
 def _keys(rows: Iterable[Member]) -> set[str]:
     return {m.coldkey for m in rows if m.cls is Cls.OWNER_KEY and is_open(m)}
+
+
+def _holdings(st: State) -> dict[tuple[int, str], int]:
+    return {at: w.alpha + w.collateral for at, w in st.wallets.items() if w is not None}
 
 
 def still_proven(then: int, blocks: int, now: int) -> bool:

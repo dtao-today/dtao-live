@@ -130,7 +130,7 @@ def test_a_proxy_or_staked_alpha_from_before_counts_as_well():
         def __init__(self, link, pin):
             self.link, self.pin = link, pin
 
-        def storage(self, ks):
+        def storage(self, ks, again=()):
             for i, k in enumerate(ks):                                         # in the order of the wallets: account, staked hotkeys, proxies
                 if len(ks) == 15:
                     keys[sorted(who, key=who.get)[i // 3]].append(k)
@@ -252,8 +252,10 @@ def test_a_short_test_waits_for_sqd_and_never_takes_the_blocks_from_the_node(sho
 
 
 def test_the_plan_of_a_short_test_tells_its_requests(capsys):
-    B.show_plan(SimpleNamespace(s=SimpleNamespace(calls_s=5.0)), 14)
-    assert "a short test of 14 days: about 14,400 requests to the archive node, 48 minutes" in capsys.readouterr().out
+    for url, calls_s, says in (("wss://mine.example", 5.0, "48 minutes at 5 a second"), ("wss://archive.chain.opentensor.ai:443", 5.0, "6 hours at the 0.7 a second that the free public"),
+                               ("wss://archive.chain.opentensor.ai:443", 0.3, "13 hours at 0.3 a second")):
+        B.show_plan(SimpleNamespace(s=SimpleNamespace(calls_s=calls_s, endpoints=[{"url": url}])), 14)
+        assert f"a short test of 14 days: about 14,400 requests to the archive node, {says}" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- the report

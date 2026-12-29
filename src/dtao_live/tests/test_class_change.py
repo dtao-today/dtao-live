@@ -186,6 +186,12 @@ KEY, SIDE, PAID = Cls.OWNER_KEY, Cls.CONTROLLED, Cls.PAID
 CHANGES = [(KEY, PAID, SIDE), (KEY, None, SIDE), (SIDE, None, KEY), (SIDE, KEY, PAID), (KEY, SIDE, None), (PAID, None, PAID)]
 
 
+def trail_known(x):
+    """what these tests lack are the old days alone: whose hotkeys the receivers of the newly linked wallet had, which the trail asks an archive for, is known (none)"""
+    read = x.source.trail.read
+    x.source.trail.read = lambda ask: () if (got := read(ask)) is None and ask.kind == "own" else got
+
+
 def world_of(kind, folder, name):
     """one at a time: on Postgres the next world begins with an empty database"""
     (at := folder / name).mkdir()
@@ -213,6 +219,7 @@ def test_the_daily_check_takes_the_new_class_too(kind, tmp_path):
     def daily(name, first, second=None, third=None):
         x = world_of(kind, tmp_path, name).play(first)
         no_archive(x)
+        trail_known(x)
         if second:
             x.turn(second)
         x.values(D + 23 * HOUR)
@@ -283,6 +290,7 @@ def test_the_daily_check_gives_no_value_either_until_the_old_days_are_there(kind
     x = world_of(kind, tmp_path, "day").play(PAID)
     x.values(D + 23 * HOUR)
     no_archive(x)
+    trail_known(x)
     x.turn(SIDE)
     due, x.svc.hourly.due = x.svc.hourly.due, lambda _cursor: None
     x.to(D + 24 * HOUR + 3)
@@ -345,7 +353,7 @@ def test_old_days_that_can_be_read_and_not_made_give_no_value_where_the_wallet_c
     pay(x, 1, 1001, 780, 60, x.chain.head + 4)                                           # a trade in between is counted onto the hour, but not onto a value that is none
     x.to(x.chain.head + 6)
     x.step(blocks=2)
-    assert x.cut().value is x.cut("K30").value is None and x.cut("K30").why_null.endswith(WAITS) and "do not cover" in x.cut().why_null
+    assert x.cut().value is x.cut("K30").value is None and x.cut("K30").why_null.endswith(WAITS) and x.cut().why_null.endswith(WAITS)
 
 
 @pytest.mark.parametrize("fails", ["read", "make", "paid too"])

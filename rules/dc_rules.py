@@ -218,12 +218,16 @@ def returns_key_windows(swaps, wallet, start):
     """10.18 T-b carries the OLD key's history into the new key, not the other way round. Each
     key of the swap chain (swap_final_key from `start`) counts only for its own tenure: the old key up to its swap block, the new key from
     that swap block on (before the swap it was a different wallet). Both ends inclusive (the swap block's rows belong to the key that
-    signed them). -> {key: (lo, hi)}, hi None = up to the score block"""
-    chain = swap_final_key(swaps, wallet, start)[1]
+    signed them). A key the wallet came back to, or that was used again and swapped into the wallet once more, counts from its first tenure to the end of its
+    last: whoever signs with it is the same. -> {key: (lo, hi)}, hi None = up to the score block; the final key stands last"""
+    final, chain = swap_final_key(swaps, wallet, start)
     out, k, lo = {}, wallet, int(start)
     for nk, b in chain:
-        out[k] = (lo, int(b)); k, lo = nk, int(b)
-    out[k] = (lo, None)
+        out[k] = (out.get(k, (lo,))[0], int(b)); k, lo = nk, int(b)
+    out[k] = (out.pop(k, (lo,))[0], None)
+    for b, o, n in swaps:
+        if o != final and o in out and n in out and int(b) > out[o][1]:
+            out[o] = (out[o][0], int(b))
     return out
 
 
@@ -424,18 +428,20 @@ import collections  # noqa: E402
 
 def swap_final_key(swaps, wallet, first_block):
     """10.18 T-b: a coldkey swap of a linked wallet carries its link to the new key. Follows the complete ColdkeySwapped list
-    swaps = [(block, old, new)] from `wallet`, taking at each key its earliest swap at or after the previous step (from first_block, the
-    wallet's first link evidence). -> (final key, [(new key, swap block)])"""
+    swaps = [(block, old, new)] from `wallet`, taking at each key its earliest swap after the previous step (from first_block, the
+    wallet's first link evidence); within one block in the order of the list. A key can come again: a wallet swapped away and back stands
+    under its first key. -> (final key, [(new key, swap block)])"""
     by_old = collections.defaultdict(list)
-    for b, o, n in swaps:
-        by_old[o].append((int(b), n))
-    ck, at, seen, chain = wallet, int(first_block), {wallet}, []
+    for i, (b, o, n) in enumerate(swaps):
+        if o != n:
+            by_old[o].append((int(b), i, n))
+    ck, at, chain = wallet, (int(first_block), -1), []
     while True:
-        nx = sorted(x for x in by_old.get(ck, ()) if x[0] >= at)
-        if not nx or nx[0][1] in seen:
+        nx = min((x for x in by_old.get(ck, ()) if x[:2] > at), default=None)
+        if nx is None:
             return ck, chain
-        at, ck = nx[0]
-        seen.add(ck); chain.append((ck, at))
+        at, ck = nx[:2], nx[2]
+        chain.append((ck, at[0]))
 
 
 PARTS_ROUND_EPS_FRAC = 0.0001   # RULES 10.17: storage rounding of owner cut parts kept at 4 decimals (fraction of new alpha)

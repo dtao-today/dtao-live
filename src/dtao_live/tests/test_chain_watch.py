@@ -20,7 +20,8 @@ class Sub:
     """a chain that is as we know it, until a test changes it"""
 
     def __init__(self):
-        self.lending, self.tau, self.usual, self.fees, self.asked, self.maps = sorted(CW.LENDING), rules().LOCK_TAU, CW.FEE, {1: CW.FEE, 64: CW.FEE}, 0, list(CW.MAPS)
+        self.lending, self.tau, self.usual, self.fees, self.asked = sorted(CW.LENDING), rules().LOCK_TAU, CW.FEE, {1: CW.FEE, 64: CW.FEE}, 0
+        self.take = 11_796
 
     def get_chain_finalised_head(self):
         return "0x" + "1" * 64
@@ -29,14 +30,14 @@ class Sub:
         raise AssertionError("not asked in this test")
 
     def init_runtime(self, block_hash=None):
-        self.asked += 0.5                                                       # a look asks twice: events, maps
-        stores = {p: [SimpleNamespace(name=n.split(".")[1]) for n in self.maps if n.startswith(p + ".")] for p in ("SubtensorModule", "Lending")}
+        self.asked += 1
         events = lambda names: [SimpleNamespace(name=n, value={"fields": []}) for n in names]  # noqa: E731
-        return SimpleNamespace(metadata=SimpleNamespace(pallets=[SimpleNamespace(name="System", events=events(["Remarked"]), storage=None), SimpleNamespace(name="SubtensorModule", events=None, storage=stores["SubtensorModule"]), SimpleNamespace(name="Lending", events=events(self.lending), storage=stores["Lending"]),
+        return SimpleNamespace(metadata=SimpleNamespace(pallets=[SimpleNamespace(name="System", events=events(["Remarked"]), storage=None), SimpleNamespace(name="SubtensorModule", events=None, storage=None), SimpleNamespace(name="Lending", events=events(self.lending), storage=None),
                                                                  SimpleNamespace(name="Aura", events=None, storage=None)]))
 
-    def query(self, _pallet, item, _args=None, block_hash=None):
-        return V({"UnlockRate": self.tau, "DefaultFeeRateStore": self.usual}[item])
+    def query(self, _pallet, item, args=None, block_hash=None):
+        assert item != "Delegates" or args == ["5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM"]
+        return V({"Delegates": self.take, "UnlockRate": self.tau, "DefaultFeeRateStore": self.usual}[item])
 
 
 @pytest.fixture
@@ -48,7 +49,7 @@ def chain(monkeypatch):
 
 
 def test_the_chain_as_we_know_it_says_nothing(chain):
-    assert CW.look(Link(lambda: chain)) == {"chain:lending": None, "chain:maps": None, "chain:unlock": None, "chain:fee": None}
+    assert CW.look(Link(lambda: chain)) == {"chain:lending": None, "chain:unlock": None, "chain:take": None, "chain:fee": None}
     assert len(CW.LENDING) == 36 and CW.FEE / 65535 == positions.FEE
 
 
@@ -57,6 +58,12 @@ def test_each_difference_is_named(chain):
     chain.tau, chain.fees[64] = 500_000, 196
     got = CW.look(Link(lambda: chain))
     assert "1 new kind(s) of lending events: CashLongOpened" in got["chain:lending"] and "UnlockRate is 500,000" in got["chain:unlock"] and "SN64 196" in got["chain:fee"] and "SN1 " not in got["chain:fee"]
+    assert got["chain:take"] is None
+    chain.take = 6_554
+    assert CW.look(Link(lambda: chain))["chain:take"] == "A hotkey without an entry of its own takes 10.0%, we count with 18.0%"
+    chain.take = 0
+    got = CW.look(Link(lambda: chain))
+    assert "takes 0.0%" in got["chain:take"] and "500,000" in got["chain:unlock"], "a default of 0 is an answer, and keeps no other message back"
     chain.fees[64], chain.usual = CW.FEE, 50
     assert "50 of 65,535 for new subnets" in CW.look(Link(lambda: chain))["chain:fee"]
 
@@ -104,11 +111,6 @@ def test_a_look_that_fails_after_an_upgrade_is_not_tried_in_every_round(chain):
     now[0] += CW.RETRY_S
     w.step(603, lambda *_a: None)
     assert len(calls) == 4
-
-
-def test_a_map_under_another_name_is_said(chain):
-    chain.maps.remove("SubtensorModule.ColdkeyMinerCollateral")
-    assert "has no SubtensorModule.ColdkeyMinerCollateral any more" in CW.look(Link(lambda: chain))["chain:maps"]
 
 
 def test_the_message_is_a_reminder_a_day_and_says_what_to_do():

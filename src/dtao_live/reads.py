@@ -16,6 +16,7 @@ import functools
 import hashlib
 import importlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -36,6 +37,7 @@ from .model import BLOCKS_PER_DAY, LENT_CASH, LockPoint, PoolPoint, SubnetId, Wa
 if TYPE_CHECKING:
     from .locks import Locks
 
+log = logging.getLogger("dtao.reads")
 KEYS_PER_BATCH = 1000        # keys of one state_queryStorageAt (the library's own page size for maps)
 ZERO32 = bytes(32)
 REG_UNREAD = 0               # SubnetId.reg_block of a subnet whose registration block could not be read
@@ -45,17 +47,41 @@ class ReadError(RuntimeError):
     """A value that could not be read. The text is the reason shown in `missing`."""
 
 
+class Lost(ReadError):
+    """a value of all subnets at once cannot be read: the chain names or shapes it in another way, or it is empty everywhere. Never "0", and no single subnet's fault: the whole read fails"""
+
+
+REFUSED: dict[str, tuple[int, str]] = {}       # pallet.item or api:Api.method -> (from this block on, why): the chain has it in another form than this release knows (chain_form.py)
+GUARD_FROM = [2**63]                           # from this block on (the present chain version) a value that is always there may not be empty everywhere
+EMPTY: dict[str, int] = {}                     # pallet.item -> block at which it was empty for all; out again when it is there again
+# maps of which many subnets or hotkeys always have a value: in every call of a day with LEAST keys or more a third of them at least (counted on 28 Dec 2026)
+ALWAYS = frozenset({"AlphaAssets.AlphaBurned", *(f"SubtensorModule.{i}" for i in (
+    "NetworksAdded", "NetworkRegisteredAt", "SubnetOwner", "SubnetOwnerHotkey", "FirstEmissionBlockNumber", "SubnetTAO", "SubnetAlphaIn", "SubnetAlphaOut", "SubnetProtocolAlpha", "Owner",
+    "TotalHotkeyAlpha", "Keys", "LastMechansimStepBlock", "SubnetEmissionWeights", "SubnetAlphaOutEmission", "SubnetTaoInEmission", "SubnetProtocolFlow", "SubnetIdentitiesV3"))})
+LEAST = 50                                     # keys of one map in one call, from which on "all empty" is no accident
+
+
+def refused(name: str, block: int) -> None:
+    if (x := REFUSED.get(name)) is not None and block >= x[0]:
+        raise Lost(x[1])
+
+
 # ---- keys and values -------------------------------------------------------------------------------------------------------------------
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=1024)
 def prefix(pallet: str, item: str) -> str:
     def t128(s: str) -> str:
         return b"".join(xxhash.xxh64(s.encode(), seed=i).intdigest().to_bytes(8, "little") for i in (0, 1)).hex()
-    return "0x" + t128(pallet) + t128(item)
+    head = "0x" + t128(pallet) + t128(item)
+    _NAMES[head] = f"{pallet}.{item}"
+    return head
+
+
+_NAMES: dict[str, str] = {}                    # prefix -> pallet.item, of every one that was asked for
 
 
 def key_netuid(pallet: str, item: str, netuid: int, hasher: str = "identity") -> str:
     raw = netuid.to_bytes(2, "little")
-    head = xxhash.xxh64(raw, seed=0).intdigest().to_bytes(8, "little") if hasher == "twox64" else b""
+    head = {"identity": b"", "twox64": xxhash.xxh64(raw, seed=0).intdigest().to_bytes(8, "little"), "blake2": hashlib.blake2b(raw, digest_size=16).digest()}[hasher]
     return prefix(pallet, item) + (head + raw).hex()
 
 
@@ -229,8 +255,10 @@ class PinnedReader:
     def __init__(self, link: Link, pin: Pin):
         self.link, self.pin = link, pin
 
-    def storage(self, keys: list[str], cannot_be_zero: frozenset[str] = frozenset()) -> dict[str, bytes | None]:
-        """{key: bytes, or None when the key is absent in a state that provably exists}."""
+    def storage(self, keys: list[str], cannot_be_zero: frozenset[str] = frozenset(), again: bool = False) -> dict[str, bytes | None]:
+        """{key: bytes, or None when the key is absent in a state that provably exists}. again: only what was empty in a read before is asked for, so all of it may be empty"""
+        for name in {_NAMES.get(k[:66], "") for k in keys} if REFUSED else ():
+            refused(name, self.pin.block)
         out: dict[str, bytes | None] = {}
         for i in range(0, len(keys), KEYS_PER_BATCH - 1):
             part = [*keys[i:i + KEYS_PER_BATCH - 1], NUMBER_KEY]
@@ -243,7 +271,24 @@ class PinnedReader:
                 got = self._batch(part, [])        # read twice and still zero: the caller names each zero as missing
             out.update(got)
         out.pop(NUMBER_KEY, None)
+        if not again and self.pin.block >= GUARD_FROM[0]:
+            self._guard(out)
         return out
+
+    def _guard(self, got: Mapping[str, bytes | None]) -> None:
+        """a map that always has values, and now has none for anybody: the chain keeps it under another name, or this node lost it"""
+        asked, full = Counter[str](), set[str]()
+        for k, v in got.items():
+            asked[head := k[:66]] += 1
+            if v and any(v):
+                full.add(head)
+        for head, n in asked.items():
+            name = _NAMES.get(head, "")
+            if head in full:
+                EMPTY.pop(name, None)
+            elif n >= LEAST and name in ALWAYS:
+                EMPTY.setdefault(name, self.pin.block)
+                raise Lost(f"{name} is empty for all {n} at block {self.pin.block}")
 
     def _batch(self, part: list[str], need: list[str]) -> dict[str, bytes | None]:
         def parse(result) -> dict[str, bytes | None]:
@@ -266,6 +311,7 @@ class PinnedReader:
 
     def keys(self, pallet: str, item: str, page: int = 1000) -> list[str]:
         out: list[str] = []
+        refused(f"{pallet}.{item}", self.pin.block)
         head, start = prefix(pallet, item), None
         while True:
             got = self.link.rpc(f"keys of {pallet}.{item}", "state_getKeysPaged", [head, page, start, self.pin.hash],
@@ -288,10 +334,12 @@ class PinnedReader:
 
     def raw_api(self, method: str, args: bytes = b"") -> bytes:
         """a runtime call without the library's decoding: no metadata of an old runtime has to be loaded"""
+        refused("api:" + method.replace("_", ".", 1), self.pin.block)
         return bytes.fromhex(self.link.rpc(method, "state_call", [method, "0x" + args.hex(), self.pin.hash],
                                            lambda v: None if isinstance(v, str) and len(v) > 2 else "empty answer")[2:])
 
     def api(self, api: str, method: str, params: list, bad: Callable[[Any], str | None] = lambda _v: None) -> Any:
+        refused(f"api:{api}.{method}", self.pin.block)
         return self.link.do(f"{api}.{method}", lambda s: plain(s.runtime_call(api, method, params, block_hash=self.pin.hash)), bad)
 
 
@@ -362,7 +410,7 @@ class State:
     missing: dict[str, str] = field(default_factory=dict)
     calls: dict[str, int] = field(default_factory=dict)
     idle_prices: dict[int, int] = field(default_factory=dict)      # netuid -> rao per alpha where there is no PoolPoint; use it only when trading() is "not_started". Not stored
-    idle_starts: dict[int, dict[int, int]] = field(default_factory=dict)               # days -> netuid -> the same at block - days, for a subnet that is older. Not stored
+    idle_starts: dict[int, dict[int, int]] = field(default_factory=dict)               # days -> netuid -> the same at block - days, or at the registration when that is later. Not stored
     auto_lock: dict[int, bool | None] = field(default_factory=dict)                     # is new owner cut locked by itself; None = not read. Shown only, not stored
 
 
@@ -433,8 +481,8 @@ def read_pools(r: PinnedReader, sids: Iterable[SubnetId], missing: dict[str, str
     try:
         got = r.storage(list(k.values()), frozenset(v for (f, _n), v in k.items() if f not in MAY_BE_ZERO))
         if zero := [v for (f, _n), v in k.items() if f in MAY_BE_ZERO and not (got[v] or b"").strip(b"\0")]:
-            got |= PinnedReader(r.link.second(), r.pin).storage(zero)
-        prices = (read_old_prices if old else read_prices)(r, [s.netuid for s in sids])
+            got |= PinnedReader(r.link.second(), r.pin).storage(zero, again=True)
+        prices = read_old_prices(r, [s.netuid for s in sids]) if old else _prices_now(r, {s.netuid: (got[k["tao_in", s.netuid]], got[k["alpha_in", s.netuid]]) for s in sids})
     except ReadError as e:
         missing.update({f"{tag}:{s.netuid}": str(e) for s in sids})
         return {s.netuid: None for s in sids}
@@ -454,6 +502,28 @@ def read_pools(r: PinnedReader, sids: Iterable[SubnetId], missing: dict[str, str
             if idle is not None and prices.get(n):
                 idle[n] = prices[n]
     return out
+
+
+def _prices_now(r: PinnedReader, pools: Mapping[int, tuple[bytes | None, bytes | None]]) -> dict[int, int]:
+    """the chain's own answer; when it cannot be had, or has another form, TAO in the pool over alpha in the pool: on all 139 pools of 28 Dec 2026 the same but for 0.00014% at most"""
+    try:
+        got = read_prices(r, [*pools])
+        if len(pools) > 1:
+            FROM_POOL.clear()
+        return got
+    except (ReadError, KeyError, TypeError, ValueError) as e:
+        why = clean(f"{type(e).__name__}: {e}")[:200]
+        (log.debug if FROM_POOL else log.warning)("prices of block %s are worked out from the pools: %s", r.pin.block, why)
+        FROM_POOL.setdefault("why", f"since block {r.pin.block}, {why}")
+    out = {}
+    for n, raws in pools.items():
+        tao, alpha = (int.from_bytes(x or b"", "little") for x in raws)
+        if tao and alpha:
+            out[n] = (tao * 10**9 + alpha // 2) // alpha
+    return out
+
+
+FROM_POOL: dict[str, str] = {}                 # "why": the price answer of the chain cannot be read now
 
 
 def read_prices(r: PinnedReader, netuids: list[int]) -> dict[int, int]:
@@ -549,16 +619,26 @@ class Longs(NamedTuple):
     rows: list[tuple[Any, Any]]           # every open long and buy-long, (netuid, coldkey) -> position
     odd: frozenset[int]                   # the subnets where the TAO they took does not add up to the chain's own total: there the lent alpha is not known
     cash: frozenset[int]                  # the subnets with a long that is no buy-long
+    count: int = 0                        # positions the maps have, with those of another form, which are not in `rows`
 
 
 def read_longs(r: PinnedReader) -> Longs:
     cash = [*r.map("Lending", "LongPositions")]
-    rows = [*cash, *r.map("Lending", "BuyLongPositions")]
-    per: dict[int, int] = defaultdict(int)
-    for k, v in rows:
-        per[integer(k[0], "netuid")] += integer(v["lifted_tao"], "lifted_tao")
+    every = [*cash, *r.map("Lending", "BuyLongPositions")]
+    rows, per, why = [], defaultdict[int, int](int), ""
+    for k, v in every:                                      # one odd position is the matter of its own subnet: there the sums below do not add up
+        n = integer(k[0], "netuid")
+        try:
+            tao, _alpha, _collateral, _who = *(integer(v[f], f) for f in ("lifted_tao", "lifted_alpha", "collateral")), account(k[1])
+        except (KeyError, TypeError, ReadError) as e:
+            why = f"{type(e).__name__} {str(e)[:100]}"
+            continue
+        per[n] += tao
+        rows.append((k, v))
+    if every and not rows:
+        raise Lost(f"longs have another form: {why}")
     books = {integer(k, "netuid"): integer(v, "total") for k, v in r.map("Lending", "LongLiftTotal")}
-    return Longs(rows, frozenset(n for n in per.keys() | books.keys() if per.get(n, 0) != books.get(n, 0)), frozenset(integer(k[0], "netuid") for k, _v in cash))
+    return Longs(rows, frozenset(n for n in per.keys() | books.keys() if per.get(n, 0) != books.get(n, 0)), frozenset(integer(k[0], "netuid") for k, _v in cash), len(every))
 
 
 def read_borrowed(longs: Iterable[tuple[Any, Any]]) -> dict[tuple[int, str], tuple[int, int]]:
@@ -634,24 +714,25 @@ def with_deposits(st: State, got: Deposits | None) -> None:
             st.wallets[n, ck] = dataclasses.replace(w, miner_deposit=None if got is None or n in got[1] else got[0].get((n, ck), 0))
 
 
-def read_collateral(r: PinnedReader, rows: Sequence[tuple[Any, Any]]) -> dict[tuple[int, str], int]:
-    """(netuid, coldkey) -> alpha pledged in longs (of a buy-long: the pledged stake with its lock, see locks.py, and the alpha it bought), checked against the chain's own totals (LongCollateralTotal, TotalPositions). rows: read_longs()"""
+def read_collateral(r: PinnedReader, longs: Longs) -> tuple[dict[tuple[int, str], int], dict[int, str]]:
+    """(netuid, coldkey) -> alpha pledged in longs (of a buy-long: the pledged stake with its lock, see locks.py, and the alpha it bought), checked against the chain's own totals (LongCollateralTotal, TotalPositions);
+    and netuid -> why, where they do not add up"""
     total = r.storage([prefix("Lending", "TotalPositions")])[prefix("Lending", "TotalPositions")]
     shorts = len(r.keys("Lending", "Positions"))
     count = 0 if total is None else int.from_bytes(total, "little")
-    if len(rows) + shorts != count:
-        raise ReadError(f"lending: {len(rows)} + {shorts} positions read, the chain counts {count}")
+    if longs.count + shorts != count:
+        raise ReadError(f"lending: {longs.count} + {shorts} positions read, the chain counts {count}")
     out: dict[tuple[int, str], int] = defaultdict(int)
     per: dict[int, int] = defaultdict(int)
-    for k, v in rows:
+    wrong: dict[int, str] = {}
+    for k, v in longs.rows:
         n, amount = integer(k[0], "netuid"), integer(v["collateral"], "collateral")
         out[n, account(k[1])] += amount
         per[n] += amount
-    if rows:
+    if longs.count:
         books = {integer(k, "netuid"): integer(v, "total") for k, v in r.map("Lending", "LongCollateralTotal")}
-        if {n: a for n, a in per.items() if a} != {n: a for n, a in books.items() if a}:
-            raise ReadError("lending: positions do not add up to LongCollateralTotal")
-    return dict(out)
+        wrong = {n: "lending: positions do not add up to LongCollateralTotal" for n in sorted(per.keys() | books.keys()) if per.get(n, 0) != books.get(n, 0)}
+    return dict(out), wrong
 
 
 # ---- the whole read ------------------------------------------------------------------------------------------------------------------
@@ -664,7 +745,7 @@ def read_state(connect: Callable[[], Any] | Link, block: int | str, pairs: Itera
     connection is a node without old state. own_starts: they come from our database and no node is asked. hotkeys: netuid -> hotkeys that may hold alpha there (all_hotkeys.py). workers: connections used at once (a Link brings its own number)."""
     from .holders import read_near
     from .locks import read_locks
-    from .stakes import ByHotkey, control_of, read_stakes
+    from .stakes import ByHotkey, controls_of, read_stakes
     link = connect if isinstance(connect, Link) else Link(connect, workers)
     links = [link] if archive is None or archive is link else [link, archive]
     used = [x.used()[0] for x in links]
@@ -674,36 +755,54 @@ def read_state(connect: Callable[[], Any] | Link, block: int | str, pairs: Itera
     unread = {n: st.missing[f"subnet:{n}"] for n, s in st.subnets.items() if s.sid.reg_block == REG_UNREAD}
     st.pools = read_pools(r, [s.sid for n, s in st.subnets.items() if n not in unread], st.missing, idle=st.idle_prices) | dict.fromkeys(unread)
     st.auto_lock = read_auto_lock(r, st.subnets, st.missing)
-    locks = _optional(st, "locks", lambda: read_locks(r))
-    got = _optional(st, "longs", lambda: read_longs(r))
-    longs, odd = (got.rows, got.odd) if got else (None, frozenset[int]())
-    collateral = _optional(st, "collateral", lambda: read_collateral(r, longs)) if longs is not None else None
+    locks = _whole("locks", lambda: read_locks(r))
+    got = _whole("longs", lambda: read_longs(r))
+    longs, odd = got.rows, got.odd
+    collateral, unclear = _whole("collateral", lambda: read_collateral(r, got))
     st.missing |= {f"lent:{n}": "lending: the open longs do not add up to LongLiftTotal" for n in sorted(odd) if n in st.pools} | {f"lent:{n}": LENT_CASH for n in sorted(got.cash if got else ()) if n in st.pools}
-    lent = _optional(st, "longs", lambda: with_repay(with_lent(st.pools, read_lent(longs), odd), got, locks and pledged_in(locks.rows))) if longs is not None else None
-    borrowed = _optional(st, "longs", lambda: read_borrowed(longs or ()))
-    if lent is None or borrowed is None:                   # a position of another form: as if the longs had not been read
-        lent, borrowed, collateral = with_repay(with_lent(st.pools, None), None, None), {}, None
-        st.missing["collateral"] = st.missing["longs"]
-    st.pools = lent
+    st.pools = _whole("longs", lambda: with_repay(with_lent(st.pools, read_lent(longs), odd), got, pledged_in(locks.rows)))
+    borrowed = _whole("longs", lambda: read_borrowed(longs))
+    for n, why in unclear.items():                         # as for its locks: nobody knows who holds what of this subnet
+        locks.wrong.setdefault(n, why)
     want = {(n, ck) for n, ck in pairs if n in st.subnets} | {(n, s.owner_coldkey) for n, s in st.subnets.items() if s.owner_coldkey}
     st.missing.update({f"wallet:{n}:{ck}": "the subnet does not exist at the block" for n, ck in set(pairs) - want})
-    by_hotkey: ByHotkey = {}
-    control = control_of(locks.rows) if locks else None
-    stakes = read_stakes(r, {ck for _n, ck in want}, st.missing, control, by_hotkey)
+    odd_ones: dict[str, str] = {}
+    for control in controls_of(locks.rows) or [None]:
+        by_hotkey: ByHotkey = {}
+        why_not: dict[str, str] = {}
+        stakes = read_stakes(r, {ck for _n, ck in want}, why_not, control, by_hotkey)
+        if not stakes or any(per is not None for per in stakes.values()):
+            break
+        if control is not None and "control wallet" in (why := next(iter(why_not.values()), "?")):    # a node that does not answer says nothing about the wallet
+            odd_ones[control.coldkey] = why
+    else:
+        raise Lost(f"the stake of no wallet could be read: {next(iter(why_not.values()), '?')}")
+    st.missing.update(why_not)
+    for odd_ck in odd_ones.keys() & stakes.keys():         # less stake than its lock: nobody knows what it holds. The others have been read against the next wallet
+        stakes[odd_ck], st.missing[f"stake:{odd_ck}"] = None, odd_ones[odd_ck]
+        for key in [key for key in by_hotkey if key[1] == odd_ck]:
+            del by_hotkey[key]
     if near != "off":
-        if collateral is None or control is None:
+        if control is None:
             st.near = dict.fromkeys(st.subnets)
-            st.missing.update({f"near:{n}": "collateral not read" if control else "locks not read" for n in st.subnets})
+            st.missing.update({f"near:{n}": "locks not read" for n in st.subnets})
         else:
             read_near(r, st, stakes, by_hotkey, collateral, candidates or {}, control, full=near == "full", only=near_of, hotkeys=hotkeys)
+            for n in unclear:
+                if n in st.near:
+                    st.near[n], st.missing[f"near:{n}"] = None, unclear[n]
             want |= {(n, ck) for n, cks in st.near.items() for ck in cks or []}
     for n, ck in sorted(want):
         st.wallets[n, ck] = None if n in unread else _wallet(st, n, ck, stakes[ck], locks, collateral, borrowed.get((n, ck), (0, 0)))
-    with_deposits(st, _optional(st, "deposits", lambda: read_deposits(r)))
+    try:
+        got_deposits: Deposits | None = read_deposits(r)
+    except (ReadError, KeyError, TypeError, ValueError) as e:                  # the caller asks the other nodes for this alone (cycle.py); None is never 0
+        got_deposits, st.missing["deposits"] = None, f"{type(e).__name__}: {e}"
+    with_deposits(st, got_deposits)
     for n, s in st.subnets.items():
-        if locks is not None and n in locks.wrong:
+        if n in locks.wrong:
             st.missing[f"locks_on_owner:{n}"] = locks.wrong[n]
-        st.locks_on_owner[n] = None if locks is None or n in locks.wrong or not s.owner_hotkey else [x for x in locks.rows.get(n, []) if x.hotkey == s.owner_hotkey]
+        st.locks_on_owner[n] = None if n in locks.wrong or not s.owner_hotkey else [x for x in locks.rows.get(n, []) if x.hotkey == s.owner_hotkey]
     st.starts = window_starts(st.subnets, st.block, days)
     if own_starts is not None:
         own_starts(st)
@@ -719,21 +818,18 @@ def read_state(connect: Callable[[], Any] | Link, block: int | str, pairs: Itera
     return st
 
 
-def _optional(st: State, name: str, fn: Callable[[], Any]) -> Any:
+def _whole(name: str, fn: Callable[[], Any]) -> Any:
+    """a value every subnet needs. Without it this read has failed: the next node is asked, and when none has it the last scores stay with their time. A subnet that is odd by itself is no reason"""
     try:
         return fn()
-    except ReadError as e:
-        st.missing[name] = str(e)
-    except (KeyError, TypeError) as e:                     # the chain names or shapes a field in another way
-        st.missing[name] = f"{name} have another form: {type(e).__name__} {e}"
-    return None
+    except (KeyError, TypeError, ValueError) as e:          # the chain names or shapes a field in another way
+        raise Lost(f"{name} have another form: {type(e).__name__} {e}") from e
 
 
-def _wallet(st: State, n: int, ck: str, per: dict[int, int] | None, locks: Locks | None, coll: dict[tuple[int, str], int] | None, borrowed: tuple[int, int] = (0, 0)) \
-        -> WalletPoint | None:
+def _wallet(st: State, n: int, ck: str, per: dict[int, int] | None, locks: Locks, coll: dict[tuple[int, str], int], borrowed: tuple[int, int] = (0, 0)) -> WalletPoint | None:
     """None when any part is unread: stake, locks or collateral of this wallet would otherwise look like 0."""
-    if per is None or locks is None or coll is None:
-        st.missing[f"wallet:{n}:{ck}"] = st.missing.get(f"stake:{ck}") or ("locks not read" if locks is None else "collateral not read")
+    if per is None:
+        st.missing[f"wallet:{n}:{ck}"] = st.missing.get(f"stake:{ck}") or "stake not read"
         return None
     if n in locks.wrong:
         st.missing[f"wallet:{n}:{ck}"] = locks.wrong[n]

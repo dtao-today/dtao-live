@@ -81,3 +81,73 @@ def test_the_second_node_is_asked_when_the_first_fails_at_once(silent):
             raise ReadError("gone")
         return node.name
     assert nodes.aside(100, "x", fn) == "backup" and nodes.nodes[0].fails == 0
+
+
+# ---------------------------------------------------------------- a node that refuses because of too many requests (settings.calls_s)
+@pytest.fixture
+def clock(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(N.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(N.time, "sleep", lambda s: now.__setitem__(0, now[0] + max(0, s)))
+    return now
+
+
+def refused():
+    raise RuntimeError("Historical work rate limit exceeded")
+
+
+def test_a_read_with_its_own_time_does_not_wait_out_the_patience(clock):
+    """with 900 seconds of patience a read that may take 40 stood still for 15 minutes"""
+    p = N.Pace()
+    p.patience = 900.0
+    with N.within(40.0), pytest.raises((RuntimeError, TimeoutError)):
+        p.ask(refused)
+    assert clock[0] - 100 <= 40
+    at = clock[0]
+    with N.within(5.0), pytest.raises(TimeoutError, match="no time left for this read"):          # all wait, longer than this read has: it is told at once and asks nothing
+        p.ask(lambda: pytest.fail("asked"))
+    assert clock[0] == at
+    with pytest.raises(RuntimeError, match="rate limit"):                                             # without a time of its own: the whole patience, as before
+        p.ask(refused)
+    assert 900 <= clock[0] - at <= 1000
+
+
+def test_through_the_connector_a_pause_takes_from_the_time_of_the_read(clock, monkeypatch):
+    """the time left was worked out before the pause: after 30 of 40 seconds of waiting a silent node still got 40 more"""
+    asked, busy = [], [2]
+
+    class Client:
+        def __init__(self, url, retry_timeout, max_retries):
+            asked.append(("connect", retry_timeout, max_retries))
+            self.retry_timeout, self.max_retries, self.ws = retry_timeout, max_retries, SimpleNamespace(close=lambda: None)
+
+        def rpc_request(self, *_a):
+            asked.append(("ask", self.retry_timeout, self.max_retries))
+            if busy[0]:
+                busy[0] -= 1
+                refused()
+            clock[0] += self.retry_timeout * self.max_retries                                         # silent from now on
+            raise OSError("timed out")
+    import async_substrate_interface.sync_substrate as lib
+    monkeypatch.setattr(lib, "SubstrateInterface", Client)
+    monkeypatch.setattr(N, "_pace", N.Pace())
+    N._pace.patience = 900.0
+    connect = N.connector("ws://x.example:9944", 60.0)
+    t0 = clock[0]
+    with N.within(40.0), pytest.raises(RuntimeError, match="timed out"):
+        connect().rpc_request("x", [])
+    assert clock[0] - t0 <= 40 and asked == [("connect", 40.0, 1), ("ask", 40.0, 1), ("ask", 30.0, 1), ("ask", 10.0, 1)]     # pauses of 10 and 20 seconds
+    asked.clear()
+    N._pace._next = clock[0] + 25                                                                    # the connection itself waits too
+    with N.within(40.0):
+        connect()
+    assert asked == [("connect", 15.0, 1)]
+
+
+def test_a_node_that_refuses_is_told_once_a_minute_with_the_count(clock, caplog):
+    p = N.Pace()
+    p.patience = 900.0
+    with caplog.at_level("INFO", logger=N.log.name), pytest.raises(RuntimeError):
+        p.ask(refused)
+    said = [r.getMessage() for r in caplog.records]
+    assert 10 <= len(said) <= 16 and "times since" not in said[0] and any("times since the last line like this" in x for x in said[1:])

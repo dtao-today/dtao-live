@@ -4,8 +4,8 @@ ok -> quarantined   a check failed: no new score is published for the subnet fro
 quarantined -> repairing   an attempt was made; the next score block is the test
 repairing -> ok     every check of that block passed
 repairing -> quarantined   it did not pass; the next attempt waits longer
--> failed           after MAX_ATTEMPTS, after MAX_A_DAY repairs that each held only for a while, or at once for a layout problem (no repair can teach the code a new event): one alert, no score
-failed -> ok        an operator retry whose checks pass, typed after a code fix"""
+-> failed           after MAX_ATTEMPTS, after MAX_A_DAY repairs that each held only for a while, or at once for a layout problem (no repair can teach the code a new event): one alert, the last score stays
+failed -> ok        three new attempts once a day, or by an operator after a code fix; when the checks pass"""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -20,6 +20,7 @@ RELEASED, RETRY = "released after", "retry by"        # how the notes in status_
 MAX_ATTEMPTS = 3
 MAX_A_DAY = 5
 WAIT_S = (0, 120, 600)                       # before attempt 1, 2, 3
+FAILED_S = 24 * 3600                         # a failed subnet gets three new ones after it
 CANNOT_REPAIR = frozenset({"layout"})
 
 
@@ -84,11 +85,11 @@ class States:
         hi = hi if s.hi is None or hi is None else max(hi, s.hi)
         often = s.status == OK and trigger not in CANNOT_REPAIR and self.table.repaired_today(sid) >= MAX_A_DAY
         if trigger in CANNOT_REPAIR or s.attempts >= MAX_ATTEMPTS or often:
-            new = replace(s, status=FAILED, trigger=trigger, reason=reason, lo=lo, hi=hi, next_try=None)
+            new = replace(s, status=FAILED, trigger=trigger, reason=reason, lo=lo, hi=hi, next_try=self.clock() + FAILED_S)
             self.table.put(new, reason)
-            tried = "no automatic repair is possible" if trigger in CANNOT_REPAIR else f"{MAX_A_DAY} repairs within a day each held only for a while" if often else f"{s.attempts} repairs were tried (chain values, stored events, block range from a second source)"
+            tried = "The events of this subnet have a form the service does not know" if trigger in CANNOT_REPAIR else f"{MAX_A_DAY} repairs within a day each held only for a while" if often else f"{s.attempts} repairs were tried (chain values, stored events, block range from a second source)"
             if not quiet:
-                self.alert(f"subnet:{sid.netuid}", f"SN{sid.netuid} has no new score. {reason}. {tried}.")
+                self.alert(f"subnet:{sid.netuid}", f"SN{sid.netuid} has no new score. {reason}. {tried}. It is tried again once a day.")
             return new
         new = replace(s, status=QUARANTINED, trigger=trigger, reason=reason, lo=lo, hi=hi, next_try=self.clock() + WAIT_S[s.attempts])
         self.table.put(new, reason)
@@ -97,6 +98,11 @@ class States:
     def due(self) -> list[Status]:
         now = self.clock()
         return sorted((s for s in self.table.all().values() if s.status == QUARANTINED and (s.next_try or 0) <= now), key=lambda s: (s.next_try or 0, s.sid.netuid))
+
+    def again(self) -> list[Status]:
+        """the failed ones whose day is over; one of a release that did not note the time is due at once"""
+        now = self.clock()
+        return sorted((s for s in self.table.all().values() if s.status == FAILED and (s.next_try or 0) <= now), key=lambda s: s.sid.netuid)
 
     def attempted(self, sid: SubnetId, note: str) -> Status:
         """one repair was done; the next score block tests it"""

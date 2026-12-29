@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-RULES_VERSION = "7.2"
+if TYPE_CHECKING:
+    from .ledger import Ledger, Term
+
+RULES_VERSION = "7.4"
 
 RAO = 10**9
 BLOCKS_PER_DAY = 7200
@@ -203,7 +206,7 @@ class PoolPath(Protocol):
 class Act:
     """what the chain did to a lock. add, unlock: `amount` rao. end: the chain took `amount` of a pledged lock. lost: the locks of an hour or a day
     point showed `amount` less than the acts say. mode: 1 permanent, 0 releasing. move: `amount` went from `who` to `to` with a stake transfer. swap: the
-    whole lock of the old key `who` went to `to`.
+    whole lock of the old key `who` went to `to`. paid: `who` became a payout contract, and what the owner side locked in it is miner pay (made by cut.side_locks, never stored).
     mode_to = is the lock of `to` permanent after a move or a swap; None = as its own acts say (after a swap: as it was)"""
     block: int
     idx: int
@@ -212,7 +215,7 @@ class Act:
     amount: float
     to: str | None = None
     mode_to: bool | None = None
-    miner: bool | None = None                       # move: was `to` a registered miner there
+    miner: bool | None = None                       # move: was `to` a registered miner there. Only releases up to 0.2.15 ask it; stored for the way back
     sure: bool = True                               # move, swap: is it known who got how much (LockMove.sure)
 
 
@@ -246,7 +249,7 @@ class LockLife:
     last: Mapping[str, str] = field(default_factory=dict)              # contracts.final_keys
     bad: str | None = None
     more: Mapping[str, float] = field(default_factory=dict)            # wallet -> rao that the chain has locked beyond its acts
-    hubs: frozenset[str] = frozenset()                                 # wallets that serve many subnets: what a payment router sends them is no payout
+    every: tuple[Act, ...] = ()                                        # the acts also where no lock ever moved: the trail of the owner's alpha asks what of a wallet's stake is locked
 
     def party(self, ck: str) -> str:
         return self.last.get(ck, ck)
@@ -271,9 +274,18 @@ class Bundle:
     day_parts: list[DayPart] = field(default_factory=list)
     missing: dict[str, str] = field(default_factory=dict)         # input name -> why; the checks that need it return None
     opened: int | None = None                                      # first block with trades, that of the owner's start call; the activation block (first emission) is the one after it
-    transfer_tao: dict[tuple[int, int], int] = field(default_factory=dict)        # (block, event_idx) -> rao of TAO, by the chain, of the alpha the owner side put into a payout contract (contracts.py)
-    last_key: dict[str, str] = field(default_factory=dict)         # contracts.final_keys, when there is a payout contract
+    transfer_tao: dict[tuple[int, int], int] = field(default_factory=dict)        # (block, event_idx) -> rao of TAO, by the chain, of payments with alpha that is followed (ledger.py) and of what a payout contract sent back
+    extrinsics: Mapping[tuple[int, int], int | None] = field(default_factory=dict)     # (block, event_idx) of an alpha transfer -> its extrinsic, for the links of the page
+    last_key: dict[str, str] = field(default_factory=dict)         # contracts.final_keys
+    swaps: Sequence[tuple[int, str, str]] = ()                     # (block, old key, new key) of every coldkey swap up to the block
     path: PoolPath | None = None                                  # TAO in the pool at every trade; no value needs it any more
+    ledgers: Mapping[bool, Ledger] = field(default_factory=dict)  # Tracing on or off -> the trail of the owner's alpha (ledger.py)
+    retrace: Callable[[Sequence[Member]], Mapping[bool, Ledger]] | None = None        # the same with other links: what would a pending one change
+    record: Callable[[Callable[[Any], Any]], Mapping[bool, Any]] | None = None         # the same walk once more, by another walker: for the files of the trail (trail_file.py)
+    changes: Sequence[int] = ()                                    # blocks at which the owner changed without a coldkey swap, in order: what was before the last one is a former owner's (RULES 10.17)
+    left: Sequence[Member] = ()                                    # the links of the former owners, as they ended at those blocks
+    sides: Mapping[bool, Mapping[str, Sequence[Term]]] = field(default_factory=dict)  # Tracing on or off -> who was owner side from which block to which, former owners too
+    exchanges: frozenset[str] = frozenset()                        # the listed exchanges (RULES 10.6): what goes there is a deposit, never miner pay
     lock_life: LockLife | None = None                             # every act on the locks of the subnet; without acts when no lock ever moved with a transfer; None = not given
 
 

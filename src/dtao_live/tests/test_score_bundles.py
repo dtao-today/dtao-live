@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from dtao_live.bundles import Reads, carry_swaps, gamma_blocks, members_by_subnet, pairs_needed, rekey, score_all
+from dtao_live.bundles import Reads, carry_swaps, gamma_blocks, joined_keys, members_by_subnet, pairs_needed, rekey, score_all
 from dtao_live.events import GAMMA_KEY, address, coldkey_swaps_of_block
+from dtao_live.ledger import Ledger
 from dtao_live.model import RAO, Cls, Kind, Member, Move, SubnetId, View
 from dtao_live.pages.inputs import write_results
+from dtao_live.score import flow_check
 
 KEY, OLD, NEW, HOP = (address("0x" + c * 64) for c in "1234")
 SID = SubnetId(5, 100)
@@ -39,6 +41,14 @@ def test_a_swap_before_the_first_payment_or_into_the_owner_side_is_not_followed(
     assert carry_swaps([paid(OLD, SWAP + 1)], SWAPS)[0][0].coldkey == OLD
     rows, _ = carry_swaps([paid(OLD, 1000), Member(SID, NEW, Cls.OWNER_KEY, 100)], SWAPS)
     assert rows[0].coldkey == OLD
+
+
+def test_the_trades_of_a_wallet_that_swapped_into_the_owner_side_are_the_owner_sides_own() -> None:
+    """HOP -> OLD -> NEW, and NEW is linked. A key that has a row of its own is a wallet of its own"""
+    into = [(SWAP - 1000, HOP, OLD), *SWAPS]
+    linked = [Member(SID, NEW, Cls.CONTROLLED, 6000)]
+    assert joined_keys(linked, {}, into) == {NEW: {NEW: (0, None), OLD: (0, None), HOP: (0, None)}}
+    assert joined_keys([*linked, paid(OLD, 1000)], {}, into) == {} == joined_keys([paid(NEW, 6000)], {}, into)
 
 
 def test_sales_of_every_key_count_but_transfers_out_only_in_the_tenure() -> None:
@@ -83,7 +93,8 @@ def changed(**over) -> dict:
 
 def test_a_complete_reads_file_gives_values() -> None:
     r = run(DOC)[View.L30]
-    assert (r.block, r.lock.value, r.flow.value) == (2_000_000, pytest.approx(15.0), 0.0)
+    assert (r.block, r.lock.value) == (2_000_000, pytest.approx(15.0))
+    assert r.flow.value is None and "trail" in (r.flow.why_null or ""), "a reads file has no events, so nobody can follow the owner's alpha"
     assert r.rug.parts["unlocked"] == pytest.approx(100)
 
 
@@ -103,8 +114,9 @@ def test_a_gap_of_another_subnet_changes_nothing() -> None:
 
 def test_never_started_subnet_has_a_flow_of_zero_since_its_registration() -> None:
     none = {"30": {"5": None}, "180": {"5": None}}
-    r = run(changed(starts=none, pool_starts=none, missing={"pool_start_30:5": "trading never started"}))[View.K30]
-    assert r.flow.value == 0
+    b = Reads(changed(starts=none, pool_starts=none, missing={"pool_start_30:5": "trading never started"})).bundle(SID, [OWNER], [], lambda *_a: [])
+    b.ledgers = {False: Ledger(), True: Ledger()}
+    assert b.window_start[30] == 100 and flow_check(b, View.K30).value == 0
 
 
 def test_an_old_reads_file_is_refused() -> None:

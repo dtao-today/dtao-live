@@ -1,0 +1,900 @@
+{
+"block": 9820730,
+"forms": {
+"AlphaAssets.AlphaBurned": {
+"hashers": [
+"Twox64Concat"
+],
+"key": "u16",
+"value": "u64"
+},
+"Contracts.CodeInfoOf": {
+"hashers": [
+"Identity"
+],
+"key": [
+"array",
+32,
+"u8"
+],
+"value": {
+"code_len": "u32",
+"deposit": [
+"compact",
+"u64"
+],
+"determinism": {
+"one of": {
+"Enforced": [],
+"Relaxed": []
+}
+},
+"owner": "account",
+"refcount": [
+"compact",
+"u64"
+]
+}
+},
+"Contracts.ContractInfoOf": {
+"hashers": [
+"Twox64Concat"
+],
+"key": "account",
+"value": {
+"code_hash": [
+"array",
+32,
+"u8"
+],
+"delegate_dependencies": [
+"sequence",
+[
+[
+"array",
+32,
+"u8"
+],
+"u64"
+]
+],
+"storage_base_deposit": "u64",
+"storage_byte_deposit": "u64",
+"storage_bytes": "u32",
+"storage_item_deposit": "u64",
+"storage_items": "u32",
+"trie_id": [
+"sequence",
+"u8"
+]
+}
+},
+"Lending.BuyLongLockedCollateral": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": [
+"account",
+{
+"conviction": {
+"bits": "u128"
+},
+"last_update": "u64",
+"locked_mass": "u64"
+}
+]
+},
+"Lending.BuyLongPositions": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": {
+"accrual": {
+"remainder": "u128",
+"seen": {
+"base": "u128",
+"cap": "u128"
+}
+},
+"charge_by": "u32",
+"collateral": "u64",
+"hotkey": "account",
+"lifted_alpha": "u64",
+"lifted_tao": "u64",
+"opened_at": "u32"
+}
+},
+"Lending.LongCollateralTotal": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"Lending.LongLiftTotal": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"Lending.LongPositions": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": {
+"accrual": {
+"remainder": "u128",
+"seen": {
+"base": "u128",
+"cap": "u128"
+}
+},
+"charge_by": "u32",
+"collateral": "u64",
+"hotkey": "account",
+"lifted_alpha": "u64",
+"lifted_tao": "u64",
+"opened_at": "u32"
+}
+},
+"Lending.Positions": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": {
+"accrual": {
+"due": "u64",
+"remainder": "u128",
+"seen": {
+"base": [
+"array",
+4,
+"u64"
+],
+"capped": [
+"array",
+4,
+"u64"
+],
+"stretched": [
+"array",
+4,
+"u64"
+]
+}
+},
+"charge_by": "u32",
+"collateral": "u64",
+"interest_base": {
+"one of": {
+"None": [],
+"Some": [
+"u64"
+]
+}
+},
+"kind": {
+"one of": {
+"Lift": [],
+"Mint": []
+}
+},
+"lifted_tao": "u64",
+"opened_at": "u32",
+"proceeds": "u64",
+"q": "u64"
+}
+},
+"Lending.TotalPositions": {
+"value": "u32"
+},
+"Proxy.Proxies": {
+"hashers": [
+"Twox64Concat"
+],
+"key": "account",
+"value": [
+[
+"sequence",
+{
+"delay": "u32",
+"delegate": "account",
+"proxy_type": {
+"one of": {
+"Any": [],
+"BasketTrading": [],
+"ChildKeys": [],
+"GammaSpend": [],
+"Governance": [],
+"Lending": [],
+"Lock": [],
+"NonCritical": [],
+"NonFungible": [],
+"NonTransfer": [],
+"Owner": [],
+"Registration": [],
+"RootClaim": [],
+"RootWeights": [],
+"Senate": [],
+"SmallTransfer": [],
+"Staking": [],
+"SubnetLeaseBeneficiary": [],
+"SudoUncheckedSetCode": [],
+"SwapHotkey": [],
+"Transfer": [],
+"Triumvirate": [],
+"Validate": [],
+"Weights": []
+}
+}
+}
+],
+"u64"
+]
+},
+"SubtensorModule.AlphaDividendsPerSubnet": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": "u64"
+},
+"SubtensorModule.AlphaV2": {
+"hashers": [
+"Blake2_128Concat",
+"Blake2_128Concat",
+"Identity"
+],
+"key": [
+"account",
+"account",
+"u16"
+],
+"value": {
+"exponent": "i64",
+"mantissa": "u128"
+}
+},
+"SubtensorModule.CKBurn": {
+"value": "u64"
+},
+"SubtensorModule.ChildKeys": {
+"hashers": [
+"Blake2_128Concat",
+"Identity"
+],
+"key": [
+"account",
+"u16"
+],
+"value": [
+"sequence",
+[
+"u64",
+"account"
+]
+]
+},
+"SubtensorModule.ChildkeyTake": {
+"hashers": [
+"Blake2_128Concat",
+"Identity"
+],
+"key": [
+"account",
+"u16"
+],
+"value": "u16"
+},
+"SubtensorModule.ColdkeyMinerCollateral": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": "u64"
+},
+"SubtensorModule.DecayingHotkeyLock": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": {
+"conviction": {
+"bits": "u128"
+},
+"last_update": "u64",
+"locked_mass": "u64"
+}
+},
+"SubtensorModule.DecayingLock": {
+"hashers": [
+"Blake2_128Concat",
+"Identity"
+],
+"key": [
+"account",
+"u16"
+],
+"value": "bool"
+},
+"SubtensorModule.Delegates": {
+"hashers": [
+"Blake2_128Concat"
+],
+"key": "account",
+"value": "u16"
+},
+"SubtensorModule.FirstEmissionBlockNumber": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.HotkeyLock": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": {
+"conviction": {
+"bits": "u128"
+},
+"last_update": "u64",
+"locked_mass": "u64"
+}
+},
+"SubtensorModule.Incentive": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": [
+"sequence",
+"u16"
+]
+},
+"SubtensorModule.Keys": {
+"hashers": [
+"Identity",
+"Identity"
+],
+"key": [
+"u16",
+"u16"
+],
+"value": "account"
+},
+"SubtensorModule.LastMechansimStepBlock": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.Lock": {
+"hashers": [
+"Blake2_128Concat",
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"account",
+"u16",
+"account"
+],
+"value": {
+"conviction": {
+"bits": "u128"
+},
+"last_update": "u64",
+"locked_mass": "u64"
+}
+},
+"SubtensorModule.MechanismCountCurrent": {
+"hashers": [
+"Twox64Concat"
+],
+"key": "u16",
+"value": "u8"
+},
+"SubtensorModule.MechanismEmissionSplit": {
+"hashers": [
+"Twox64Concat"
+],
+"key": "u16",
+"value": [
+"sequence",
+"u16"
+]
+},
+"SubtensorModule.MinerBurned": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": {
+"bits": "u128"
+}
+},
+"SubtensorModule.MinerCollateral": {
+"hashers": [
+"Identity",
+"Blake2_128Concat",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account",
+"account"
+],
+"value": {
+"drain_ratio": {
+"bits": "u128"
+},
+"earned": "u64",
+"locked": "u64",
+"min_locked": "u64"
+}
+},
+"SubtensorModule.NetworkRegisteredAt": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.NetworksAdded": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "bool"
+},
+"SubtensorModule.OwnedHotkeys": {
+"hashers": [
+"Blake2_128Concat"
+],
+"key": "account",
+"value": [
+"sequence",
+"account"
+]
+},
+"SubtensorModule.Owner": {
+"hashers": [
+"Blake2_128Concat"
+],
+"key": "account",
+"value": "account"
+},
+"SubtensorModule.OwnerCutAutoLockEnabled": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "bool"
+},
+"SubtensorModule.ParentKeys": {
+"hashers": [
+"Blake2_128Concat",
+"Identity"
+],
+"key": [
+"account",
+"u16"
+],
+"value": [
+"sequence",
+[
+"u64",
+"account"
+]
+]
+},
+"SubtensorModule.RootAlphaDividendsPerSubnet": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": "u64"
+},
+"SubtensorModule.StakingHotkeys": {
+"hashers": [
+"Blake2_128Concat"
+],
+"key": "account",
+"value": [
+"sequence",
+"account"
+]
+},
+"SubtensorModule.SubnetAlphaIn": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.SubnetAlphaOut": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.SubnetAlphaOutEmission": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.SubnetEmissionWeights": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": [
+"sequence",
+"u64"
+]
+},
+"SubtensorModule.SubnetExcessTao": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.SubnetIdentitiesV3": {
+"hashers": [
+"Blake2_128Concat"
+],
+"key": "u16",
+"value": {
+"additional": [
+"sequence",
+"u8"
+],
+"description": [
+"sequence",
+"u8"
+],
+"discord": [
+"sequence",
+"u8"
+],
+"github_repo": [
+"sequence",
+"u8"
+],
+"logo_url": [
+"sequence",
+"u8"
+],
+"subnet_contact": [
+"sequence",
+"u8"
+],
+"subnet_name": [
+"sequence",
+"u8"
+],
+"subnet_url": [
+"sequence",
+"u8"
+]
+}
+},
+"SubtensorModule.SubnetMovingPrice": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": {
+"bits": "i128"
+}
+},
+"SubtensorModule.SubnetOwner": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "account"
+},
+"SubtensorModule.SubnetOwnerHotkey": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "account"
+},
+"SubtensorModule.SubnetProtocolAlpha": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.SubnetProtocolFlow": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "i64"
+},
+"SubtensorModule.SubnetTAO": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.SubnetTaoInEmission": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.SubnetworkN": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u16"
+},
+"SubtensorModule.TaoUsdPrice": {
+"value": {
+"accepted": "u64",
+"fed_at": "u64",
+"feed": "u64"
+}
+},
+"SubtensorModule.TotalAlphaStaked": {
+"hashers": [
+"Identity"
+],
+"key": "u16",
+"value": "u64"
+},
+"SubtensorModule.TotalHotkeyAlpha": {
+"hashers": [
+"Blake2_128Concat",
+"Identity"
+],
+"key": [
+"account",
+"u16"
+],
+"value": "u64"
+},
+"SubtensorModule.TotalHotkeySharesV2": {
+"hashers": [
+"Blake2_128Concat",
+"Identity"
+],
+"key": [
+"account",
+"u16"
+],
+"value": {
+"exponent": "i64",
+"mantissa": "u128"
+}
+},
+"SubtensorModule.TotalStake": {
+"value": "u64"
+},
+"SubtensorModule.Uids": {
+"hashers": [
+"Identity",
+"Blake2_128Concat"
+],
+"key": [
+"u16",
+"account"
+],
+"value": "u16"
+},
+"SubtensorModule.UnlockRate": {
+"value": "u64"
+},
+"Swap.FeeRate": {
+"hashers": [
+"Twox64Concat"
+],
+"key": "u16",
+"value": "u16"
+},
+"System.Account": {
+"hashers": [
+"Blake2_128Concat"
+],
+"key": "account",
+"value": {
+"consumers": "u32",
+"data": {
+"flags": "u128",
+"free": "u64",
+"frozen": "u64",
+"reserved": "u64"
+},
+"nonce": "u32",
+"providers": "u32",
+"sufficients": "u32"
+}
+},
+"System.Number": {
+"value": "u32"
+},
+"Timestamp.Now": {
+"value": "u64"
+},
+"api:DelegateInfoRuntimeApi.get_delegate": {
+"asked": [
+"account"
+],
+"value": {
+"one of": {
+"None": [],
+"Some": [
+{
+"delegate_ss58": "account",
+"nominators": [
+"sequence",
+[
+"account",
+[
+"sequence",
+[
+[
+"compact",
+"u16"
+],
+[
+"compact",
+"u64"
+]
+]
+]
+]
+],
+"owner_ss58": "account",
+"registrations": [
+"sequence",
+[
+"compact",
+"u16"
+]
+],
+"return_per_1000": [
+"compact",
+"u64"
+],
+"take": [
+"compact",
+"u16"
+],
+"total_daily_return": [
+"compact",
+"u64"
+],
+"validator_permits": [
+"sequence",
+[
+"compact",
+"u16"
+]
+]
+}
+]
+}
+}
+},
+"api:StakeInfoRuntimeApi.get_stake_info_for_coldkeys": {
+"asked": [
+[
+"sequence",
+"account"
+]
+],
+"value": [
+"sequence",
+[
+"account",
+[
+"sequence",
+{
+"coldkey": "account",
+"drain": [
+"compact",
+"u64"
+],
+"emission": [
+"compact",
+"u64"
+],
+"hotkey": "account",
+"is_registered": "bool",
+"locked": [
+"compact",
+"u64"
+],
+"netuid": [
+"compact",
+"u16"
+],
+"stake": [
+"compact",
+"u64"
+],
+"tao_emission": [
+"compact",
+"u64"
+]
+}
+]
+]
+]
+},
+"api:SwapRuntimeApi.current_alpha_price": {
+"asked": [
+"u16"
+],
+"value": "u64"
+},
+"api:SwapRuntimeApi.current_alpha_price_all": {
+"asked": [],
+"value": [
+"sequence",
+{
+"netuid": "u16",
+"price": "u64"
+}
+]
+}
+}
+}

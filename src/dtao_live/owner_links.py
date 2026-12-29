@@ -26,9 +26,6 @@ from .model import RAO, Kind, Move
 
 VALUE_MIN = 1.0                          # TAO
 SECOND = 0.10                            # the part of the other owners, all together: a wallet counts as the owner's when 90% or more came from his side
-ALPHA, KEYS, SIDE = "alpha", "keys", "side"
-SHARE = SIDE                             # what the share is weighed by. SIDE (25 Dec 2026): alpha and TAO, from the whole side of this subnet's owner (his keys, controlled wallets,
-#                                          payment routers) against the own keys of the others. For comparisons only: KEYS = from the owners' keys alone, ALPHA = without the TAO
 Price = Callable[[int, int], float | None]              # (netuid, block) -> slow price in TAO, None = not read
 
 
@@ -134,6 +131,13 @@ def same_party(wallets: Iterable[str], swaps: Iterable[Swap]) -> frozenset[str]:
     return frozenset(out)
 
 
+def earlier_keys(told: Collection[tuple[int, str, str]], ck: str) -> list[tuple[int, str]]:
+    """(block of its last swap, key) for each key this wallet had before; told: (block, old, new). RULES.predecessors names a key once, with the first swap it meets; one that was
+    used again and swapped away a second time was still the wallet's in between"""
+    olds = {old for _b, old in RULES.predecessors(told, ck, 0)}
+    return sorted((max(b for b, o, n in told if o == old and (n == ck or n in olds)), old) for old in olds - {ck})
+
+
 def eras(seen: Iterable[Seen], changes: Iterable[Change], swaps: Iterable[Swap]) -> list[Era]:
     """what an owner sent before he lost his subnet still counts, so former owners and former registrations are here too"""
     swaps, by = tuple(swaps), defaultdict[tuple[int, int], list[tuple[int, str]]](list)
@@ -198,7 +202,7 @@ class Got(NamedTuple):
 
 
 def second_owner(got: Sequence[Got], own: Collection[int], group: Mapping[Era, int]) -> Era | None:
-    """the other owner that makes the wallet a paid one, or None; of several the one that sent most. `got` = every transfer that counts (SHARE), `own` =
+    """the other owner that makes the wallet a paid one, or None; of several the one that sent most. `got` = every transfer that counts, `own` =
     the groups of the owner of the subnet it is asked for. All others count together: a fund that 20 owners pay has no owner of 95%. Only the sums count, so the
     answer needs no memory. A worth of None must be sorted out by the caller."""
     by, last = defaultdict[int, float](float), dict[int, Got]()

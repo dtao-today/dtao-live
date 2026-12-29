@@ -9,7 +9,6 @@ import pytest
 
 from dtao_live import cycle as CY
 from dtao_live import old_proxies
-from dtao_live.cycle import Cycle
 from dtao_live.detect import RULES
 from dtao_live.model import Cls, Member, SubnetId
 from dtao_live.tests import test_db_reads as TR
@@ -39,7 +38,7 @@ def w(request, tmp_path, monkeypatch):
     x.step()
     assert all(classes(x, n) == KEPT for n in LISTED)
     monkeypatch.setattr(old_proxies, "LISTED", {SubnetId(n, REG): frozenset({proxy(n), TR.ck(STRANGER + n)}) for n in LISTED})
-    x.svc.cycle = Cycle(x.source, x.nodes, x.states, x.settings)              # the service of 0.2.9 starts
+    x.svc.cycle = x.cycle()              # the service of 0.2.9 starts
     x.svc.__post_init__()
     return x
 
@@ -78,7 +77,7 @@ def test_a_new_start_in_the_middle_forgets_nobody(w, monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(RULES, "REPEAT_MIN_DAYS", 0.0001)
     monkeypatch.setattr(old_proxies, "LISTED", {SubnetId(n, REG): frozenset({proxy(n), TR.ck(STRANGER + n)}) for n in LISTED})
-    w.svc.cycle = Cycle(w.source, w.nodes, w.states, w.settings)
+    w.svc.cycle = w.cycle()
     w.svc.__post_init__()
     w.step(seconds=60)
     assert not_yet(w) == []

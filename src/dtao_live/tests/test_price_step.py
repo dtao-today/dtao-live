@@ -351,7 +351,10 @@ def test_longs_that_are_not_read_at_all_stop_no_price(w):
     assert w.minute()
     p = w.prices()["subnets"]
     assert {x["mc"] for x in p.values()} == {"pending"} and {n: x["pr"] for n, x in p.items()} == {n: x["pr"] for n, x in before.items()}
-    assert w.step() and w.svc.blocked() is None and all(x["price"] and x["mcap"] is None for x in w.live()["subnets"].values())
+    before = w.live()
+    assert not w.step() and w.svc.blocked() is None and w.live() == before, "no new score without them: the last ones stay, with their block and their market cap"
+    w.state.lost = set()
+    assert w.minute() and w.step() and w.live()["block"] > before["block"]
 
 
 def test_a_step_is_a_handful_of_node_calls(w):

@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from . import old_proxies
 from .bundles import Reads
@@ -16,11 +17,15 @@ from .db.store import EventStore
 from .detect import Act, OwnerChange, OwnerRead, Swap, owner_proxy_keys
 from .events import GAMMA_KEY, GAMMA_NAMES, STAKE_NAMES, moves_of_block, short_name
 from .lock_moves import LockMoves
-from .model import Bundle, Cls, Kind, Member, Move, Source, SubnetId, TaoTransfer
-from .owner_links import Change, Era, Owners, Seen
+from .model import Bundle, Cls, DayPart, Kind, Member, Move, Source, SubnetId, TaoTransfer
+from .named import Named
+from .owner_links import Change, Era, Owners, Seen, same_party
 from .payout_status import Judged, Span
 from .pool_path import SubnetPath, trades_of
 from .reads import Subnet, ss58, to_json
+
+if TYPE_CHECKING:
+    from .ledger_feed import LedgerFeed
 
 S = "SubtensorModule."
 STAKE_EVENTS = frozenset({S + n for n in STAKE_NAMES if n != "OrderExecuted"} | {"LimitOrders.OrderExecuted"})
@@ -58,10 +63,15 @@ class PgSource(Source):
         self._from: dict[str, tuple[int, list[tuple[int, int, str]]]] = {}   # wallet -> (looked up to, the alpha transfers it got)
         self._reads: Reads | None = None
         self._worth: dict[SubnetId, dict[tuple[int, int], int]] = {}         # transfer_tao
+        self._extrinsics: dict[SubnetId, dict[tuple[int, int], int | None]] = {}          # of every alpha transfer read so far
+        self.named = Named(store)
+        self._owner_hotkeys: dict[SubnetId, tuple[tuple[Any, ...], int, list[tuple[str, int, int, int | None]]]] = {}
         self.judged: dict[SubnetId, Judged] = {}                             # when a contract became a payout contract: follows from events that are over
         self._swaps: tuple[int, tuple[Swap, ...]] | None = None
         self._multisig: set[str] = set()
         self.locks = LockMoves(self)
+        self.trail: LedgerFeed | None = None                                 # gives each bundle the trail of the owner's alpha; ledger_feed.py needs this file, so whoever makes both puts it here
+        self._subnets: dict[int, Subnet] = {}
         self._regs: dict[int, int] = {}                                      # netuid -> registration block of the subnets that exist now
         self._pools: dict[SubnetId, list[tuple[int, float]]] = {}             # the hourly reads of pool_grid
         self._days: dict[SubnetId, list[tuple[int, int, float]]] = {}         # (from, to, TAO a steady flow met) of the days before the first installation
@@ -71,7 +81,10 @@ class PgSource(Source):
         """stored events or reads were replaced"""
         self._life.clear()
         self._worth.clear()
+        self._extrinsics.clear()
         self.judged.clear()
+        self.named.clear()
+        self._owner_hotkeys.clear()
         self._first.clear()
         self._from.clear()
         self._acts.clear()
@@ -80,6 +93,8 @@ class PgSource(Source):
         self._days.clear()
         self._reads = self._swaps = None
         self.locks.forget()
+        if self.trail is not None:
+            self.trail.forget()
 
     def forget_reads(self) -> None:
         self._reads = None
@@ -96,13 +111,14 @@ class PgSource(Source):
             rows = self.store.subnet_rows(sid.netuid, lo, hi)
         else:
             keys = {pubkey(k) for k in want if k != GAMMA_KEY}
-            rows = self.store.wallet_rows(keys, lo, hi)
+            rows = self.store.wallet_rows(keys, lo, hi, sid.netuid)                 # a row that does not name the subnet is no spot below
             if GAMMA_KEY in want:
                 rows += self.store.gamma_rows(sid.netuid, lo, hi, GAMMA_EVENTS)
         spots = {(r.block, r.xt) for r in rows if r.name in STAKE_EVENTS and self._names(r, sid.netuid)}
         full = {(r.block, r.idx): r for r in (self.store.extrinsic_rows(spots) if spots else ()) if r.name in STAKE_EVENTS}
         full |= {(r.block, r.idx): r for r in rows if r.name in GAMMA_EVENTS}              # by key: a minter on the list finds its gamma row twice
         ms = to_moves(sid, full.values(), worth)
+        self._extrinsics.setdefault(sid, {}).update({at: r.xt for m in ms if (m.kind is Kind.XFER_OUT or want is not None and m.kind in (Kind.BUY, Kind.SELL)) and (r := full.get(at := (m.block, m.event_idx))) is not None})
         return [m for m in ms if want is None or m.coldkey in want]
 
     @staticmethod
@@ -137,9 +153,10 @@ class PgSource(Source):
             for ck in cks:
                 self._life[sid, ck] = (max(end, hi), (self._life[sid, ck][1] if (sid, ck) in self._life else []) + new.get(ck, []))
 
-    def transfer_tao(self, sid: SubnetId, moves: Iterable[Move]) -> dict[tuple[int, int], int]:
-        """(block, event_idx) -> the TAO value (rao) the chain wrote for each of these alpha transfers, that of the block's own price. Each is looked up once"""
-        want = {(m.block, m.event_idx): m.coldkey for m in moves}
+    def transfer_tao(self, sid: SubnetId, acts: Iterable[tuple[int, int, str]]) -> dict[tuple[int, int], int]:
+        """(block, event_idx) -> the TAO value (rao) the chain wrote for each of these alpha transfers (block, event_idx, one of the two wallets), that of the block's own price. Each is
+        looked up once"""
+        want = {(block, idx): ck for block, idx, ck in acts}
         known = self._worth.setdefault(sid, {})
         by_block: dict[int, set[str]] = defaultdict(set)
         for at in want.keys() - known.keys():
@@ -257,7 +274,7 @@ class PgSource(Source):
         on: dict[tuple[str, str], int] = {}
         was: list[tuple[tuple[str, str], int, int | None]] = []
         pure = False
-        for r in self.store.events_of(PROXY_EVENTS, [pubkey(coldkey)], 0, hi):
+        for r in self.named.rows(PROXY_EVENTS, 0, hi, wallet=pubkey(coldkey)):
             if r.ck is None or r.ck2 is None or address(r.ck) != coldkey:
                 continue
             kind = (r.extra or {}).get("proxyType")
@@ -303,11 +320,34 @@ class PgSource(Source):
             add(holder, at, a, b)
         return dict(out)
 
+    def owner_hotkeys(self, s: Subnet, hi: int) -> dict[str, list[Span]]:
+        """hotkey -> from which block to which it was the subnet's owner hotkey, by the events that named it and its swaps. The one before the first naming is not known"""
+        names = tuple(S + x for x in ("SubnetOwnerHotkeySet", "HotkeySwapped", "HotkeySwappedOnSubnet"))
+        rows = [r for r in self.named.rows(names, 0, hi) if r.block > s.sid.reg_block and r.hk and r.netuid in (None, s.sid.netuid)]
+        out, now, since = defaultdict[str, list[Span]](list), None, s.sid.reg_block
+        for r in rows:
+            if r.name == names[0] or r.hk == now and r.hk2:
+                if now:
+                    out[address(now)].append((since, r.block))
+                now, since = r.hk if r.name == names[0] else r.hk2, r.block
+        if s.owner_hotkey is None:
+            return dict(out)
+        end, key = None, pubkey(s.owner_hotkey)                                      # what the chain says now
+        for r in reversed(rows if now is None else ()):                              # never named: the first one, back through its names
+            if r.hk2 == key:
+                out[address(key)].append((r.block, end))
+                key, end = r.hk or key, r.block
+        out[address(key)].append((since, end))
+        return dict(out)
+
     def _hotkey_spans(self, s: Subnet, hi: int) -> list[tuple[str, int, int, int | None]]:
         """(coldkey, a block at which the hotkey was its own, from, to) of the owner hotkeys, going back from the one of today through its former names to the event that named it, and so on; a sale of the subnet leaves the hotkey as it is.
         Whose a former hotkey was is known only when it was swapped (the event says it) or is the one of today: a limit (RULES 6)"""
-        names = [S + x for x in ("SubnetOwnerHotkeySet", "HotkeySwapped", "HotkeySwappedOnSubnet")]
-        rows = sorted((r for r in self.store.named_rows(names, s.sid.reg_block, hi)), key=lambda r: (r.block, r.idx))
+        names = tuple(S + x for x in ("SubnetOwnerHotkeySet", "HotkeySwapped", "HotkeySwappedOnSubnet"))
+        rows = [r for r in self.named.rows(names, 0, hi) if r.block > s.sid.reg_block]
+        key = len(rows), rows[-1].block if rows else 0, s.owner_hotkey, s.hotkey_coldkey
+        if (had := self._owner_hotkeys.get(s.sid)) is not None and had[0] == key and had[1] <= hi:
+            return [(ck, hi if at == had[1] else at, a, b) for ck, at, a, b in had[2]]
         hotkey = pubkey(s.owner_hotkey) if s.owner_hotkey else None
         whose = {hk: (address(r.ck), r.block - 1) for r in rows if r.ck for hk in (r.hk, r.hk2) if hk} | ({hotkey: (s.hotkey_coldkey, hi)} if hotkey and s.hotkey_coldkey else {})
         rows = [r for r in rows if r.netuid in (None, s.sid.netuid)]
@@ -327,6 +367,7 @@ class PgSource(Source):
                 done()
                 hotkey, owner, end, since = r.hk, whose.get(r.hk or b""), since or r.block, r.block
         done()
+        self._owner_hotkeys[s.sid] = key, hi, out
         return out
 
     def owner_read(self, s: Subnet, lo: int, hi: int, swaps: tuple[Swap, ...], members: Iterable[Member]) -> OwnerRead | None:
@@ -339,18 +380,34 @@ class PgSource(Source):
         read = self.points.owner_changes(s.sid, lo, hi, s.owner_coldkey)
         seen = {(address(r.ck), address(r.ck2)): r.block for r in (self.store.named_rows([S + "SubnetOwnerChanged"], read[0][3], hi, s.sid.netuid) if read else ()) if r.ck and r.ck2}
         changes = tuple(OwnerChange(seen.get((old, new), block), old, new, still) for block, old, new, still in read)
-        return OwnerRead(frozenset(keys), changes, swaps, no_keys=old_proxies.no_keys(s.sid, members, keys, swaps))
+        return OwnerRead(frozenset(keys), changes, swaps, no_keys=self.no_keys(s, members, keys, swaps, hi))
+
+    def no_keys(self, s: Subnet, members: Iterable[Member], keys: Iterable[str], swaps: Sequence[Swap], hi: int) -> frozenset[str]:
+        """who is no owner key and counts as another wallet from the start: the old proxies of the list, and whoever held a proxy of type `Any` on the owner account, a pure proxy, and lost it
+        (RULES 10.3.2, 10.23), with every key he was swapped from or to. `keys` = the owner keys as read now: they and their other keys stay. Only a removal that stands in our events
+        counts, and none while a later proxy event is not decoded: it may have given the proxy back"""
+        keys = frozenset(keys)
+        listed = old_proxies.no_keys(s.sid, members, keys, swaps)
+        if s.owner_coldkey is None:
+            return listed
+        spans, pure = self._proxy_spans(s.owner_coldkey, hi)
+        ended = {key[0]: b for key, _a, b in spans if b is not None and owner_proxy_keys([key], pure)}
+        lost = ended.keys() - {key[0] for key, _a, b in spans if b is None and owner_proxy_keys([key], pure)}
+        if not (gone := same_party(lost, swaps) - same_party(keys, swaps) if lost else frozenset()):
+            return listed
+        first = min(ended[ck] for ck in lost)
+        return listed if any(first <= b <= hi for b in self.store.blocks_with(PROXY_EVENTS[0])) else listed | gone
 
     def owners(self, now: Iterable[Subnet], swaps: Iterable[Swap], hi: int, before: Iterable[Change]) -> Owners:
         """the owners of all subnets that exist at `hi`, former ones included; `now` = the subnets as read at `hi`, `before` = the owner changes the release brings
-        along. Owners of removed subnets don't count"""
+        along. Owners of removed subnets don't count. Whoever became the owner after `hi` is not known yet, as with the swaps"""
         now = list(now)
         self._know({s.sid.netuid: s.sid.reg_block for s in now})
         here = {s.sid for s in now}
         seen = [Seen(s.sid.netuid, s.sid.reg_block, hi, s.owner_coldkey) for s in now if s.owner_coldkey]
         rows = self.store.named_rows([S + "SubnetOwnerChanged"], 0, hi)
         told = {Change(r.block, r.netuid, address(r.ck), address(r.ck2)) for r in rows if r.netuid is not None and r.ck and r.ck2}
-        return Owners([*(x for x in self.points.owners_seen() if SubnetId(x.netuid, x.reg_block) in here), *seen], told | set(before), swaps, hi)
+        return Owners([*(x for x in self.points.owners_seen() if x.block <= hi and SubnetId(x.netuid, x.reg_block) in here), *seen], told | {x for x in before if x.block <= hi}, swaps, hi)
 
     def multisigs(self, coldkeys: Iterable[str]) -> set[str]:
         """those of the wallets that were the multisig account of any multisig event (every such event since 4,880,000 is here)"""
@@ -372,11 +429,20 @@ class PgSource(Source):
 
     def reads(self, block: int) -> Reads:
         if self._reads is None or self._reads.block != block:
-            self._reads = Reads(to_json(self.points.load_state(block)))
+            state = self.points.load_state(block)
+            self._reads, self._subnets = Reads(to_json(state)), state.subnets
         return self._reads
 
     def subnets(self, block: int) -> list[SubnetId]:
         return [sid for n, sid in sorted(self.reads(block).sids.items()) if n]
+
+    def owner_changes_kept(self, sid: SubnetId, block: int) -> list[int]:
+        """LedgerFeed.changes at a score block"""
+        self.reads(block)
+        return [] if self.trail is None else self.trail.changes(sid, block, self._subnets)
+
+    def former_days(self, sid: SubnetId) -> Sequence[DayPart]:
+        return () if self.trail is None else self.trail.trail.former.get(sid, ())
 
     def bundle(self, sid: SubnetId, block: int, days: bool = False) -> Bundle:
         """`block` must be a score block: its chain reads are stored (service.py reads them first). days: with the day parts, which only a day point has
@@ -384,8 +450,11 @@ class PgSource(Source):
         reads = self.reads(block)
         starts = [per[str(sid.netuid)] for per in reads.doc["starts"].values() if per.get(str(sid.netuid)) is not None]
         parts = self.points.day_parts(sid, min(starts, default=sid.reg_block), block) if days else ()
-        b = reads.bundle(sid, self.members(sid, block), [(s.block, s.old, s.new) for s in self.swaps(block)], self.moves, parts, worth=self.transfer_tao)
+        b = reads.bundle(sid, self.members(sid, block), [(s.block, s.old, s.new) for s in self.swaps(block)], self.moves, parts)
         b.lock_life = self.locks.life(sid, block, self.subnets(block))
+        if self.trail is not None:
+            self.trail.give(b, self._subnets, self.points.members(sid, block))
+            b.extrinsics = self._extrinsics.get(sid, {})
         return b
 
     def path(self, sid: SubnetId) -> SubnetPath:

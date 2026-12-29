@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Everything in containers of their own: names, volumes and network begin with the project name, nothing else on this machine is touched, no port is open to the outside.
 #   docker/dtao.sh start      the past (hours to days), the first scores, then the service and the page on http://127.0.0.1:8080. Stopped or failed: type it again, it goes on
-#   docker/dtao.sh start --short   a short test of all of this: only the subnets of the last 14 days (DTAO_SHORT_DAYS). About an hour with a paid archive node or your own, an estimated 5 to 6 hours with the free public one. Everything it shows says so
+#   docker/dtao.sh start --short   a short test of all of this: only the subnets of the last 14 days (DTAO_SHORT_DAYS). About an hour with a paid archive node or your own, about 5 hours with the free public nodes. Everything it shows says so
 #   docker/dtao.sh plan       what that needs: requests, hours, disk. Starts only the database
 #   docker/dtao.sh report     a score at the block of https://dtao.today and the list of differences, in report.txt; the service pauses meanwhile
 #   docker/dtao.sh status     what runs, the newest lines of the log
 #   docker/dtao.sh check      is everything there that the service needs
-#   docker/dtao.sh facts      the lists of miners again (once a month), then a restart of the service
+#   docker/dtao.sh facts      the lists of miners again from the chain, then a restart of the service. Not needed: the service continues them once a day
 #   docker/dtao.sh recompute 51   one subnet again, chain values read afresh; the service pauses meanwhile
 #   docker/dtao.sh service WORDS  a command of the service, for example: hold scores "why", release scores
 #   docker/dtao.sh restart    restarts the service
@@ -23,6 +23,7 @@ case "${1:-}" in
   recompute) [[ "${2:-}" =~ ^[0-9]+$ ]] || die "which subnet? For example: docker/dtao.sh recompute 51" ;;
   *) sed -n '2,/^set /{/^#/p}' docker/dtao.sh; exit 1 ;;
 esac
+docker compose version > /dev/null 2>&1 || die "Docker with its compose plugin is needed ($(command -v docker > /dev/null && echo "docker is here, the plugin is not" || echo "there is no docker here")): https://docs.docker.com/engine/install/ . Without Docker: INSTALL.md, Without containers"
 if [ -f .env ]; then set -a; . ./.env; set +a; fi
 P="${DTAO_PROJECT:-dtao-live}" DIR="${DTAO_DATA_DIR:-}" MARK=.dtao-live-data
 [[ "$P" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "DTAO_PROJECT may have small letters, digits, - and _ only"
@@ -111,18 +112,22 @@ pause() {                                                               # one wr
   trap 'exit 130' INT; trap 'exit 143' TERM
   [ -z "$RAN" ] || "${C[@]}" stop app
 }
+insist() {                                                              # 1 = an answer did not come: again after a pause. Everything else needs a person
+  local code
+  until "$@"; do
+    code=$?; [ "$code" = 1 ] || exit "$code"
+    echo "again in 5 minutes (Ctrl-C stops; the same command goes on from here)"; sleep 300
+  done
+}
 
 case "$1" in
   plan)   ready; SHORT=(); [ "${2:-}" != --short ] || SHORT=(--short "${DTAO_SHORT_DAYS:-14}"); app dtao_live.bootstrap plan ${SHORT[@]+"${SHORT[@]}"} --config /config/config.toml ;;
   start)
     ready; pause
     SHORT=(); [ "${2:-}" != --short ] || SHORT=(--short "${DTAO_SHORT_DAYS:-14}")
-    until app dtao_live.bootstrap run ${SHORT[@]+"${SHORT[@]}"} --config /config/config.toml --node-after "${DTAO_NODE_AFTER_MINUTES:-30}" --threads "${DTAO_SQD_STREAMS:-3}"; do
-      code=$?; [ "$code" = 1 ] || exit "$code"                       # 1 = an answer did not come: again after a pause. Everything else needs a person
-      echo "again in 5 minutes (Ctrl-C stops; the same command goes on from here)"; sleep 300
-    done
+    insist app dtao_live.bootstrap run ${SHORT[@]+"${SHORT[@]}"} --config /config/config.toml --node-after "${DTAO_NODE_AFTER_MINUTES:-30}" --threads "${DTAO_SQD_STREAMS:-3}"
     app dtao_live.db.migrate "host=/var/run/postgresql port=5432 dbname=dtao user=dtao_migrate"          # the tables of a newer version
-    app dtao_live.service once --deep --config /config/config.toml
+    insist app dtao_live.service once --deep --config /config/config.toml                                # the missing blocks and the first scores
     trap - EXIT
     "${C[@]}" up -d
     echo "RUNNING. The page: http://127.0.0.1:${DTAO_PORT:-8080}   Compare with the site: docker/dtao.sh report" ;;

@@ -40,7 +40,7 @@ def test_a_chain_upgrade_stops_nothing_and_is_told_once(w):
     live_goes_on(w)
     text, = w.sent
     assert text.startswith(f"🔴 {alert_texts.NAME}: The chain has a new version") and f"Chain version 600 -> 601 from block {at:,} on." in text
-    assert "The scores go on by the present rules." in text and alert_texts.LOOK in text and w.chat.loud == [True]
+    assert "The scores go on by the present rules." in text and alert_texts.LOOK in text and w.chat.loud == [False]
 
 
 @pytest.mark.parametrize("args", [[1, 2], {"tao": 5, "a": {"netuid": 1}, "b": {"netuid": 2}, "c": {"netuid": 3}, "d": {"netuid": 4}}, {"netuid": 3, "amount": 5}, {"coldkey": TR.ck(5)}])

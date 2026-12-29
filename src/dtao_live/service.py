@@ -24,16 +24,17 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import audit, disks, first_prices, hung, lock_maps, owner_positions, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
-from .held import Shown, shown, stamp
+from . import audit, disks, first_prices, hung, lock_maps, miner_lists, old_data, owner_positions, owner_trail, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
+from .held import COLUMN, Shown, shown, stamp
 from .alert_texts import GOOD, NAME, Tag
 from .alerts import Alerts, InTable, Telegram, Teller, ping
+from .chain_form import ChainForm
 from .checks import too_many
 from .cycle import Cycle, Outcome, Stopped
 from .chain_news import SCORED, ChainNews
@@ -45,10 +46,15 @@ from .cut_reads import hour_point
 from .db.points import CLEAN_LIMIT_S, Points
 from .db.store import Block, EventStore
 from .events_check import DIFFERS, SqdOnce
-from .follower import Follower, ProcessFetch, ThreadFetch, repair_range
+from .follower import UNREAD, Follower, ProcessFetch, ThreadFetch, repair_range
 from .latency import Latency
+from .ledger_feed import LedgerFeed
+from .ledger_reads import LedgerReads
 from .lock_moves import bring as bring_locks
+from .miner_lists import MinerLists
 from .model import Cls, SubnetId, View
+from .names import Names
+from . import nodes as nodes_
 from .nodes import Nodes, Stop
 from .owner_positions import OwnerPositions
 from .packs import SLOW_S as PACKS_SLOW_S, Packs, names_file
@@ -59,12 +65,15 @@ from .publish import SCORES_ONLY
 from .reads import Pin, ReadError, trading
 from .redact import clean, safe_output
 from .settings import Settings, load, make_nodes, secret
+from .sign_inputs import exchange_names, exchanges
 from .sizes import Sizes
 from .states import FAILED, PgTable, States
+from .trail_files import TrailFiles
 from .usd import UsdPrice, from_chain
 
 log = logging.getLogger("dtao.service")
 TRIES = 3                                     # `once` reads the missing blocks so often before it gives up
+STUCK_S = 3_600                               # and so long without coming closer to the head of the chain, however many small steps it makes
 CATCH_UP_FROM = 50                            # missing blocks from which the parallel processes are worth their start
 AUDIT_RETRY_S = 3600
 NODE_RETRY_S = 3 * 3600                       # the audit is made again so soon when no second node could be asked
@@ -83,6 +92,12 @@ FRESH = 50                                    # blocks (10 min): an older score 
 START_S = 2 * 3600                            # after a start the hourly update may be behind so long: a stop, an update from 0.2.7, old days for new links
 HOURS_LATE = 900                              # blocks (3 h) without a finished hourly update: the owner is told
 OFF_S = 90                                    # after `unpublish`: a service that still publishes has put a file back by then
+SCORE = "new scores"                          # the name of the pass itself among the parts
+BROKEN_TIMES = 3                              # failures in a row before a part is told
+ROW = "row of SN"                             # + netuid, in `broken`: the row of one subnet that cannot be made
+ROOM_GB = 2                                   # so much more than disk_stop_gb has to be free before writing goes on
+HOLD_H = 24                                   # hours a hold typed by a person lasts at most
+HOLES_S, UNREAD_AGAIN_S = 3600, 600           # missing blocks and blocks nobody could decode are asked for again
 CHART_PACKS, CHART_LINES, CHART_KEEP_S = 15, ".json", 3 * 3600        # price charts: files for the subnet pages, the end of the name of the table's file, how long old ones stay
 FIRST_LIST_S = 60.0                           # seconds for the first list of all hotkeys after a start; what is missing then is read in slices
 CLEAN_S = 5.0                                 # seconds of one pass for the clean-up behind the audit
@@ -167,13 +182,27 @@ class Service:
     hour_done: int | None = None                            # an hourly update that is not online yet
     packs: Packs | None = None                               # the subnet files in packs; None = single files
     usd: UsdPrice | None = None                              # the dollar price of TAO; None = off
+    strict: bool = False                                     # tests: an error of a part is raised, not told
+    broken: dict[str, tuple[int, float, str]] = field(default_factory=dict)        # part -> (failures in a row, not before this time again, the error)
+    starts: dict[str, Callable[[], Any]] = field(default_factory=dict)             # steps of the start that failed: done again in care()
+    holes_at: float = 0.0                                    # when the missing blocks are asked for again
+    no_holes: dict[int, str] = field(default_factory=dict)   # those that were asked for in this round -> why they are still missing
+    unread_at: float = 0.0                                   # and the blocks whose events could not be decoded
+    miners: MinerLists | None = None                         # the lists of miners behind the release's
+    names: Names | None = None                               # the subnets' names for live.json; None = off
     news: ChainNews | None = None                            # a new chain version, events we do not know: told once, and nothing else
+    rows: tuple[int, dict[str, Any]] = (0, {})               # block and rows of the last live.json
+    full: bool = False                                       # the disk of the database is nearly full: nothing new is written (room)
+    repairs: repair.Repair | None = None                     # the repair of a subnet that is under way
+    form: ChainForm | None = None                            # do the chain values we read still have the form we know? Looked at before the first score of a chain version
     chain: ChainWatch | None = None                          # what the code takes for granted about the chain, looked at once a day
     charts: Charts | None = None                             # makes the price charts; None = off
     positions: OwnerPositions | None = None                  # the owner side's longs and shorts; None = off
+    trails: TrailFiles | None = None                         # the files of the tracing page; None = off and nothing left of them
     chart_packs: Packs | None = None                         # and these are their files, or what is left of them when charts are off
     old_packs: Packs | None = None                           # packs of before are still in the store, and none are made now
     mend: list[int] = field(default_factory=list)            # blocks the audit wants read again
+    mended: int = 0                                          # the last one that was tried
     healed: bool = False                                     # one of them is right again now
     clean_to: Iterator[None] | None = None                   # the clean-up behind an audit, in small parts between the scores
     sizes: Sizes | None = None                               # once a day: how large the tables are
@@ -215,19 +244,78 @@ class Service:
                 self.cycle.epochs = EpochChecks(self.hourly)
                 self.cycle.acts_now = self.cycle.epochs.acts_now
 
+    def part(self, name: str, fn: Callable[[], Any]) -> Any:
+        """One part of the work. An error nobody expected ends this part, not the service: it is tried again after a pause that grows to an hour (the score itself: ten minutes), and told when it
+        stays. Only what makes any work senseless goes through: a lost database, its disk, a wrong configuration"""
+        n, after, _why = self.broken.get(name, (0, 0.0, ""))
+        if self.clock() < after:
+            return None
+        try:
+            got = fn()
+        except (Stop, Stopped, MemoryError):
+            raise
+        except Exception as e:  # noqa: BLE001 - told by the alert below
+            if self.strict or getattr(self.source.store.conn, "closed", False):
+                raise
+            log.exception("%s", name)
+            pause = min(30 * 2 ** n, 600 if name == SCORE else 3600)
+            self.broken[name] = n + 1, self.clock() + pause, f"{type(e).__name__}: {clean(str(e))[:200]}"
+            self.settled = self.settled and name != SCORE
+            return None
+        self.broken.pop(name, None)
+        return got
+
+    def at_start(self, name: str, fn: Callable[[], Any]) -> Any:
+        """a step that is made once, before the first score. One that fails is made again later, and told at once: nothing else would ever do it"""
+        if not self.room():                                     # start_again() makes it when there is room
+            self.starts[name] = fn
+            return None
+        got = self.part(name, fn)
+        if name in self.broken:
+            self.starts[name] = fn
+        return got
+
+    def start_again(self) -> None:
+        if self.full:
+            return
+        for name, fn in list(self.starts.items()):
+            self.part(name, fn)
+            if name not in self.broken:
+                del self.starts[name]
+                self.source.forget()
+                log.info("%s: done now", name)
+
+    def tell_broken(self) -> None:
+        bad = {k: why for k, (n, _after, why) in sorted(self.broken.items()) if n >= BROKEN_TIMES or k in self.starts}
+        self.alerts("error", "; ".join(f"{k}: {why}" for k, why in bad.items()) if bad else None)
+
     # ---- inside the event transaction
-    def on_commit(self, _blocks: list[Block], _spec_before: int | None) -> None:
+    def on_commit(self, blocks: list[Block], _spec_before: int | None) -> None:
         self.beat()
+        if any(r.name == UNREAD for b in blocks for r in b.rows) and "events:unread" not in self.alerts.open():    # told in this very round
+            self.unread_at = 0.0
+
+    def room(self) -> bool:
+        """False = the disk of the database is nearly full: nothing new is written, the last numbers stay with their time, and it goes on by itself when there is room again. One reading is no
+        reason to end (a backup job of the host takes 15 to 20 GB for some minutes). The disk that has only the backups stops nothing"""
+        least = self.settings.disk_stop_gb + (ROOM_GB if self.full else 0)
+        low = [gb for name, gb in disks.free_gb(self.settings).items() if name != "backups" and gb < least]
+        if bool(low) != self.full:
+            self.full = bool(low)
+            log.warning(f"only {low[0]:.0f} GB free on the disk of the database: nothing new is written" if low else "there is room on the disk of the database again")
+        return not low
 
     # ---- one pass
     def pass_once(self, deep: bool = False) -> bool:
         """True when a score block was made"""
-        self.finish_parts()
+        if room := self.room():
+            self.start_again()                                   # started with a full disk: what comes before the first score is made before it
+            self.part("subnet pages", self.finish_parts)
         try:
-            self.nodes.poll()
+            self.nodes.poll()                                    # also without room: the prices go on, and they need a node that answers
         except ReadError:
             return False
-        if not self.catch_up():
+        if not room or not self.catch_up():
             return False
         now = self.clock()
         if now - self.last_cycle < self.every() and not deep:
@@ -237,12 +325,15 @@ class Service:
         if h is None:
             return False
         self.last_cycle = now if newest - block <= FRESH else 0.0
-        self.estimates(block)
+        if not self.as_we_know_it(block, h):
+            return False
+        self.part("list of large holders", lambda: self.estimates(block))
         self.settled = False                                         # until the scores of this pass are there
         t0 = self.clock()
         if not deep or self.hourly is None:                          # after a full search the hour is worked out with the wallets it found: by the next pass, not before the search
-            self.cut_checks(newest, block)                           # before the scores, so that a stored score and its audit use the same value
+            self.part("Owner cut lock", lambda: self.cut_checks(newest, block))                           # before the scores, so that a stored score and its audit use the same value
         self.hour_s = self.clock() - t0
+        self.cycle.trail_turn, self.cycle.trail_bundles = self.part("turns of the trail files", lambda: self.trails.due(self.points.current_subnets()) if self.trails else ()) or (), {}
         try:
             self.outcome = self.cycle.run(Pin(block, h), deep)
         except Stopped:
@@ -252,19 +343,44 @@ class Service:
             self.alerts("events:read", f"The chain values of block {block} could not be read: {clean(str(e))[:300]}")
             return False
         self.settled = True
-        self.links(block)
+        self.part("linked wallets", lambda: self.links(block))
         self.shown = shown(block, self.outcome.results, self.outcome.withheld, self.outcome.state.pools, self.points, self.outcome.unread)
-        self.no_new_score(self.shown)
+        self.part("alerts", lambda: self.no_new_score(self.shown))
         if self.prices is not None:
             self.prices.blocked = self.blocked()                 # before the basis: the thread may take both at any moment
             self.prices.basis = basis_of(self.outcome.state, self.first(self.outcome))
         if newest - block > FRESH:                              # the hour block after a stop: the page would refuse its age
             return True
         self.publish(self.outcome)
-        self.measure(self.outcome.block, now)
+        self.part("measured delays", lambda: self.measure(block, now))
         if not self.published.failed and self.settings.deadman_url_file and self.alerts.deaf_for() < DEAF_S:      # also while publishing is on hold: that has its own message
-            ping(secret(self.settings, self.settings.deadman_url_file))
+            self.part("sign of life", self.sign_of_life)
         return True
+
+    def as_we_know_it(self, block: int, h: str) -> bool:
+        """before anything is read at this block. False = a value that every score needs has another form since this chain version: the last scores stay with their time (told by resources())"""
+        if self.form is None:
+            return True
+        head = self.source.store.heads(block, block).get(block)
+        try:
+            spec, name, told = head and head.spec, [""], "the chain's description of itself"
+
+            def one(node: Any, fn: Callable[[Any], Any]) -> Any:
+                name[0] = node.name
+                return fn(node.link())
+            self.form.step(spec, Pin(block, h), lambda fn, other: self.nodes.try_each(block, told, lambda node: one(node, fn), list(self.nodes.second(block, name[0])) if other else None),
+                           self.points.first_of_spec(spec) if spec is not None and (spec != self.form.spec or self.form.next) else None)
+        except ReadError as e:
+            self.alerts("events:read", f"The chain values of block {block} could not be read: {clean(str(e))[:300]}")
+            return False
+        self.settled = self.settled and self.form.stops() is None
+        return self.form.stops() is None
+
+    def sign_of_life(self) -> None:
+        try:
+            ping(secret(self.settings, self.settings.deadman_url_file))
+        except SystemExit as e:                                      # its secret file is gone: no reason to end
+            raise RuntimeError(str(e)) from None
 
     def no_new_score(self, see: Shown) -> None:
         """one alert for each subnet that shows an old score, or none; alerts.py makes one message of them"""
@@ -357,16 +473,24 @@ class Service:
             self.last_estimates = day
 
     # ---- publishing
+    def unread(self) -> set[SubnetId]:
+        return set(self.outcome.unread) if self.outcome else set()
+
+    def pools_missing(self) -> bool:
+        """so many pools could not be read at the last score block that nothing is published"""
+        unread = self.unread()
+        return too_many(["ok" if s not in unread else "bad" for s in self.points.current_subnets()])
+
     def blocked(self) -> str | None:
         """why nothing may be published now"""
         holds = {k: v for k, v in self.points.open_holds().items() if k not in SCORES_ONLY}
         if holds:
             return "; ".join(f"{k}: {v}" for k, v in holds.items())
         alive = self.points.current_subnets()
-        unread = set(self.outcome.unread) if self.outcome else set[SubnetId]()
+        unread = self.unread()
         named = ", ".join(f"SN{s.netuid}" for s in sorted(unread, key=lambda s: s.netuid)[:15])
         text = f"The price pools of {len(unread)} of {len(alive)} subnets could not be read: {named}"
-        if too_many(["ok" if s not in unread else "bad" for s in alive]):
+        if self.pools_missing():
             self.alerts("mass", text)
             return text
         self.alerts("pools", text if unread else None)
@@ -374,6 +498,8 @@ class Service:
         self.alerts("lent", f"The open longs could not be read in full on {len(odd)} subnet(s), so their circulating alpha is not known: {', '.join(f'SN{n}' for n in odd[:15])}" if odd else None)
         self.alerts("mass", None)
         bad = sorted(s.netuid for s in self.states.not_ok())                        # these keep their last scores and stop nobody else
+        old = sorted({sid.netuid for sid, _view in self.shown.held} if self.shown else ())
+        self.alerts("mass:held", f"{len(old)} of {len(alive)} subnets: {', '.join(f'SN{n}' for n in old[:15])}" if too_many(["bad" if s.netuid in set(old) else "ok" for s in alive]) else None)
         self.alerts("mass:subnets", f"{len(bad)} of {len(alive)} subnets: {', '.join(f'SN{n}' for n in bad[:15])}" if too_many(["bad" if s.netuid in set(bad) else "ok" for s in alive]) else None)
         return None
 
@@ -398,32 +524,70 @@ class Service:
         self.kept, self.none_kept = None, why is not None
         at = self.points.block_time(out.block) or datetime.fromtimestamp(self.clock(), UTC)
         see = self.shown or Shown(out.results, out.withheld)
-        live = publish.live_doc(self.source.reads(out.block).doc, see.results, at, scores=scores, withheld=see.withheld,
-                                idle={n: p for n, p in out.state.idle_prices.items() if trading(out.state, n) == "not_started"}, first=self.first(out),
-                                auto_lock=out.state.auto_lock, cut_setting=self.hourly.cut_settings() if self.hourly else {})
+        doc, idle, first, cuts = self.source.reads(out.block).doc, {n: p for n, p in out.state.idle_prices.items() if trading(out.state, n) == "not_started"}, self.first(out), \
+            self.hourly.cut_settings() if self.hourly else {}
+        live = self.rows_of_all([int(n) for n in doc["subnets"]], lambda odd: publish.live_doc(
+            doc, see.results, at, scores=scores, withheld=see.withheld, idle=idle, first=first, auto_lock=out.state.auto_lock, cut_setting=cuts, leave_out=odd))
         if scores:
             def time(b: int) -> datetime:                               # a block of the loaded archive has no stored time: from the distance, right to minutes
                 return self.points.block_time(b) or at - timedelta(seconds=12 * (out.block - b))
             live["hourly"] = hourly = see.hourly(time)
             for n, b in see.hourly_blocks().items() if hourly else ():
-                if b != hourly["newest"]["block"]:                      # the page leaves only this subnet at its built values when they are newer
+                if b != hourly["newest"]["block"] and str(n) in live["subnets"]:                      # the page leaves only this subnet at its built values when they are newer
                     live["subnets"][str(n)]["hourly"] = {"block": b, "time": stamp(time(b))}
             up_to = self.acts_up_to(see)
             if out.block in up_to.values():                             # one subnet that waits for the next hour is named by itself and does not hold back the others
                 live["acts"] = {"block": out.block, "time": stamp(at)}
             for n, b in up_to.items():
-                if b != out.block:
+                if b != out.block and str(n) in live["subnets"]:
                     live["subnets"][str(n)]["acts"] = b
             for n, views in see.doc(time).items():
-                live["subnets"][str(n)]["held"] = views
+                if str(n) in live["subnets"]:
+                    live["subnets"][str(n)]["held"] = views
+                    for v in views:                                    # that score is of another block: nothing is compared with it
+                        ((live["subnets"][str(n)]["show"].get("v") or {}).get(v) or {}).pop("wo", None)
             if self.settings.publish_details and self.packs is None:
                 self.name_files(live, see, time)
+        for n, name in self.names.of(s.sid for s in out.state.subnets.values()).items() if self.names is not None else ():
+            if str(n) in live["subnets"]:
+                live["subnets"][str(n)]["name"] = name
         if why is not None:                                             # there is no file with scores that could stay: a first start, or after `unpublish`
             live["hold"] = why
         self.published = self.publisher.publish(live, {})
         if scores and self.settings.publish_details:
             self.subnet_files(out, see, at)
         self.sent_live()
+
+    def rows_of_all(self, netuids: Sequence[int], make: Callable[[Collection[int]], dict[str, Any]]) -> dict[str, Any]:
+        """live.json of all subnets. When the words of one cannot be made, that one keeps its last row (or has none), and the others go up"""
+        def fault(n: int) -> str | None:
+            try:
+                make([m for m in netuids if m != n])
+            except Exception as e:  # noqa: BLE001 - this is what is looked for
+                return f"{type(e).__name__}: {clean(str(e))[:200]}"
+            return None
+        odd: dict[int, str] = {}
+        try:
+            live = make(())
+        except Exception:  # noqa: BLE001 - raised again when it is not the fault of a few
+            odd = {n: why for n in netuids if (why := fault(n)) is not None}
+            if not odd or len(odd) * 5 > len(netuids):
+                raise
+            log.exception("the rows of %s could not be made", ", ".join(f"SN{n}" for n in odd))
+            live = make(odd)
+            block, rows = self.rows
+            at = self.points.block_time(block)
+            for n in odd:                                          # with the block and the time of that row
+                if (row := rows.get(str(n))) is not None and at is not None:
+                    old = {v: {"what": "score", "block": block, "time": stamp(at), "why": "its words cannot be made"} for v in COLUMN.values()}
+                    live["subnets"][str(n)] = {**row, "held": old | (row.get("held") or {})}
+        for name in [k for k in self.broken if k.startswith(ROW)]:
+            if int(name.removeprefix(ROW)) not in odd:
+                del self.broken[name]
+        for n, why in odd.items():
+            self.broken[f"{ROW}{n}"] = self.broken.get(f"{ROW}{n}", (0, 0.0, ""))[0] + 1, 0.0, why
+        self.rows = live["block"], live["subnets"]
+        return live
 
     def score_hold(self) -> dict[str, Any] | None:
         """what live.json says about the hold that takes the scores out; None = there is none"""
@@ -496,14 +660,27 @@ class Service:
             log.exception("price charts")
             self.alerts("charts", f"The price charts could not be made: {clean(f'{type(e).__name__}: {e}')[:200]}.")
 
+    # ---- the files of the tracing page
+    def trail_files(self) -> None:
+        """after the score, when live.json is online: some of the files, from the bundles the score has made"""
+        if self.trails is None:
+            return
+        bundles, self.cycle.trail_bundles = self.cycle.trail_bundles, {}
+        if self.outcome is not None and self.settled and not self.outdated() and self.sends() and self.scores_go() and (at := self.points.block_time(self.outcome.block)) is not None:
+            self.trails.step({sid: b for sid, b in bundles.items() if sid not in self.outcome.withheld}, stamp(at))
+        if self.prices is not None:
+            self.prices.trail = self.trails.sign()
+        why = self.trails.problem()
+        self.alerts("trail:files", f"{why.rstrip('.')}." if why else None)
+
     # ---- the subnet files
     def name_files(self, live: dict[str, Any], see: Shown, time: Callable[[int], datetime]) -> None:
         """live.json says which file of a subnet is online and for which block it was last worked out. A subnet without one: its page shows its built-in numbers"""
         held, files = {sid.netuid for sid, _view in see.held}, self.publisher.pointers()
         times = {b: stamp(time(b)) for b in {p.block for p in files.values()}}
         for n, p in files.items():
-            if str(n) in live["subnets"]:
-                live["subnets"][str(n)]["file"] = {"v": p.v, "block": p.block, "time": times[p.block]} | ({"held": 1} if n in held else {})
+            if (s := live["subnets"].get(str(n))) is not None and p.block >= s["reg"]:                  # an older one is that of the subnet that had the number before
+                s["file"] = {"v": p.v, "block": p.block, "time": times[p.block]} | ({"held": 1} if n in held else {})
 
     def subnet_files(self, out: Outcome, see: Shown, at: datetime) -> None:
         """begins the next run of the page builder when it is time for one, or one for the subnets whose owner side acted since their file; without a builder
@@ -625,16 +802,54 @@ class Service:
             self.payouts_waited = waits
 
     def care(self) -> None:
+        """everything beside the scores, each part for itself"""
         self.beat()
-        for s in self.states.due()[:1]:                         # one attempt per pass: live work goes on in between
-            repair.attempt(self.states, self.source, self.nodes, s, stop=self.busy)
-        self.compare_sqd()
+        if self.full:                                                       # nothing that writes much; the messages, the prices and the look at the disk go on
+            self.part("holds", self.holds)
+            self.part("resources", self.resources)
+        for name, fn in () if self.full else (("repair", self.repair_one), ("comparison with SQD", self.compare_sqd), ("list of hotkeys", self.hotkeys), ("holds", self.holds), ("old payouts", self.older_payouts),
+                         ("audit", self.daily), ("blocks to repair", self.mend_some), ("missing blocks", self.fill_holes), ("unread blocks", self.read_unread), ("clean-up", self.clean),
+                         ("table sizes", lambda: self.sizes and self.sizes.step(self.points.conn, self.alerts)), ("look at the chain", lambda: self.chain and self.chain.step(self.spec(), self.alerts)),
+                         ("lists of miners", lambda: self.miners and self.miners.step()), ("names of the subnets", self.read_names), ("news of the chain", lambda: self.news and self.news.step()), ("price charts", self.price_charts), ("trail files", self.trail_files),
+                         ("old files", self.old_files), ("resources", self.resources)):
+            self.part(name, fn)
+        self.start_again()
+        self.tell_broken()
+        self.part("messages", self.alerts.tick)
+        self.told_at = self.clock()
+        self.part("status page", lambda: status_page.write(self))
+
+    def repair_one(self) -> None:
+        for s in self.states.again():
+            self.states.retry(s.sid, "the service, once a day")
+        due = {s.sid: s for s in self.states.due()}
+        if self.repairs is not None and due.get(self.repairs.status.sid) != self.repairs.status:         # released, gone or begun anew meanwhile
+            self.repairs = None
+        end = time.monotonic() + CLEAN_S                       # a few seconds in every pass: one subnet whose repair reads two days again holds up no other
+        while due and not self.busy() and time.monotonic() < end:
+            s = self.repairs.status if self.repairs is not None else next(iter(due.values()))
+            if self.repairs is None and (x := repair.begin(self.source, s)) is not None:
+                self.repairs = x
+            note = "rebuilt from the stored events" if self.repairs is None else \
+                repair.go_on(self.repairs, self.source, self.nodes, lambda: self.busy() or time.monotonic() >= end, decode=self.follower.decode)
+            if note is None:
+                return                                         # goes on in the next pass
+            self.repairs = None
+            repair.end(self.states, self.source, s, note)
+            del due[s.sid]
+
+    def hotkeys(self) -> None:
         if self.outcome is not None:                            # scores first
             if self.listed or self.cycle.hotkeys.on:
                 self.cycle.read_hotkeys()
             else:                                               # once after a start: in slices it takes a quarter of an hour, and a subnet can lack its Rug risk so long
                 self.listed = True
                 self.cycle.whole_hotkeys(FIRST_LIST_S, self.busy)
+
+    def holds(self) -> None:
+        for kind in self.points.old_holds(HOLD_H):              # only a person opens one: it must not stand for ever when he is away
+            self.points.release(kind, f"open for {HOLD_H} hours")
+            self.alerts.note("hold:ended", f"The hold {kind} was open for {HOLD_H} hours and was ended by the service")
         for kind, why in self.points.open_holds().items():
             what = "Scores are" if kind in SCORES_ONLY else "Publishing is"
             self.alerts(f"hold:{kind}", f"{what} on hold ({kind}): {why}.")
@@ -644,23 +859,62 @@ class Service:
                 self.alerts(key, None)
         for sid, s in self.states.not_ok().items():               # failed inside the event transaction, or just before a crash: not said yet
             if s.status == FAILED and f"subnet:{sid.netuid}" not in told:
-                self.alerts(f"subnet:{sid.netuid}", f"SN{sid.netuid} has no new score. {s.reason}. No automatic repair is possible.")
-        self.older_payouts()
-        self.daily()
-        self.mend_some()
-        self.clean()
-        if self.sizes is not None:
-            self.sizes.step(self.points.conn, self.alerts)
-        if self.chain is not None:
-            self.chain.step(self.spec(), self.alerts)
-        if self.news is not None:
-            self.news.step()
-        self.price_charts()
-        self.old_files()
-        self.resources()
-        self.alerts.tick()
-        self.told_at = self.clock()
-        status_page.write(self)
+                self.alerts(f"subnet:{sid.netuid}", f"SN{sid.netuid} has no new score. {s.reason}. It is tried again once a day.")
+
+    def read_names(self) -> None:
+        if self.names is not None and self.outcome is not None and (h := self.points.hash_of(self.outcome.block)) is not None:
+            self.names.step(self.outcome.block, h, [s.sid for n, s in self.outcome.state.subnets.items() if n])
+
+    def fill_holes(self) -> None:
+        """blocks that were missing at the start and that no node had then (Follower.start)"""
+        holes, until = self.follower.holes, time.monotonic() + CLEAN_S
+        if not holes or self.clock() < self.holes_at:
+            return
+        if self.nodes.active is None:                                  # at the start nobody has asked the nodes yet
+            self.nodes.poll()
+        self.alerts("events:hole", f"{len(holes)} blocks from {holes[0]} on are missing in the database; the service reads them now")
+        missing = len(holes)
+        try:
+            for n in [n for n in holes if n not in self.no_holes]:
+                if self.busy() or time.monotonic() > until:
+                    return                                                  # goes on in the next round
+                if (why := self.follower.fill(n)) is None:
+                    holes.remove(n)
+                else:                                                       # those behind it can be there all the same
+                    self.no_holes[n] = why
+                    log.warning("block %s is still missing: %s", n, why)
+        finally:
+            if len(holes) < missing:
+                self.source.forget()                                        # what is kept in memory between two scores was worked out without these events
+        if holes:
+            why = self.no_holes.get(holes[0], "no answer")
+            self.holes_at, self.no_holes = self.clock() + HOLES_S, {}
+            self.alerts("events:hole", f"{len(holes)} blocks from {holes[0]} on are missing in the database, and no node has them: {why}")
+            return
+        if not holes:
+            holes += self.source.store.gaps((self.source.store.cursor() or (0, None))[0])
+        if not holes:
+            self.last_audit_try = 0.0
+            self.alerts("events:hole", None)
+
+    def read_unread(self) -> None:
+        """blocks whose events could not be decoded, again: a node may give them otherwise, and a new release may know how"""
+        if self.clock() < self.unread_at:
+            return
+        self.unread_at, until, store = self.clock() + UNREAD_AGAIN_S, time.monotonic() + CLEAN_S, self.source.store
+        left = store.blocks_with(UNREAD)
+        for n in list(left):
+            if self.busy() or time.monotonic() > until:
+                break
+            try:
+                what = repair_range(store, self.nodes, n, n, "its events could not be decoded", decode=self.follower.decode, aside=True)
+            except Exception as e:  # noqa: BLE001 - whatever the decoder says: the mark stays
+                log.info("block %s still can't be decoded: %s", n, clean(str(e))[:200])
+                continue
+            if what == "replaced":
+                left.remove(n)
+                self.source.forget()
+        self.alerts("events:unread", f"{len(left)} blocks came from the nodes, but their events cannot be decoded. The first one is {left[0]}, the last one {left[-1]}." if left else None)
 
     def old_files(self) -> None:
         """packs of subnet pages that no page is told of any more go out of the store"""
@@ -676,6 +930,8 @@ class Service:
             if packs.tidy() and self.charts is None:
                 self.chart_packs = None
             self.alerts("charts:old", f"{packs.problem('price charts')}." if packs.problem() else None)
+        if self.trails is not None and self.trails.tidy() and not self.trails.on:
+            self.trails = None
 
     def daily(self) -> None:
         now = self.clock()
@@ -723,7 +979,8 @@ class Service:
         self.not_compared(a)
         self.alerts("audit", None if a.ok else "; ".join(f"{k}: {v}" for k, v in a.failed.items()))
         if a.failed.keys() & {"stored", "events"}:                      # the others are over with the next score: it reads the chain again, and nothing kept in memory counts
-            self.mend, self.healed = self.to_mend(block), False
+            bad = self.to_mend(block)
+            self.mend, self.healed = [*(n for n in bad if n > self.mended), *(n for n in bad if n <= self.mended)], False      # a long list goes on where the hour before ended
         self.source.forget()
         self.clean_to = self.points.clean_up(block - KEEP_BLOCKS, block - pool_grid.KEEP)
         return a
@@ -733,14 +990,16 @@ class Service:
         s, kept = self.source.store, self.points.mark(DIFFERS)
         bad, gap = s.damaged(max(1, block - 7200), block), s.first_gap(block)
         before = [n - 1 for n in bad if n - 1 in s.heads(n - 1, n - 1)]                 # a block that does not follow its parent: the fault can be the parent's
-        return sorted({*bad, *before, *([gap] if gap else []), *([kept[0]] if kept and kept[0] else [])})
+        if gap is not None and not self.follower.holes:
+            self.follower.holes, self.holes_at = s.gaps(block), 0.0
+        return sorted({*bad, *before, *([kept[0]] if kept and kept[0] else [])})
 
     def mend_some(self) -> None:
         """these blocks again from two nodes, a few seconds in every pass. When one was healed, the audit looks at once whether that was all. What cannot be mended is told; every score compares
         what its wallets hold with their events, and a subnet that does not fit keeps its last score"""
         until = time.monotonic() + CLEAN_S
         while self.mend and not self.busy() and time.monotonic() < until:
-            n = self.mend.pop(0)
+            n = self.mended = self.mend.pop(0)
             try:
                 what = repair_range(self.source.store, self.nodes, n, n, "the daily audit found a difference", decode=self.follower.decode, both=True)
             except Exception as e:  # noqa: BLE001 - told by the alert of the audit, which stays open; tried again behind the next one
@@ -757,6 +1016,7 @@ class Service:
             return
         until = time.monotonic() + CLEAN_S
         try:
+            self.points.keep_scores(self.shown.used if self.shown else ())          # the last settled score of a subnet stays for as long as it is shown
             for _ in self.clean_to:
                 if self.busy() or time.monotonic() > until:
                     return                                       # goes on in the next pass; a stop loses nothing
@@ -785,8 +1045,10 @@ class Service:
         note = self.checks.note if self.checks else ""
         self.alerts("cut:second", f"The daily second calculation of Owner cut lock and Core flow waits since block {(done or 0) + DAY}. {note}" if late and live else None)
         self.alerts("cut", f"Owner cut lock and Core flow were last worked out for block {done}, the next day point is {cursor - (done or 0) - DAY} blocks old. {note}" if late and not live else None)
-        while self.source.locks.unsure:
-            self.alerts.note("cut:lock", self.source.locks.unsure.pop(0))
+        if unsure := self.source.locks.unsure:
+            self.alerts.note("cut:lock", "; ".join(unsure))                  # one note: two of the same second would be one
+            unsure.clear()
+        self.alerts("old_data", old_data.problem(self.points.conn))
         self.alerts("cut:loop", f"{self.checks.stuck}." if self.checks and self.checks.stuck else None)
         self.alerts("prices", f"{self.prices.problem()}." if self.prices and self.prices.problem() else None, since=self.prices.good if self.prices else None)
         self.alerts("scores", self.latency.old(self.clock(), self.online_at if self.sends() else None), since=self.online_at)
@@ -804,27 +1066,33 @@ class Service:
         former = {f"former:{n}": why for n, why in self.points.cut_reasons().items() if why.startswith("former owner")}
         for key in former.keys() | {k for k in self.alerts.open() if k.startswith("former:")}:
             self.alerts(key, f"SN{key.split(':')[1]} has no Owner cut lock and no Core flow: {former[key]}." if key in former else None)
+        self.alerts("values", self.form.problem() if self.form is not None else None)
+        self.alerts("values:unseen", self.form.unseen if self.form is not None else None)
         disks.need(s.data_dir, "database")
         free = disks.free_gb(s)
         for name in ("", "database", "backups"):
             gb, where = free.get(name), f"the disk of the {name}" if name else "the disk"
-            self.alerts(f"disk:{name}" if name else "disk", f"Only {gb:.0f} GB free on {where} (limit {s.disk_warn_gb} GB)." if gb is not None and gb < s.disk_warn_gb else None)
-            if gb is not None and gb < s.disk_stop_gb and name != "backups":          # there the database only keeps its backups: that disk stops nothing
-                raise Stop(f"only {gb:.0f} GB free on {where}: stopped before it is full")
+            self.alerts(f"disk:{name}" if name else "disk", f"Only {gb:.0f} GB free on {where} (limit {s.disk_warn_gb} GB)." + (" Nothing new is written until there is more room" if self.full and name != "backups" else "")
+                        if gb is not None and gb < s.disk_warn_gb else None)
         lost, age = bool(s.backup_dir) and not disks.there(s.backup_dir), status_page.backup_age_h(s.backup_dir, self.clock())
+        stays = Path(s.backup_dir) / "NOT_MOVED"                      # written by dtao-live-backup
+        self.alerts("backup:place", stays.read_text()[:200].strip() if s.backup_dir and not lost and stays.is_file() else None)
         self.alerts("backup:disk", f"{disks.gone(s.backup_dir, 'backups')}." if lost else None)
         self.alerts("backup", None if lost or not s.backup_dir or age is not None and age < s.backup_max_h else "There is no database backup." if age is None else f"The last database backup is {age:.0f} hours old.")
         used = self.points.puts_this_month(self.publisher.sink.mode)
         self.alerts("quota:blob", f"Vercel Blob: {used:,} uploads this month, our limit is {s.blob_puts_month:,}. {page_parts.pace(self.page_every())}"
-                    if self.publisher.sink.mode == "blob" and used > 0.8 * s.blob_puts_month else None)
+                    if self.publisher.sink.mode == "blob" and used > 0.8 * s.blob_puts_month and (self.page_every() or 10**9) > (s.detail_min_s if self.packs is None else s.pack_every_s) else None)         # only when it slows something down
 
     # ---- the loop
     def run(self, sleep: Callable[[float], None] = time.sleep) -> None:
         self.follower.start()
+        self.unread_at = self.holes_at = 0.0
+        if self.room():
+            self.part("missing blocks", self.fill_holes)
         self.started_at = self.online_at = self.told_at = self.clock()          # counts from the start until the first live.json: one that never goes up is told too
         self.alerts.memory.drop("control")                       # "wallets wait for your decision", a question of 0.2.7, which nothing would close any more
         if self.news is not None:
-            self.news.start()
+            self.part("news of the chain", self.news.start)
             for sid, s in self.states.not_ok().items():
                 if s.status == FAILED and s.trigger == "layout":        # taken out by an older release for an event nobody knew
                     self.states.retry(sid, "rules of the present")
@@ -843,7 +1111,7 @@ class Service:
     def loop(self, sleep: Callable[[float], None]) -> None:
         while not self.stopping:
             t0 = self.clock()
-            self.pass_once()
+            self.part(SCORE, self.pass_once)
             if self.stopping:
                 break
             self.care()
@@ -867,40 +1135,49 @@ def build(s: Settings, run: bool = False) -> Service:
     states = States(PgTable(store.conn), alerts, time.time)
     sink = make_sink(s)
     points = source.points
-    if n := uids.bring(points):
-        log.info("%s answers of the release stored", n)
+    points.note = alerts.note
     publisher = publish.Publisher(sink, points, s.live_min_s, s.detail_min_s, lambda: s.blob_puts_month - points.puts_this_month(sink.mode) if sink.mode == "blob" else 10**9, price_s=price_uploads_s(s))
     follower = Follower(store, nodes, ThreadFetch(nodes, s.fetch_threads), alert=alerts, cross_check_every=s.cross_check_every)
     cycle = Cycle(source, nodes, states, s)
     svc = Service(s, source, nodes, states, alerts, follower, cycle, publisher, DailyChecks(source, nodes, cycle.lists.hubs), HourlyChecks(source, nodes, cycle.lists.hubs),
                   fast_fetch=(lambda: ProcessFetch(s, s.catchup_procs)) if s.catchup_procs and not s.calls_s else None)          # processes would not share the limit
-    follower.on_commit = svc.on_commit
+    follower.on_commit, follower.note, follower.on_back = svc.on_commit, alerts.note, source.forget
+    nodes.stored = lambda: at if (at := store.cursor()) is not None and at[1] else None
+    if n := svc.at_start("answers of the release", lambda: uids.bring(points)):
+        log.info("%s answers of the release stored", n)
     svc.checks.cheap_links = svc.hourly.cheap_links = s.cheap_links
     svc.hourly.at_once = s.links_at_once
     svc.hourly.untested = cycle.untested
     cycle.between = svc.finish_parts                              # else they would wait for the end of this pass, and the next pages with them: a minute each time
     svc.first_prices = first_prices.load()
-    if n := pool_grid.bring(points):
+    if n := svc.at_start("pools of the release", lambda: pool_grid.bring(points)):
         log.info("%s pools of the release stored", n)
-    if n := pool_path.bring(points):
+    if n := svc.at_start("days on the pools", lambda: pool_path.bring(points)):
         log.info("%s days and trades on the pools stored", n)
-    if n := points.drop_repaired_pools():
+    if n := svc.at_start("trades in repaired blocks", lambda: points.drop_repaired_pools()):
         log.info("%s pools of trades in repaired blocks are worked out again", n)
-    if n := lock_maps.bring(points):
+    if n := svc.at_start("locks of the release", lambda: lock_maps.bring(points)):
         log.info("the locks of %s day points stored", n)
-    if n := bring_locks(source):
+    if n := svc.at_start("transfers of the release", lambda: bring_locks(source)):
         log.info("%s transfers of the release stored, with the locked alpha that went along", n)
-    if n := router_ends.bring(points):
+    if n := svc.at_start("stake of the routers", lambda: router_ends.bring(points)):
         log.info("%s days have the stake of their routers now", n)
-    if n := points.fill_grid():
+    if n := svc.at_start("pools of the score blocks", lambda: points.fill_grid()):
         log.info("%s pools taken over from the score blocks", n)
-    if done := slot_change.bring(points, store, store.cursor()[0] if store.cursor() else 0):                 # before second_mech: it asks which days have no miner slot
+    to = (store.cursor() or (0, None))[0]
+    if done := svc.at_start("the owner's share", lambda: slot_change.bring(points, store, to)):                 # before second_mech: it asks which days have no miner slot
         log.info("the owner's share of new alpha is set right on %s days: %s", len(done), ", ".join(f"SN{n} from {b}" for n, b in done[:40]))
-    if n := second_mech.bring(points, store, store.cursor()[0] if store.cursor() else 0):
+    if n := svc.at_start("second mechanism", lambda: second_mech.bring(points, store, to)):
         log.info("%s days have the miner rewards of both mechanisms now", n)
-    if n := paid_miners.bring(source, store.cursor()[0] if store.cursor() else 0):
+    if n := svc.at_start("payouts of old days", lambda: paid_miners.bring(source, to)):
         log.info("the payouts of %s days are worked out again: a paid wallet that was a miner got alpha", n)
-    points.keep_pools(pool_grid.first(svc.first_prices))
+    if n := svc.at_start("miners of the release", lambda: miner_lists.bring(points, cycle.facts, Path(s.data_dir) / "bootstrap/miners")):
+        log.info("the miner rewards of %s days stored", n)
+    svc.miners = MinerLists(cycle, alerts)
+    cycle.ledger = LedgerReads(points, nodes, note=alerts.note)
+    source.trail = LedgerFeed(source, exchanges(), cycle.lists.owner_changes, owner_trail.load(), cycle.ledger.answer, cycle.ledger.read)
+    svc.at_start("lists of miners", svc.miners.use)
+    svc.at_start("first prices", lambda: points.keep_pools(pool_grid.first(svc.first_prices)))
     if s.publish_details and page_parts.KIT.is_dir():
         svc.parts = page_parts.PageParts(source, nodes, Path(s.data_dir) / "parts", memory=Path(m) if (m := os.environ.get("RUNTIME_DIRECTORY")) else None, jobs=s.page_jobs)
     svc.packs, svc.old_packs = make_packs(s, publisher, svc.parts is not None)
@@ -914,14 +1191,20 @@ def build(s: Settings, run: bool = False) -> Service:
     if svc.packs is not None and svc.packs.online is not None:
         svc.prices.packs = {"block": svc.packs.online, "n": svc.packs.online_n}
     svc.positions = OwnerPositions(source, nodes) if s.owner_positions else None
-    svc.news = ChainNews(source, nodes, lambda text: svc.alerts.teller.send(text, True), svc.alerts.teller.tag, decode=svc.follower.decode, stop=svc.busy,
+    svc.names = Names(nodes, s.data_dir) if s.subnet_names else None
+    svc.news = ChainNews(source, nodes, lambda text, loud: svc.alerts.teller.send(text, loud), svc.alerts.teller.tag, decode=svc.follower.decode, stop=svc.busy,
                          run=svc.follower.fetch.pool.map if isinstance(svc.follower.fetch, ThreadFetch) else map)
+    svc.form = ChainForm()
+    svc.news.matters = lambda: bool(svc.form and svc.form.changed)
     svc.chain = ChainWatch(lambda: nodes.active.link() if nodes.active else None)
     svc.charts, svc.chart_packs = make_charts(s, publisher)
     if svc.charts is not None and svc.chart_packs is not None:
         svc.chart_packs.adopt()
     if svc.charts is not None and svc.chart_packs is not None and svc.chart_packs.online is not None:
         svc.prices.charts = {"block": svc.chart_packs.online, "n": svc.chart_packs.online_n}
+    svc.trails = make_trails(s, publisher)
+    if svc.trails is not None:
+        svc.prices.trail = svc.trails.sign()
     svc.sqd = SqdOnce(source, s.sqd_url) if s.sqd_url else None
     svc.sizes = Sizes(s.data_dir)
     if run:
@@ -936,6 +1219,16 @@ def make_packs(s: Settings, publisher: publish.Publisher, pages: bool) -> tuple[
     if s.packs and pages and (s.publish_scores or publisher.sink.mode == "dry"):
         return Packs(publisher, folder, s.packs, time.time), None
     return None, Packs(publisher, folder, 0, time.time) if (folder / names_file(publisher.sink.mode)).is_file() else None
+
+
+def make_trails(s: Settings, publisher: publish.Publisher) -> TrailFiles | None:
+    """they hold what the scores are made of: without public scores there are none"""
+    folder, on = Path(s.data_dir) / "trail", s.publish_trail and (s.publish_scores and s.publish_prices or publisher.sink.mode == "dry")
+    if not on and not folder.is_dir():
+        return None
+    out = TrailFiles(publisher, folder, time.time, on)
+    out.names = exchange_names()
+    return out
 
 
 def make_charts(s: Settings, publisher: publish.Publisher) -> tuple[Charts | None, Packs | None]:
@@ -999,15 +1292,17 @@ def cmd_run(s: Settings) -> int:
 
 def cmd_once(s: Settings, deep: bool) -> int:
     svc = build(s)
+    if nodes_._pace.gap:                                           # calls_s is set: a node of somebody else that refuses too many requests. Somebody waits at the screen: asked again after a pause, as in the bootstrap
+        nodes_._pace.patience = 900.0
     svc.follower.start()
     print("reading the missing blocks ...", flush=True)
     if not caught_up(svc):
-        print(f"STOP: {svc.follower.behind()} blocks are still missing after {TRIES} tries. The lines above say why. What was read is stored: type the command again, it goes on from there."
+        print(f"STOP: {svc.follower.behind()} blocks are still missing. The lines above say why. What was read is stored: type the command again, it goes on from there."
               if svc.nodes.head else f"STOP: no node answered in {TRIES} tries. Look at them with `python -m dtao_live.service check`, then type the command again.")
         status_page.write(svc)
         return 1
     all_checks(svc)
-    if deep and not svc.cycle.whole_hotkeys():
+    if deep and not listed(svc):
         print("the list of all hotkeys could not be read: a subnet may stay without a proven list of large holders for an hour or two", flush=True)
     made = svc.pass_once(deep=deep)
     while made and svc.outdated():                                 # that was the last hour block, for the hourly update: too old to be shown
@@ -1021,12 +1316,29 @@ def cmd_once(s: Settings, deep: bool) -> int:
         print("NO SCORE BLOCK. Open problems:", {k: x.text for k, x in svc.alerts.open().items()} or "none", "- the lines above say how far it came")
         return 1
     print(summary(svc, svc.outcome))
+    if svc.pools_missing():                                        # a hold is somebody's wish, this is not: whoever started it must see that there is nothing yet
+        print("NO VALUES YET: the nodes did not give the price pools. Nothing was written, the last files stay. What was read is stored: type the command again.")
+        return 1
     return 0
+
+
+def listed(svc: Service) -> bool:
+    """the list of all hotkeys, for the full search. Whatever goes wrong here, the search itself goes on"""
+    try:
+        return svc.cycle.whole_hotkeys()
+    except (Stop, Stopped, MemoryError):
+        raise
+    except Exception:
+        log.exception("list of all hotkeys")
+        return False
 
 
 def caught_up(svc: Service) -> bool:
     """a read that fails ends the catch-up early; without all blocks there are no daily values, and the first scores would lack them"""
-    for i in range(1, TRIES + 1):
+    i, left = 0, svc.follower.behind()
+    best, since = left, time.monotonic()
+    while i < TRIES:
+        i += 1
         try:
             svc.nodes.poll()
             if svc.catch_up():
@@ -1034,7 +1346,16 @@ def caught_up(svc: Service) -> bool:
             why = "a block could not be read"
         except ReadError as e:
             why = clean(str(e))[:200]
-        print(f"  try {i} of {TRIES} ended early: {why}", flush=True)
+        now = svc.follower.behind()
+        if now < best or not best:
+            best, since = now, time.monotonic()
+        elif time.monotonic() - since > STUCK_S:
+            print(f"  {why}; for an hour the chain has been going on as fast as the node gives its blocks: it needs another node, or one that allows more requests", flush=True)
+            return False
+        if 0 < now < left:                                        # a node that refuses now and then, as the free one does: only tries that bring nothing count
+            i = 0
+        print(f"  {why}; {now} blocks are still to come, it goes on" if i == 0 else f"  try {i} of {TRIES} ended early: {why}", flush=True)
+        left = now
         time.sleep(10)
     return False
 
@@ -1127,6 +1448,12 @@ def cmd_small(s: Settings, command: str, rest: list[str]) -> int:
             except publish.PublishError as e:
                 print(f"The page is off, but the price charts could not be deleted ({e}). Delete the folder chart on the store's page")
                 return 1
+        try:
+            if n := TrailFiles(publisher, Path(s.data_dir) / "trail", time.time, False).off():
+                print("deleted:", n, "files of the tracing page")
+        except publish.PublishError as e:
+            print(f"The page is off, but the files of the tracing page could not be deleted ({e}). Delete the folder trail on the store's page")
+            return 1
         print("still off")
     return 0
 

@@ -21,6 +21,7 @@ read_connections = 2
 # ---- what is written. "dry" uploads nothing, whatever the switches say
 publish_mode = "dry"
 publish_details = true                # one file per subnet beside live.json
+rewards_per_epoch = true              # Owner cut lock and Core flow with the first score after each epoch, as on the site: about 3% more requests. false = once an hour
 
 # ---- off unless you fill them in
 telegram_token_file = ""              # a file in secrets_dir with the token of your own bot, and:
@@ -31,11 +32,11 @@ sqd_url = "https://portal.sqd.dev/datasets/bittensor/stream"      # a second opi
 
 # ---- chain nodes, in order of preference; the first good one is used (these blocks stay at the end of the file).
 # keep_blocks: so many blocks of old state the node has; 0 = all (an archive node). external = true: a node of somebody else, asked as little as possible.
-# 1. your own node, when you have one:
-# [[endpoints]]
-# name = "own"
-# url = "ws://127.0.0.1:9944"
-# keep_blocks = 250
+# 1. a node for the present: the free public one. With a node of your own: its address, for example ws://127.0.0.1:9944, and the blocks it keeps
+[[endpoints]]
+name = "own"
+url = "wss://entrypoint-finney.opentensor.ai:443"
+keep_blocks = 250
 # 2. an archive node. The bootstrap and old questions need one
 [[endpoints]]
 name = "archive"

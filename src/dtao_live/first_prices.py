@@ -2,8 +2,8 @@
 
 The site build writes first_prices.json next to its site: {"<netuid>": {"reg": registration block, "30": rao, "180": rao, "start": {"30": block, "180": block}}}.
 build_release.py puts it into the release. pages/live.py uses a price only when its block is still the start of the window. For a subnet that is older than
-the window that start moves with every block: its price there comes from the cycle, which reads the traded subnets at the same block anyway. A subnet that is
-registered later is on no page before the next site build, and that build writes the file again. Without a price only the price change is missing."""
+the window that start moves with every block: its price there comes from our own reads (pool_grid.py). So does that of a subnet the file doesn't have: one registered
+after the site was built, and every one in an installation without a site. Without a price only the price change is missing."""
 from __future__ import annotations
 
 import json
@@ -41,13 +41,15 @@ def load(packed: Path = PACKED, builds: Path = BUILDS) -> Prices:
 
 
 def of(prices: Prices, sids: Iterable[SubnetId], block: int, now: Mapping[int, Mapping[int, int]]) -> Prices:
-    """the entries of these subnets; a netuid that was given to a new subnet has none. now: days -> netuid -> price at block - days (State.idle_starts)"""
+    """the entries of these subnets; that of an earlier subnet with the same netuid is not used. now: days -> netuid -> price where the window starts (State.idle_starts)"""
     out = {}
     for s in sids:
-        x = prices.get(str(s.netuid))
-        if x and x["reg"] == s.reg_block:
-            read = {str(d): per[s.netuid] for d, per in now.items() if s.netuid in per}
-            out[str(s.netuid)] = x | read | {"start": x["start"] | {d: block - int(d) * BLOCKS_PER_DAY for d in read}}
+        x = prices.get(str(s.netuid)) or {}
+        if x.get("reg") != s.reg_block:
+            x = {"reg": s.reg_block, "start": {}}
+        read = {str(d): per[s.netuid] for d, per in now.items() if s.netuid in per}
+        if start := x["start"] | {d: max(block - int(d) * BLOCKS_PER_DAY, s.reg_block) for d in read}:
+            out[str(s.netuid)] = x | read | {"start": start}
     return out
 
 

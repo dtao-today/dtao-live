@@ -554,6 +554,89 @@ def test_a_loss_that_a_later_block_found_first_is_counted_once(w, monkeypatch):
         assert [r[:3] for r in rows(w)] == [(x, LESS, B) for x in want] and not locks.life(SID, START + 20).more, b
 
 
+@pytest.mark.parametrize("left", [100, 0])                                       # of 900: a part of the lock went along, or all of it
+def test_a_transfer_that_turns_up_later_takes_the_loss_back_by_itself(w, monkeypatch, left):
+    """a block lacked the transfer, and an hour booked the owner's lock as smaller. When the block is repaired the subnet has its value again, without anybody's help"""
+    chain, locks = Locks(monkeypatch), w.source.locks
+    chain.by = {B: {START + 3: 900, START + 5: left}, C: {START + 5: 900 - left}}
+    lock_event(w, START + 3, 401, 900)
+    permanent(w, 401)
+    pay(w, 1, 401, 402, 9_900, START + 5)
+    w.step(blocks=20, deep=True)
+    real = locks.sends
+    locks.sends = lambda *_a: []
+    assert follow(w, chain)
+    for b in (10, 12):
+        locks.compare([SID], START + b, chain.doc(START + b))
+    assert [r[:5] for r in rows(w)] == [(10, LESS, B, None, 900 - left), (10, MORE, C, None, 900 - left), (12, MORE, C, None, 900 - left)]
+    locks.sends = real
+    with w.source.store.conn.transaction():
+        w.source.store.drop_lock_moves(START + 5, START + 5)                     # as replace_range does it
+    w.source.forget()
+    assert follow(w, chain) and [r[:5] for r in rows(w)][:2] == [(5, MOVE, B, C, 900 - left), (10, LESS, B, None, 900 - left)]
+    locks.compare([SID], START + 15, chain.doc(START + 15))
+    life = locks.life(SID, START + 15)
+    r = walk(life, {B}, START, START + 15)
+    assert [r[:5] for r in rows(w) if r[1] == MOVE] == [(5, MOVE, B, C, 900 - left)] and not life.more and (dict(r.new), r.release, r.lost) == ({B: 900 * RAO}, 0, 0)
+
+
+def test_one_transfer_that_was_found_as_two_losses_takes_both_back(w, monkeypatch):
+    """two hours each booked a part of the owner's lock as lost, one wrong lock map between them. The transfer that turns up explains them together, neither alone"""
+    chain, locks = Locks(monkeypatch), w.source.locks
+    chain.by = {B: {START + 3: 1000, START + 5: 100}, C: {START + 5: 900}}
+    lock_event(w, START + 3, 401, 1000)
+    permanent(w, 401)
+    pay(w, 1, 401, 402, 9_900, START + 5)
+    w.step(blocks=20, deep=True)
+    real = locks.sends
+    locks.sends = lambda *_a: []
+    assert follow(w, chain)
+    locks.compare([SID], START + 10, {"locks": {f"1|{B}": [600 * RAO, 0, []], f"1|{C}": [900 * RAO, 0, []]}})
+    locks.compare([SID], START + 12, chain.doc(START + 12))
+    assert [r[:5] for r in rows(w) if r[1] == LESS] == [(10, LESS, B, None, 400), (12, LESS, B, None, 500)]
+    locks.sends = real
+    with w.source.store.conn.transaction():
+        w.source.store.drop_lock_moves(START + 5, START + 5)
+    w.source.forget()
+    assert follow(w, chain)
+    locks.compare([SID], START + 15, chain.doc(START + 15))
+    life = locks.life(SID, START + 15)
+    r = walk(life, {B}, START, START + 15)
+    assert [r[:5] for r in rows(w) if r[1] in (MOVE, LESS)] == [(5, MOVE, B, C, 900)] and not life.more and (dict(r.new), r.lost) == ({B: 1000 * RAO}, 0)
+
+
+def test_a_wrong_lock_map_of_one_hour_is_forgotten_in_the_next(w, monkeypatch):
+    chain, locks = Locks(monkeypatch), w.source.locks
+    chain.by = {B: {START + 3: 900, START + 8: 895}, C: {START + 3: 50}}
+    lock_event(w, START + 3, 401, 900)
+    lock_event(w, START + 3, 402, 50)
+    permanent(w, 401, 402)
+    w.step(blocks=20, deep=True)
+    assert follow(w, chain)
+    locks.compare([SID], START + 10, chain.doc(START + 10))
+    locks.compare([SID], START + 12, {"locks": {f"1|{C}": [50 * RAO, 0, []]}})
+    assert [r[:5] for r in rows(w)] == [(10, LESS, B, None, 5), (12, LESS, B, None, 895)]
+    locks.compare([SID], START + 15, chain.doc(START + 15))
+    assert [r[:5] for r in rows(w)] == [(10, LESS, B, None, 5)] and not locks.life(SID, START + 15).more, "the true loss stays"
+    locks.compare([SID], START + 18, {"locks": chain.doc(START + 18)["locks"] | {f"1|{C}": [57 * RAO, 0, []]}})
+    assert [r[:5] for r in rows(w)] == [(10, LESS, B, None, 5), (18, MORE, C, None, 7)], "a larger lock that no earlier loss explains is still one"
+
+
+def test_a_line_about_a_lock_nobody_knows_who_got_comes_with_its_row(w, monkeypatch):
+    test_locks_that_fit_no_answer_leave_one_subnet_without_a_value(w, monkeypatch)
+    assert len(w.source.locks.unsure) == 1
+    w.source.locks.unsure.clear()
+    with w.source.store.conn.transaction():
+        w.source.store.drop_lock_moves(START + 5, START + 9)
+    w.source.forget()
+    chain = Locks(monkeypatch)
+    chain.by = {B: {START + 3: 900, START + 5: 400}, C: {START + 5: 700}, X: {START + 5: 300}, TR.ck(404): {START + 3: 10, START + 9: 5}}
+    monkeypatch.setattr(LM, "was_miner", lambda _link, _asks: {})
+    assert not follow(w, chain)
+    monkeypatch.setattr(LM, "was_miner", lambda _link, asks: dict.fromkeys(asks, False))
+    assert follow(w, chain) and len(w.source.locks.unsure) == 1, "a read that failed says nothing"
+
+
 def test_an_older_day_point_does_not_clear_what_a_later_hour_found(w, monkeypatch):
     chain = Locks(monkeypatch)
     monkeypatch.setattr(LM, "day_point", lambda b: b)
@@ -610,11 +693,11 @@ def test_a_transfer_stored_undecoded_does_not_stop_the_hour(h, monkeypatch):
 
 def test_who_got_a_lock_is_not_known_is_told_once(h):
     h.begin()
-    h.source.locks.unsure.append("SN1: the locks of block 5 do not say who got the lock of X")
+    h.source.locks.unsure += ["SN1: one", "SN2: two"]
     h.emissions(D + 100)
     h.hour(D + 300)
     h.svc.resources()
-    assert h.source.locks.unsure == [] and [x.text for k, x in h.alerts.memory.all().items() if k.startswith("cut:lock:")] == ["SN1: the locks of block 5 do not say who got the lock of X"]
+    assert h.source.locks.unsure == [] and [x.text for k, x in h.alerts.memory.all().items() if k.startswith("cut:lock:")] == ["SN1: one; SN2: two"]
 
 
 def unseen(h, block):

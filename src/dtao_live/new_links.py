@@ -12,12 +12,13 @@ Plain is checked, never assumed; everybody else goes the full way (cut_days.exte
     time before his coldkey swap: the wallet's term was then left out without a word (SN117, found on 24 Dec by comparing with full reads)"""
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .cut import Parts
-from .cut_reads import G0, MID, Plan, grid, parent_labels, take_labels
+from .cut_reads import Plan, grid, mids, parent_labels, take_labels
 from .model import DayPart, SubnetId
 
 if TYPE_CHECKING:
@@ -76,7 +77,7 @@ def plans(w: World, late: Sequence[Late], parts: Mapping[tuple[SubnetId, int], D
         owner = {hk: [v.account(x, f"POW|{hk}") for x in at] for hk in hks}
         run = pieces(seen[k][0], *at)
         if len(run) <= MOST_ACTS and all(a is not None and a == b != ck for a, b in owner.values()):
-            runs[k] = {hk: str(a) for hk, (a, _b) in owner.items() if a in w.who[s.netuid].read}, run
+            runs[k] = {hk: str(a) for hk, (a, _b) in owner.items() if a in w.who_at(s.netuid, *span[k]).read}, run
     yield _plan((x, f"SH|{s.netuid}|{hk}|{ck}") for (s, ck), (hks, run) in runs.items() for hk in hks for y in run for x in y)
     for (s, ck), (hks, run) in runs.items():
         n = s.netuid
@@ -87,12 +88,14 @@ def plans(w: World, late: Sequence[Late], parts: Mapping[tuple[SubnetId, int], D
     yield _plan((y, f"AD|{x[0].netuid}|{hk}") for x, hk in doubt for y in _points(x))
     w.other_name |= {(x[0], x[1]) for x, hk in doubt if any(v.num(y, f"AD|{x[0].netuid}|{hk}") for y in _points(x))}
     yield _plan((y, f"CK|{x[0].netuid}|{hk}") for x in late if is_plain(w, x, new[x]) and _no_take(parts[x[0], x[1]])
-                for hk, _owner in _unread(w, x, parts[x[0], x[1]], new[x]) for y in _points(x))
+                for hk, _owner in _unread(w, x, parts[x[0], x[1]], new[x]) for y in w.points(*_nab(x)))
     need = [(x, hk) for x in late if is_plain(w, x, new[x]) for hk in sorted(_unknown(w, x, parts[x[0], x[1]], new[x]))]
     yield _plan((x, lb) for (s, a, b), hk in need for x in w.points(s.netuid, a, b) for lb in take_labels(s.netuid, [hk], ()))
-    yield _plan((x, lb) for (s, a, b), hk in need
-                for parents in [{p for x in w.points(s.netuid, a, b) if v.num(x, f"CK|{s.netuid}|{hk}") for p in v.relatives(x, f"PK|{s.netuid}|{hk}")}] if parents
-                for x in w.points(s.netuid, a, b) for lb in parent_labels(s.netuid, parents))
+    more = {(x, hk): w.day(*x).exact(hk) for x, hk in need}
+    yield _plan(w.optional((y, lb) for (x, hk), ys in more.items() for y in ys for lb in take_labels(x[0].netuid, [hk], ())))
+    parents = {(x, hk): w.parents(x[0].netuid, hk, [*w.points(*_nab(x)), *ys]) for (x, hk), ys in more.items()}
+    yield _plan([*((y, lb) for (x, _hk), ps in parents.items() if ps for y in w.points(*_nab(x)) for lb in parent_labels(x[0].netuid, ps)),
+                 *w.optional((y, lb) for k, ps in parents.items() if ps for y in more[k] for lb in parent_labels(k[0][0].netuid, ps))])
 
 
 def is_plain(w: World, x: Late, new: Collection[str]) -> bool:
@@ -100,9 +103,13 @@ def is_plain(w: World, x: Late, new: Collection[str]) -> bool:
     return bool(new) and (x[0], x[1]) not in w.other_name and set(new) <= w.plain.get(x[0].netuid, {}).keys()
 
 
+def _nab(x: Late) -> tuple[int, int, int]:
+    return x[0].netuid, x[1], x[2]
+
+
 def _points(x: Late) -> list[int]:
-    """where a day looks whether a hotkey earns (cut_days.Day.earners)"""
-    return [x[1], *range(G0 + ((x[1] - G0) // MID + 1) * MID, x[2], MID), x[2]]
+    """enough to see whether a hotkey earned under an owner the day does not name: the day itself looks behind every epoch (cut_days.Day.looked) and names whoever earned"""
+    return [x[1], *mids(x[1], x[2]), x[2]]
 
 
 def _held(w: World, x: Late, new: Collection[str]) -> Iterator[tuple[str, str, str]]:
@@ -126,16 +133,17 @@ def _unread(w: World, x: Late, part: DayPart, new: Collection[str]) -> list[tupl
 
 def _no_take(part: DayPart) -> bool:
     """did the owner side keep nothing at all that day, less than 1 rao?"""
-    take = part.parts.get("take")
-    return take is not None and abs(take) < 1
+    if part.parts.get("take") is None:
+        return False
+    return abs(math.fsum(v or 0.0 for k, v in part.parts.items() if k.startswith("take:"))) < 1                       # "take" itself says only that it was read: the amount is in the terms
 
 
 def _nothing_kept(w: World, x: Late, part: DayPart, hk: str) -> bool:
     """has a new wallet no term on this hotkey that day? The day's take is a sum of terms t D (1 - g) + g C (cut.take_parts), none of them negative. Is it 0, then in every
     epoch the owner took nothing for himself (t D = 0) or all stake was the owner side's (g = 1), and then the new wallet had none. What is left is the childkey take C.
     It must be read, because with no owner-side stake (g = 0) the total does not show it. KNOWN LIMIT: the chain allows a raise once in 30 days and a cut at any time, and we
-    store no event of either. A raise that was taken back within 1,800 blocks, between two of the five reads, is missed: at most 5 epochs of an 18% take, once in 30 days"""
-    return _no_take(part) and all(w.values.has(y, lb) and not w.values.num(y, lb) for lb in [f"CK|{x[0].netuid}|{hk}"] for y in _points(x))
+    store no event of either; so it is read behind every epoch"""
+    return _no_take(part) and all(w.values.has(y, lb) and not w.values.num(y, lb) for lb in [f"CK|{x[0].netuid}|{hk}"] for y in w.points(*_nab(x)))
 
 
 def _unknown(w: World, x: Late, part: DayPart, new: Collection[str]) -> set[str]:

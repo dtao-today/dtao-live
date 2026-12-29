@@ -25,7 +25,7 @@ from . import owner_positions
 from .contract_values import uploads
 from .db.codec import Row, decode
 from .events import TRANSFER_NAMES, address
-from .model import Cls, Member, SubnetId, TaoTransfer, View
+from .model import BLOCKS_PER_DAY, Cls, Member, SubnetId, TaoTransfer, View
 from .publish import public_reason, unnamed
 from .reads import PinnedReader, Pin, ReadError, key_netuid, to_json, trading
 from .redact import clean
@@ -33,6 +33,7 @@ from .score import RULES, null_results
 
 if TYPE_CHECKING:
     from .cycle import Outcome
+    from .detect import Swap
     from .nodes import Nodes
     from .pgsource import PgSource
 
@@ -70,6 +71,14 @@ def act(r: Row, near: Sequence[Row] = ()) -> Act | None:
         return None
     out: Act = {"src": address("0x" + r.ck.hex()), "dst": address("0x" + r.ck2.hex()), "event": r.name, "extrinsic_index": r.xt}
     return out | ({"alpha": received(r, near)} if r.name in IN_ALPHA else {"tao": r.amount} if r.name == "Balances.Transfer" else {})
+
+
+def keys_of(owner: str, swaps: Iterable[Swap]) -> list[tuple[str, int | None]]:
+    """every key the owner's account had by coldkey swaps, the oldest first: (key, block of the swap to the next one; None = the one of today)"""
+    out, back = [(owner, None)], {x.new: x for x in swaps}
+    while (x := back.get(out[0][0])) is not None and x.old not in {k for k, _b in out}:
+        out.insert(0, (x.old, x.block))
+    return out
 
 
 @dataclass
@@ -254,7 +263,18 @@ class PageParts:
                 "hours.json": {str(b): self._windows(b) for b in sorted(older)},
                 "pools_not_started.json": self._idle_pools(out, sorted(idle)),
                 "extra.json": {"timestamp_ms": int(at.timestamp() * 1000), "auto_lock": {str(n): on for n, on in auto.items()}, "auto_lock_at": at_event, "lock_events": events,
-                               "block_ms": {str(b): ms for b, ms in times.items()}, "prices": {str(out.block): {str(n): p for n, p in idle.items()}}, "gamma_blocks": {}, "multisig": sorted(multisig)}}
+                               "block_ms": {str(b): ms for b, ms in times.items()}, "prices": self._idle_prices(out, idle), "gamma_blocks": {}, "multisig": sorted(multisig),
+                               "owner_keys": {str(n): keys_of(s.owner_coldkey, self.source.swaps(out.block)) for n, s in out.state.subnets.items() if n and s.owner_coldkey}}}
+
+    @staticmethod
+    def _idle_prices(out: Outcome, idle: Mapping[int, int]) -> dict[str, dict[str, int]]:
+        """block -> netuid -> price of the subnets that do not trade yet: at the score block, and at the start of a window, for one that is younger at its registration. The page shows the change between them"""
+        rows = {str(out.block): {str(n): p for n, p in idle.items()}}
+        for d, per in sorted(out.state.idle_starts.items()):
+            for n, p in sorted(per.items()):
+                if n in idle and (at := max(out.block - d * BLOCKS_PER_DAY, out.state.subnets[n].sid.reg_block)) < out.block:
+                    rows.setdefault(str(at), {})[str(n)] = p
+        return rows
 
     def _results(self, out: Outcome) -> dict[str, dict[str, Any]]:
         have: dict[SubnetId, dict[View, Any]] = {}

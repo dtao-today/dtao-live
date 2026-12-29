@@ -12,7 +12,7 @@ from dtao_live.db.store import EventStore
 from dtao_live.events import moves_of_block
 from dtao_live.detect import OwnerChange
 from dtao_live.model import Cls, Kind, Member, SubnetId
-from dtao_live.owner_links import Seen
+from dtao_live.owner_links import Change, Seen
 from dtao_live.pgsource import PgSource
 from dtao_live.settings import load
 from dtao_live.tests.pgtest import BOTH, connect
@@ -112,6 +112,17 @@ def test_the_owner_of_a_removed_subnet_counts_no_more_and_a_former_owner_of_one_
     now = [reads.Subnet(SubnetId(7, 5), AD[2], AD[6], 1, AD[2]), reads.Subnet(SubnetId(8, 25), AD[5], AD[6], 1, AD[5]), reads.Subnet(SubnetId(9, 5), None, None, None)]
     got = [(e.netuid, e.reg_block, e.start, e.end, set(e.keys)) for e in src.owners(now, (), 30, ()).eras]
     assert got == [(7, 5, 5, 12, {AD[1]}), (7, 5, 12, None, {AD[2]}), (8, 25, 25, None, {AD[5]}), (9, 5, 5, None, {AD[4]})], "one that could not be read now still exists"
+
+
+def test_an_owner_read_after_the_block_asked_for_is_not_known_yet(src):
+    """SN89 on 28 Dec 2026: asked for an older block, the new key was there and the swap that made it the same owner was not, so it looked like a sale"""
+    put(src, block(20, [ev(S + "ColdkeySwapped", {"oldColdkey": K[1], "newColdkey": K[2]})]), block(30, [added(K[5], 1)]))
+    src.points.owners_seen = lambda: [Seen(7, 5, 8, AD[1]), Seen(7, 5, 25, AD[2])]
+    eras = lambda hi, owner: [(e.start, e.end, set(e.keys)) for e in src.owners([reads.Subnet(SubnetId(7, 5), owner, AD[6], 1, owner)], src.swaps(hi), hi, ()).eras]  # noqa: E731
+    assert eras(15, AD[1]) == [(5, None, {AD[1]})] and eras(30, AD[2]) == [(5, None, {AD[1], AD[2]})]
+    src.points.owners_seen = lambda: []
+    told = lambda hi, owner: [(e.start, e.end) for e in src.owners([reads.Subnet(SubnetId(7, 5), owner, AD[6], 1, owner)], (), hi, [Change(25, 7, AD[1], AD[3])]).eras]  # noqa: E731
+    assert told(15, AD[1]) == [(5, None)] and told(30, AD[3]) == [(5, 25), (25, None)], "a change that comes with the release, too"
 
 
 def test_a_new_proxy_is_no_owner_key_and_a_change_has_its_event_block(src):

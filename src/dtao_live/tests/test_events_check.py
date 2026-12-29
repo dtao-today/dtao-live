@@ -140,6 +140,17 @@ def test_the_comparison_of_23_dec_was_made_with_this_decoder():
     assert [k for k in EC.PROVEN if k == (602, EC.fingerprint())]
 
 
+def test_a_removed_subnet_is_no_difference():
+    """SQD has the bare netuid of NetworkRemoved, and writes an account as hex in what is kept as it came"""
+    from dtao_live.db.codec import encode
+    from dtao_live.reads import ss58
+    name, who = "SubtensorModule.NetworkRemoved", bytes(range(32))
+    node, theirs = (encode(5, 0, {"name": name, "args": a, "extrinsicIndex": 1}) for a in ([7], 7))
+    assert node.content() != theirs.content() and EC.said(node) == EC.said(theirs) != EC.said(encode(5, 0, {"name": name, "args": 8, "extrinsicIndex": 1}))
+    odd = [encode(5, 0, {"name": "SubtensorModule.ColdkeySwapped", "args": {"strange": x}, "extrinsicIndex": 1}) for x in ("0x" + who.hex(), ss58(who))]
+    assert odd[0].raw is not None and EC.said(odd[0]) == EC.said(odd[1])
+
+
 # ---- B: SQD
 class Portal:
     """answers like SQD: what the node has, or an error"""
@@ -395,6 +406,35 @@ def test_what_is_said_when_a_source_is_missing_for_long(two, monkeypatch):
     assert "SQD" in said("second").text and "4 days" in said("second").text and "40 hours" in said("second:node").text and w.svc.blocked() is None
 
 
+def test_an_archive_range_that_differed_is_looked_at_until_it_is_right(two):
+    w = two
+    w.step(deep=True)
+    store = w.source.store
+    good = store.conn.execute("SELECT checks FROM archive_range").fetchone()[0]
+    for k in range(40):                                                                # many others, so that the draw misses it most of the time
+        store.add_archive_range(1, 10 + 2 * k, 11 + 2 * k, "x", "sha", store.range_checks(10 + 2 * k, 11 + 2 * k, 1))
+    with as_owner(store.conn) as conn:
+        conn.execute("UPDATE archive_range SET checks = '{}' WHERE layer = 0")
+    w.source.points.set_mark(audit.BAD_RANGE, store.conn.execute("SELECT lo FROM archive_range WHERE layer = 0").fetchone()[0], "00" * 32)
+    for seed in range(5):
+        assert "changed since the load" in (audit.stored_ranges(w.source, w.chain.head, random.Random(seed))[1] or "")
+    with as_owner(store.conn) as conn:
+        conn.execute("UPDATE archive_range SET checks = %s WHERE layer = 0", (json.dumps(good) if isinstance(good, dict) else good,))
+    assert audit.stored_ranges(w.source, w.chain.head, random.Random(1))[1] is None and w.source.points.mark(audit.BAD_RANGE)[0] == 0
+
+
+def test_a_long_list_of_blocks_goes_on_where_it_ended(two, monkeypatch):
+    w = two
+    w.step(deep=True)
+    monkeypatch.setattr(w.svc, "to_mend", lambda _b: [5, 6, 7, 8])
+    monkeypatch.setattr(SV.audit, "run", lambda *_a, **_k: audit.Audit(1, failed={"stored": "x"}))
+    w.svc.audit()
+    assert w.svc.mend == [5, 6, 7, 8]
+    w.svc.mended = 6
+    w.svc.audit()
+    assert w.svc.mend == [7, 8, 5, 6]
+
+
 def test_damaged_rows_are_mended_only_when_two_nodes_agree(two):
     """what a broken disk leaves. A repair nobody looks at never takes the word of one node; what cannot be mended is told, and the site goes on"""
     w = two
@@ -444,6 +484,6 @@ def test_no_damage_of_the_database_stops_the_scores_or_makes_a_loop(two, monkeyp
         w.svc.care()
         assert w.step(blocks=5, seconds=60) and w.live()["block"] == w.chain.head
     w.svc.care()
-    healed = damage in ("hash", "row")
+    healed = damage in ("hash", "row", "row, one node")                                # a missing block counts from one node when its hashes fit those of its neighbours, as while following
     assert len(asked) <= 3 and w.source.points.last_audit()[1] is healed and ("audit" in w.alerts.open()) is not healed and w.source.points.open_holds() == {}
 

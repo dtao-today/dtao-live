@@ -87,7 +87,7 @@ class OwnerRead:
     keys: frozenset[str]                          # SubnetOwner, the coldkey of the owner hotkey, proxies the owner added
     changes: tuple[OwnerChange, ...] | None       # SubnetOwner changes in (lo, hi]; None = not read
     swaps: tuple[Swap, ...] | None                # the complete ColdkeySwapped list up to hi; None = not read
-    no_keys: frozenset[str] = frozenset()         # open rows of these end: they never were owner keys (old_proxies.py)
+    no_keys: frozenset[str] = frozenset()         # open rows of these end: they count as no owner keys from the start (PgSource.no_keys)
 
 
 def owner_proxy_keys(standing: Iterable[tuple[str, str]], pure: bool) -> set[str]:

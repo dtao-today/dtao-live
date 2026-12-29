@@ -19,19 +19,19 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from . import detect, follower, reads
 from .db import codec
-from .db.codec import ARCHIVE_NAMES, encode
+from .db.codec import ARCHIVE_NAMES, Row, encode
 from .db.points import Points
 from .follower import Decoder, fetch_block
 from .nodes import Node, Nodes, _short
 from .pgsource import PgSource
-from .reads import ReadError
+from .reads import ReadError, ss58
 from .redact import clean
 
 log = logging.getLogger("dtao.events")
@@ -223,13 +223,22 @@ def sqd_events(url: str, lo: int, hi: int, names: Iterable[str], post: Callable[
         lo = last + 1
 
 
+def said(r: Row) -> str:
+    """What an event says, whoever told it. One kept as it came has the words of its source: SQD writes an account as hex, the node as an address, and of NetworkRemoved SQD has the bare
+    netuid. Without this every removed subnet was a difference"""
+    if r.raw is not None and isinstance(n := (r.extra or {}).get("raw"), int):
+        r = replace(r, netuid=n, extra=None)
+    text = r.content()
+    return text if r.raw is None else re.sub(r'"0x([0-9a-f]{64})"', lambda m: f'"{ss58(bytes.fromhex(m[1]))}"', text)
+
+
 def compare(source: PgSource, theirs: dict[int, list[dict[str, Any]]], lo: int, hi: int) -> list[tuple[int, str]]:
     """blocks whose stored events differ from SQD's (content and order, the index is numbered differently)"""
     ours: dict[int, list[str]] = {}
     for r in source.store.rows(lo, hi):
         if r.name in ARCHIVE_NAMES:
-            ours.setdefault(r.block, []).append(r.content())
-    want = {n: [encode(n, i, e).content() for i, e in enumerate(theirs.get(n, []))] for n in range(lo, hi + 1)}
+            ours.setdefault(r.block, []).append(said(r))
+    want = {n: [said(encode(n, i, e)) for i, e in enumerate(theirs.get(n, []))] for n in range(lo, hi + 1)}
     return [(n, f"block {n}: {len(ours.get(n, []))} stored, {len(w)} at SQD") for n, w in want.items() if w != ours.get(n, [])]
 
 

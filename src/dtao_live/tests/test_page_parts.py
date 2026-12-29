@@ -5,6 +5,7 @@ import json
 import sys
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -345,3 +346,17 @@ def test_the_status_page_counts_the_uploads(w):
     assert p["subnet_pages"]["block"] == w.chain.head and p["subnet_pages"]["left_out"] == {"5": "SN5 page: a test"} and isinstance(p["subnet_pages"]["seconds"], float)
     assert "uploads_this_month" in status_page.render(status_page.collect(w.svc))
 
+
+
+def test_the_earlier_keys_of_an_owner_go_back_swap_by_swap() -> None:
+    from dtao_live.detect import Swap
+    swaps = [Swap(10, 1, "a", "b"), Swap(20, 1, "x", "y"), Swap(30, 2, "b", "c")]
+    assert PP.keys_of("c", swaps) == [("a", 10), ("b", 30), ("c", None)] and PP.keys_of("z", swaps) == [("z", None)]
+
+
+def test_the_price_at_the_start_of_a_window_goes_along_for_a_subnet_that_does_not_trade_yet():
+    """SN109: without it the page said "no price yet" beside a price"""
+    subnets = {n: SimpleNamespace(sid=SubnetId(n, reg)) for n, reg in ((7, 5), (109, 9_000_000), (142, 9_790_000), (143, 9_800_000))}
+    out = SimpleNamespace(block=9_800_000, state=SimpleNamespace(subnets=subnets, idle_starts={30: {109: 41, 7: 99, 142: 6, 143: 3}, 180: {109: 40, 142: 6}}))
+    assert PP.PageParts._idle_prices(out, {109: 44, 142: 5, 143: 3}) == {"9800000": {"109": 44, "142": 5, "143": 3}, "9584000": {"109": 41}, "9000000": {"109": 40}, "9790000": {"142": 6}}, \
+        "SN7 trades by now; SN142 is younger than both windows, the page looks at its registration"

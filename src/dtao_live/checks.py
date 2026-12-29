@@ -78,7 +78,7 @@ def totals(results: Mapping[View, Result]) -> list[str]:
         for name, check, column, total in (("lock", r.lock, "locked", "locked"), ("rug", r.rug, "unlocked", "unlocked"), ("flow", r.flow, "tao", "tao")):
             if check.value is None:
                 continue
-            rows = sum(x[column] for x in check.rows)
+            rows = sum(x[column] + sum(e["tao"] for e in x.get("to_exchange") or ()) for x in check.rows)             # what a wallet sent to exchanges stands beside what it sold in the pool
             want = check.parts.get(total)
             if want is None or not _near(rows, want):
                 out.append(f"{view} {name}: rows give {rows}, the total is {want}")

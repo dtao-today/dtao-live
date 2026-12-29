@@ -9,7 +9,6 @@ import pytest
 from dtao_live import cycle as CY
 from dtao_live import old_questions as OQ
 from dtao_live import status_page
-from dtao_live.cycle import Cycle
 from dtao_live.model import SubnetId
 from dtao_live.reads import ReadError
 from dtao_live.tests import test_db_reads as TR
@@ -153,7 +152,7 @@ def test_a_new_process_finds_who_waits(w):
     w.archive.mode = "refuse"
     pay(w, 3, 1003, 555, 100, w.chain.head + 3)
     w.step(blocks=20)
-    w.svc.cycle = Cycle(w.source, w.nodes, w.states, w.settings)
+    w.svc.cycle = w.cycle()
     w.svc.__post_init__()
     w.step(blocks=1)
     w.step(blocks=1, seconds=3700)                                                      # the hourly search

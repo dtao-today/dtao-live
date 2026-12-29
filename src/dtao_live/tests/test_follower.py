@@ -1,6 +1,7 @@
 """nodes.py, follower.py, states.py, repair.py, alerts.py: faults of nodes, kills, holes, damage, three failures, mass failure."""
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import subprocess
@@ -16,7 +17,7 @@ from dtao_live.checks import too_many
 from dtao_live.db.points import Points
 from dtao_live.db.store import EventStore
 from dtao_live.model import SubnetId
-from dtao_live.nodes import Fork, Stop
+from dtao_live.nodes import Stop
 from dtao_live.redact import clean
 from dtao_live.pgsource import PgSource
 from dtao_live.reads import ReadError
@@ -130,45 +131,334 @@ def test_killed_in_the_middle_of_a_catch_up_it_goes_on_without_loss():
     assert [r.amount2 for r in store.rows(101, 145)] == list(range(101, 146))
 
 
-def test_a_hole_in_the_middle_is_read_again(store):
-    chain, _n, nodes, decode = world(head=130)
+@pytest.mark.parametrize("lost", ["rows and block", "block alone", "piece of the archive"])
+def test_a_hole_is_filled_and_the_cursor_never_goes_back(store, lost):
+    """until 0.2.15 it went back in front of the hole: the blocks behind it were there already, and every pass ended with "Duplicate key" """
+    chain, _n, nodes, decode = world(start=95, head=130)
+    chain.events[112] = [stake(0, 5)]
+    if lost == "piece of the archive":
+        store.conn.execute("DELETE FROM archive_range")
+        store.add_archive_range(0, 1, 97, "archive", "sha", {"events": 0})
+        store.add_archive_range(0, 100, 100, "archive", "sha", {"events": 0})
+    f = follow(store, nodes, decode)
+    f.start()
+    f.catch_up()
+    if lost != "piece of the archive":
+        if lost == "rows and block":
+            store.conn.execute("DELETE FROM stake_leg WHERE block BETWEEN 110 AND 114")
+        store.conn.execute("DELETE FROM block WHERE number BETWEEN 110 AND 114")
+    again = follow(store, nodes, decode)
+    assert again.start() == 130 and store.cursor() == (130, h(130)) and again.holes == ([98, 99] if lost == "piece of the archive" else [110, 111, 112, 113, 114])
+    chain.head = 133
+    assert again.catch_up() and store.cursor()[0] == 133, "the new blocks do not wait for it"
+    assert [again.fill(n) for n in again.holes] == [None] * len(again.holes)
+    assert store.first_gap(133) is None and store.damaged(101, 133) == [] and [r.block for r in store.rows(101, 133)] == [112]
+
+
+def test_a_missing_block_two_nodes_differ_on_is_not_stored(store):
+    chain, (own, paid), nodes, decode = world(head=120)
+    f = follow(store, nodes, decode)
+    f.start()
+    f.catch_up()
+    store.conn.execute("DELETE FROM block WHERE number BETWEEN 110 AND 111")
+    chain.events[110] = [stake(0, 5)]
+    paid.wrong[110] = [*chain.records(110)[:1], stake(0, 6)]
+    assert "own and paid differ" in f.fill(110) and store.first_gap(120) == 110
+    paid.wrong.clear()
+    assert f.fill(110) is None and f.fill(111) is None and store.first_gap(120) is None
+
+
+def test_stored_blocks_of_another_chain_are_replaced(store):
+    """the node that gave them had another chain than all the others: 0.2.15 stopped here and stayed off"""
+    chain, (own, paid), nodes, decode = world(head=110)
+    chain.events[108] = [stake(0, 5)]
+    said, back = [], []
+    f = follow(store, nodes, decode, note=lambda *x: said.append(x), on_back=lambda: back.append(1))
+    f.start()
+    f.catch_up()
+    with as_owner(store.conn):
+        store.conn.execute("UPDATE block SET hash = %s WHERE number = 110", (bytes([9]) * 32,))
+    store.set_cursor(110, "0x" + "09" * 32)
+    chain.head = 112
+    assert not f.catch_up() and store.cursor() == (110, h(110)) and back == [1]
+    assert f.catch_up() and store.cursor() == (112, h(112)) and store.damaged(101, 112) == [] and [r.block for r in store.rows(101, 112)] == [108]
+    assert said == [("events:two", "blocks 110 to 110 came from a node with another chain and were replaced")]
+
+
+def test_many_blocks_of_another_chain_are_read_in_windows(store, monkeypatch):
+    chain, (own, paid), nodes, decode = world(head=140)
+    own.fork = paid.fork = 9
+    f = follow(store, nodes, decode)
+    f.start()
+    assert f.catch_up() and store.cursor() == (140, h(140, 9))
+    own.fork = paid.fork = 0
+    chain.head, real, asked = 142, f.fetch, []
+    monkeypatch.setattr(F, "WINDOW", 15)
+    f.fetch = lambda ns: asked.append(len(ns)) or real(ns)
+    f.catch_up()
+    assert store.cursor() == (140, h(140)) and store.heads(101, 140)[101].hash == h(101) and store.damaged(101, 140) == [] and max(asked) <= 15 and sum(asked) >= 40
+    assert f.catch_up() and store.cursor() == (142, h(142))
+
+
+def test_a_new_block_that_does_not_fit_is_read_again(store):
+    chain, (own, paid), nodes, decode = world(head=110)
+    said = {}
+    f = follow(store, nodes, decode, alert=said.__setitem__)
+    f.start()
+    f.catch_up()
+    chain.head, real = 114, f.fetch
+    f.fetch = lambda ns: F.Batch([b if b.number != 113 else dataclasses.replace(b, parent=h(5)) for b in real(ns).blocks])
+    assert not f.catch_up() and store.cursor() == (112, h(112)) and "113 does not follow" in said["events:read"]
+    f.fetch = real
+    assert f.catch_up() and store.cursor() == (114, h(114)) and said["events:read"] is None
+
+
+def split(*names, **k):
+    said = {}
+    chain, ns, nodes, _d = world(names=names, alert=lambda key, t: said.__setitem__(key, t), **k)
+    return chain, ns, nodes, said
+
+
+def test_two_against_one_the_odd_node_is_left_out_until_it_agrees():
+    chain, (own, backup, paid), nodes, said = split("own", "backup", "paid")
+    own.fork = 1
+    assert nodes.poll() == 130 and nodes.active is backup and own.odd and not own.has_state(130) and nodes.order(130) == [backup, paid]
+    assert said["nodes:odd"].startswith("own: another chain") and said.get("nodes:fork") is None
+    own.fork = 0
+    chain.head = 131
+    nodes.poll()
+    assert not own.odd and said["nodes:odd"] is None and own.has_state(131)
+
+
+def test_one_against_one_is_decided_by_a_node_that_is_asked_for_this_alone():
+    from dtao_live.tests.fakechain import FakeNode
+    chain, (own, paid), nodes, said = split("own", "paid")
+    public = FakeNode(chain, "witness", external=True)
+    nodes.witnesses = [public]
+    nodes.poll()
+    assert public.calls == 0
+    own.fork = 1
+    nodes.poll()
+    assert nodes.active is paid and own.odd and public.calls == 1 and public not in nodes.order(130)
+
+
+def test_when_nobody_can_say_the_last_numbers_stay_and_it_goes_on_by_itself():
+    from dtao_live.tests.fakechain import FakeNode
+    chain, (own, paid), nodes, said = split("own", "paid")
+    public = FakeNode(chain, "witness", external=True)
+    public.down, nodes.witnesses = True, [public]
+    nodes.poll()
+    own.fork = 1
+    with pytest.raises(ReadError, match="differs between"):
+        nodes.poll()
+    assert nodes.active is None and "nobody else could say" in said["nodes:fork"]
+    paid.down = True                                                       # now the first node is alone: it is not believed for that
+    with pytest.raises(ReadError):
+        nodes.poll()
+    public.down = False
+    with pytest.raises(ReadError):
+        nodes.poll()
+    paid.down = False
+    nodes.poll()
+    assert nodes.active is paid and own.odd and said["nodes:fork"] is None
+    paid.down, public.down = True, True                                    # the odd one alone is never used
+    with pytest.raises(ReadError):
+        nodes.poll()
+
+
+def test_a_short_disagreement_is_no_lasting_stop():
+    """two nodes differ for a minute, then one goes away and nobody else answers: the one that goes on with our own chain is used"""
+    chain, (own, paid), nodes, said = split("own", "paid")
+    nodes.stored = lambda: (125, h(125))
+    nodes.poll()
+    paid.fork = 1
+    nodes.poll()
+    assert nodes.active is own and paid.odd, "our stored chain is that of the first node"
+    paid.fork, own.fork = 0, 0
+    nodes.stored = lambda: None
+    paid.fork = 1
+    with pytest.raises(ReadError):
+        nodes.poll()
+    paid.down, nodes.stored = True, lambda: (125, h(125))
+    nodes.poll()
+    assert nodes.active is own and said["nodes:fork"] is None
+    nodes.stored = lambda: (125, h(125, 7))
+    nodes.poll()
+    assert nodes.active is own, "without a doubt nobody is asked"
+
+
+def test_a_refusal_that_is_over_is_no_message():
+    chain, (own, paid), nodes, said = split("own", "paid")
+    now = [1000.0]
+    nodes.clock = lambda: now[0]
+    nodes.poll()
+
+    def refuse(_n):
+        raise ReadError("server rejected WebSocket connection: HTTP 429")
+    with pytest.raises(ReadError):
+        nodes.try_each(120, "x", refuse, [paid])
+    nodes.poll()
+    assert "paid (HTTP 429)" in said["nodes:key"]
+    nodes.aside(120, "x", lambda n: n.name)
+    now[0] += 1801
+    nodes.poll()
+    assert said["nodes:key"] is None, "half an hour without another one"
+    for _ in range(5):                                                     # the plan has ended: it goes on
+        now[0] += 900
+        with pytest.raises(ReadError):
+            nodes.try_each(120, "x", refuse, [paid])
+        nodes.poll()
+        assert said["nodes:key"]
+    nodes.active = paid
+    nodes.aside(120, "x", lambda n: n.name)
+    nodes.poll()
+    assert said["nodes:key"] is None
+
+
+def test_the_order_of_the_nodes_survives_another_thread():
+    _c, (own, paid), nodes, _said = split("own", "paid")
+    nodes.poll()
+
+    class Gone(type(nodes)):
+        reads = 0
+
+        @property
+        def active(self):
+            type(self).reads += 1
+            return own if type(self).reads == 1 else None
+
+        @active.setter
+        def active(self, _x):
+            pass
+    nodes.__class__ = Gone
+    assert nodes.order(120) == [own, paid] and Gone.reads == 1
+
+
+@pytest.mark.parametrize("paid_says, stored", [("own", 5), ("backup", 6), (None, 5)])
+def test_two_nodes_that_differ_on_events_a_third_one_decides(store, paid_says, stored):
+    chain, (own, backup, paid), nodes, decode = world(head=125, names=("own", "backup", "paid"))
+    chain.events[120], said = [stake(0, 5)], []
+    backup.wrong[120] = [*chain.records(120)[:1], stake(0, 6)]
+    if paid_says == "backup":
+        paid.wrong[120] = backup.wrong[120]
+    elif paid_says is None:
+        paid.no_state.add(120)
+    f = follow(store, nodes, decode, cross_check_every=20, note=lambda *x: said.append(x))
+    f.start()
+    assert f.catch_up() and [r.amount2 for r in store.rows(120, 120)] == [stored]
+    assert len(said) == 1 and said[0][0] == "events:two" and "own and backup differ" in said[0][1] and ("no third" in said[0][1]) == (paid_says is None)
+
+
+def test_without_a_third_node_the_block_with_more_events_is_stored(store):
+    chain, (own, backup), nodes, decode = world(head=125, names=("own", "backup"))
+    chain.events[120] = [stake(0, 5)]
+    own.wrong[120] = chain.records(120)[:1]
+    f = follow(store, nodes, decode, cross_check_every=20)
+    f.start()
+    assert f.catch_up() and [r.amount2 for r in store.rows(120, 120)] == [5]
+
+
+# ---- a block nobody can decode
+def test_a_block_nobody_can_decode_is_kept_with_a_mark_and_the_next_ones_go_on(store):
+    chain, both, nodes, decode = world(head=105)
+    chain.events = {n: [stake(0, n)] for n in range(101, 112)}
+    now, bad, there = [1000.0], {103}, [True]
+
+    def broken(link, hash_, spec, raw):
+        got = decode(link, hash_, spec, raw)
+        if int.from_bytes(raw[1:5], "little") in bad:
+            raise ReadError("cannot decode")
+        return got
+
+    def why(_link, _hash, _spec, raw, _count):
+        if not there[0]:
+            raise ReadError("no metadata")
+        return "ValueError: a type nobody knows" if int.from_bytes(raw[1:5], "little") in bad else None
+    f = follow(store, nodes, broken, why_undecoded=why, clock=lambda: now[0])
+    f.start()
+    assert not f.catch_up() and store.cursor()[0] == 102
+    now[0] += 299
+    assert not f.catch_up() and store.cursor()[0] == 102
+    now[0], there[0] = now[0] + 100, False
+    assert not f.catch_up() and store.cursor()[0] == 102, "a node that does not give the metadata says nothing about the block"
+    there[0] = True
+    f.catch_up()
+    assert f.catch_up() and store.cursor()[0] == 105 and store.blocks_with(F.UNREAD) == [103] and store.damaged(101, 105) == [] and store.first_gap(105) is None
+    bad.add(107)
+    chain.head = 110
+    f.catch_up()
+    assert f.catch_up() and store.cursor()[0] == 110 and store.blocks_with(F.UNREAD) == [103, 107], "the same chain version: marked at once"
+    bad.clear()
+    assert F.repair_range(store, nodes, 103, 103, "again", decode=broken) == "replaced" and store.blocks_with(F.UNREAD) == [107]
+    assert [r.amount2 for r in store.rows(103, 103)] == [103]
+
+
+@pytest.mark.parametrize("bad", ["every one", "every second one"])
+def test_many_blocks_nobody_can_decode_do_not_let_the_service_fall_behind(store, bad):
+    """each step read the whole window again for one marked block: 60 blocks cost 1,383 tries, and it never caught up"""
+    chain, both, nodes, decode = world(head=101, names=("own",))
+    tried, now, broken_from = [0], [1000.0], 102
+
+    def is_bad(raw):
+        n = int.from_bytes(raw[1:5], "little")
+        return n >= broken_from and (bad == "every one" or n % 2 == 0)
+
+    def broken(link, hash_, spec, raw):
+        tried[0] += 1
+        if is_bad(raw):
+            raise ReadError("cannot decode")
+        return decode(link, hash_, spec, raw)
+    f = follow(store, nodes, broken, why_undecoded=lambda _l, _h, _s, raw, _c: "no" if is_bad(raw) else None, clock=lambda: now[0], window=200)
+    f.start()
+    f.catch_up()
+    chain.head = 102
+    f.catch_up()
+    now[0] += 301
+    f.catch_up()
+    assert store.blocks_with(F.UNREAD) == [102]
+    tried[0], chain.head = 0, 222
+    for _ in range(200):
+        if f.catch_up():
+            break
+    assert store.cursor()[0] == 222 and len(store.blocks_with(F.UNREAD)) == (121 if bad == "every one" else 61) and tried[0] <= 120 * 6
+
+
+def test_a_block_one_node_can_decode_is_never_marked(store):
+    chain, (own, paid), nodes, decode = world(head=103)
+    now = [1000.0]
+
+    def broken(link, *a):
+        if a[-1][1:5] == (102).to_bytes(4, "little"):
+            raise ReadError("busy")
+        return decode(link, *a)
+    f = follow(store, nodes, broken, why_undecoded=lambda link, *_a: "no" if link.sub().n is own else None, clock=lambda: now[0])
+    f.start()
+    for _ in range(4):
+        f.catch_up()
+        now[0] += 400
+    assert store.cursor()[0] == 101
+
+
+# ---- a hole nobody can fill
+def test_a_hole_no_node_has_leaves_the_cursor_where_it_is(store):
+    chain, both, nodes, decode = world(head=130)
     chain.events[112] = [stake(0, 5)]
     f = follow(store, nodes, decode)
     f.start()
     f.catch_up()
-    store.conn.execute("DELETE FROM stake_leg WHERE block BETWEEN 110 AND 114")
-    store.conn.execute("DELETE FROM block WHERE number BETWEEN 110 AND 114")
-    again = follow(store, nodes, decode)
-    assert again.start() == 109 and again.catch_up() and store.cursor() == (130, h(130))
-    assert [r.block for r in store.rows(101, 130)] == [112] and store.first_gap(130) is None
-
-
-def test_a_block_that_does_not_follow_the_stored_one_stops(store):
-    chain, (own, paid), nodes, decode = world(head=110)
-    f = follow(store, nodes, decode)
-    f.start()
-    f.catch_up()
-    chain.head, own.fork, paid.fork = 112, 1, 1
-    with pytest.raises(Fork, match="111 does not follow"):
-        f.catch_up()
-    assert store.cursor()[0] == 110
-
-
-def test_two_nodes_with_different_hashes_stop_everything():
-    _c, (own, _p), nodes, _d = world()
-    own.fork = 1
-    with pytest.raises(Fork):
-        nodes.poll()
-
-
-def test_a_backup_node_that_disagrees_on_events_stops(store):
-    chain, both, nodes, decode = world(head=125, names=("own", "backup", "paid"))
-    chain.events[120] = [stake(0, 5)]
-    both[1].wrong[120] = [*chain.records(120)[:1], stake(0, 6)]
-    f = follow(store, nodes, decode, cross_check_every=20)
-    f.start()
-    with pytest.raises(Fork, match="own and backup differ"):
-        f.catch_up()
+    for t in ("stake_leg", "block"):
+        store.conn.execute(f"DELETE FROM {t} WHERE {'block' if t != 'block' else 'number'} IN (110, 111, 112, 120)")
+    for n in both:
+        n.no_state |= {110, 111, 112, 120}
+    said = {}
+    again = follow(store, nodes, decode, alert=said.__setitem__)
+    assert again.start() == 130 and again.holes == [110, 111, 112, 120] and "4 blocks from 110" in said["events:hole"]
+    assert again.fill(110) is not None
+    chain.head = 132
+    assert again.catch_up() and store.cursor()[0] == 132 and again.fill(110) is not None
+    for n in both:
+        n.no_state.clear()
+    assert [again.fill(n) for n in again.holes] == [None] * 4 and store.first_gap(132) is None and store.damaged(101, 132) == [] and [r.block for r in store.rows(101, 132)] == [112]
 
 
 def test_an_empty_database_does_not_start():
@@ -367,7 +657,7 @@ def test_a_repair_that_works_is_only_in_the_log(store):
 def test_an_unknown_event_fails_at_once_and_a_dead_subnet_is_forgotten(store):
     b = Bench(store.conn)
     b.states.problem(SN, "layout", "SubtensorModule.StakeMelted at 5-1: unknown event")
-    assert b.states.of(SN).status == FAILED and "StakeMelted" in b.said[0] and "no automatic repair" in b.said[0]
+    assert b.states.of(SN).status == FAILED and "StakeMelted" in b.said[0] and "tried again once a day" in b.said[0]
     b.states.gone({SubnetId(8, 1)})
     assert b.states.not_ok() == {}
 

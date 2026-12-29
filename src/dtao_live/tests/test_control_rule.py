@@ -5,7 +5,6 @@ from dataclasses import replace
 
 import pytest
 
-from dtao_live import owner_links as OL
 from dtao_live.detect import Swap, apply, is_open
 from dtao_live.detect_signs import MADE, detect_deep
 from dtao_live.model import RAO, Cls, Kind, Member, SubnetId
@@ -62,6 +61,91 @@ def test_what_it_trades_elsewhere_plays_no_part():
     for n in range(20, 150):
         c.trade(T1 - 5, A, Kind.SELL, 1, SubnetId(n, 100))
     assert linked(run(c)) == {A}
+
+
+def test_a_made_sign_that_cannot_be_read_now_is_not_replaced_by_a_later_one():
+    """an archive that does not answer is no proof that the wallet was in use before the TAO history"""
+    c = Chain().tao(T1, OWNER, A, 1).send(T1 + 1, OWNER, A, 50).send(T2 + 1, OWNER, A, 50)
+    rows = apply(seed(), run(c, accounts={A: False}))
+    assert [(m.sign, m.from_block) for m in rows if m.coldkey == A] == [("first_tao", T1 + 1)]
+    d = run(c, rows, accounts={})
+    assert (d.new, d.closed) == ([], []) and d.not_evaluated[f"wallet:{A}"].startswith("kept") and [n.coldkey for n in d.needs if n.kind == "account_read"] == [A]
+    assert [(m.sign, m.from_block) for m in run(c, rows, accounts={A: True}).new] == [("repeat_owner_transfers", T2 + 1)], "read, and in use: then it was not its first TAO"
+    assert run(c, rows, accounts={A: False}).new == []
+    assert [m.sign for m in run(c, accounts={}).new] == ["repeat_owner_transfers"], "a new wallet is linked by the sign that can be read"
+
+
+def test_a_link_that_rests_on_a_wallet_that_is_no_owner_key_is_not_kept_by_a_missing_read():
+    """its two payments came from B, who lost the proxy on the owner account (RULES 10.23). Before them the owner paid it twice, and whether it was a miner at the second has no answer"""
+    days = lambda n: T1 + n * DAY  # noqa: E731
+    c = Chain().send(days(0), OWNER, A, 50).send(days(30), OWNER, A, 50, miner=None).send(days(31), B, A, 50).send(days(61), B, A, 50).tao(days(100), OWNER, A, 1)
+    acts = tuple((m.block, m.event_idx) for m in c.m if m.kind is Kind.XFER_IN and m.peer == B)
+    rows = [*seed(), Member(SID, A, Cls.CONTROLLED, days(61), None, "repeat_owner_transfers", acts, MADE)]
+    after = apply(rows, run(c, rows, accounts={A: False}, no_keys=frozenset({B})))
+    assert [(m.sign, m.from_block) for m in after if m.coldkey == A and is_open(m)] == [("first_tao", days(100))]
+
+
+@pytest.mark.parametrize(("tao", "want"), [(T1, ("first_tao", T1 + 1)), (T2 + 50, ("repeat_owner_transfers", T2 + 1))])
+def test_of_two_signs_the_one_complete_first_counts_in_a_new_installation_and_in_one_with_the_other_row(tao, want):
+    """10.3.1. SN6 and SN124 have the first TAO a few minutes after the second payment"""
+    c = Chain().tao(tao, OWNER, A, 1).send(T1 + 1, OWNER, A, 50).send(T2 + 1, OWNER, A, 50)
+    new = apply(seed(), run(c, accounts={A: False}))
+    assert [(m.sign, m.from_block) for m in new if m.coldkey == A] == [want]
+    first, second = (tao, T1 + 1, T2 + 1), (T1 + 1, T2 + 1)
+    for sign, acts in (("first_tao", first), ("repeat_owner_transfers", second)):
+        blocks = {(t.block, t.event_idx) for t in c.t if t.dst == A and sign == "first_tao"} | {(m.block, m.event_idx) for m in c.m if m.kind is Kind.XFER_IN and m.block in acts}
+        rows = [*seed(), Member(SID, A, Cls.CONTROLLED, max(tao, T1 + 1) if sign == "first_tao" else T2 + 1, None, sign, tuple(sorted(blocks)), MADE)]
+        after = apply(rows, run(c, rows, accounts={A: False}))
+        assert [(m.sign, m.from_block) for m in after if m.coldkey == A and is_open(m)] == [want]
+        assert run(c, after, accounts={A: False}).new == [], "once"
+
+
+def test_an_earlier_sign_that_cannot_be_read_changes_nothing_and_is_asked_for():
+    c = Chain().tao(T1, OWNER, A, 1).send(T1 + 1, OWNER, A, 50).send(T2 + 1, OWNER, A, 50)
+    late = apply(seed(), run(c, accounts={}))
+    assert [(m.sign, m.from_block) for m in late if m.coldkey == A] == [("repeat_owner_transfers", T2 + 1)]
+    waits = run(c, late, accounts={})
+    assert (waits.new, waits.closed) == ([], []) and [n.coldkey for n in waits.needs if n.kind == "account_read"] == [A]
+    assert "first_tao" in waits.not_evaluated[f"wallet:{A}"], "named on the status page (10.24)"
+    assert f"wallet:{A}" not in run(c, late, accounts={A: True}).not_evaluated
+    assert run(c, late, accounts={A: True}).new == [], "in use before: it was not its first TAO"
+
+
+# ---------------------------------------------------------------- key swaps: one wallet from the swap on, two before (10.3.2)
+def both(c: Chain, swaps: tuple[Swap, ...], *stops: int) -> dict[str, tuple[str, int]]:
+    """the links of a new installation, and those of a service that searched at each of these blocks as well: the same"""
+    def search(rows, hi):
+        done = tuple(x for x in swaps if x.block <= hi)
+        x = replace(FULL, owners=owners_of([*rows, *others()]), alpha_from=c.alpha_from, acts_on=c.acts_on, accounts=dict.fromkeys((A, B, C, D), False))
+        return apply(rows, detect_deep(SID, hi, rows, done, c.moves, c.tao_of, miner_reads=c.reads, inputs=x))
+    show = lambda rows: {m.coldkey: (m.sign, m.from_block) for m in rows if is_open(m) and m.cls is Cls.CONTROLLED}  # noqa: E731
+    rows = seed()
+    for hi in (*stops, HI, HI):
+        rows = search(rows, hi)
+    assert show(rows) == show(search(seed(), HI))
+    return show(rows)
+
+
+def test_a_key_swapped_to_before_the_sign_is_not_linked_by_it():
+    c = Chain().send(T1 + 100, OWNER, A, 5).tao(T1 + 150, OWNER, A, 1).trade(T1 + 50, D, Kind.BUY, 1)
+    assert both(c, (Swap(T1, 0, A, D),), T1 + 200, T1 + 300) == {A: ("first_tao", T1 + 150)}
+
+
+def test_the_new_key_joins_at_the_swap_and_not_at_the_sign_of_the_old_one():
+    c = Chain().send(T1, OWNER, B, 5).tao(T1 + 50, OWNER, B, 1)
+    want = {B: ("first_tao", T1 + 50), A: ("coldkey_swap", T1 + 500)}
+    assert both(c, (Swap(T1 + 500, 0, B, A),), T1 + 100, T1 + 600) == want
+    wrong = [*seed(), Member(SID, A, Cls.CONTROLLED, T1 + 50, None, "first_tao", ((T1, 0), (T1 + 50, 10_001)), MADE)]
+    x = replace(FULL, owners=owners_of([*wrong, *others()]), alpha_from=c.alpha_from, acts_on=c.acts_on, accounts={A: False, B: False})
+    after = apply(wrong, detect_deep(SID, HI, wrong, (Swap(T1 + 500, 0, B, A),), c.moves, c.tao_of, miner_reads=c.reads, inputs=x))
+    assert {m.coldkey: (m.sign, m.from_block) for m in after if is_open(m) and m.cls is Cls.CONTROLLED} == want, "a row that has it wrong is put right"
+
+
+def test_what_a_wallet_did_before_it_was_swapped_in_undoes_no_sign():
+    c = paid().trade(T2 - 5, B, Kind.BUY, 100)
+    assert both(c, (Swap(T2 + 50, 0, B, A),), T2 + 10, T2 + 100) == {A: ("repeat_owner_transfers", T2)}
+    c = Chain().send(T1, OWNER, A, 50).trade(T1 + 5, B, Kind.BUY, 100).send(T2 + 60, OWNER, A, 50)
+    assert both(c, (Swap(T1 + 50, 0, B, A),), T2) == {}, "from the swap on its alpha is alpha from elsewhere"
 
 
 # ---------------------------------------------------------------- the old rows are tested once
@@ -170,13 +254,10 @@ def test_the_values_are_weighed_with_the_slow_price_of_each_subnet():
     assert RAO == 10**9
 
 
-# ---------------------------------------------------------------- what the share is weighed by (owner_links.SHARE)
-@pytest.mark.parametrize(("share", "cash", "ours", "left"), [
-    (OL.ALPHA, 0, 0, set()), (OL.ALPHA, 1000, 0, set()), (OL.KEYS, 225, 0, {A}), (OL.KEYS, 224, 0, set()), (OL.KEYS, 0, 1000, set()),
-    (OL.SIDE, 224, 0, set()), (OL.SIDE, 225, 0, {A}), (OL.SIDE, 0, 449, set()), (OL.SIDE, 0, 450, {A}), (OL.SIDE, 100, 250, {A})])
-def test_what_the_owner_sent_counts_as_the_share_is_weighed(monkeypatch, share, cash, ours, left):
+# ---------------------------------------------------------------- what the share is weighed by: alpha and TAO, from the whole side of this owner
+@pytest.mark.parametrize(("cash", "ours", "left"), [(0, 0, set()), (224, 0, set()), (225, 0, {A}), (0, 449, set()), (0, 450, {A}), (100, 250, {A})])
+def test_what_the_owner_sent_counts_as_the_share_is_weighed(cash, ours, left):
     """another owner sent 50 alpha at 0.5 = 25 TAO; this one `cash` TAO from his key, and `ours` alpha at 0.5 from a controlled wallet"""
-    monkeypatch.setattr(OL, "SHARE", share)
     c = Chain().tao(T1, OWNER, B, 1).send(T1 + 1, OWNER, B, 1).tao(T1, OWNER, A, max(cash, 0.001)).send(T1 + 2, TWO, A, 50, sid=S2).send(T1 + 3, B, A, max(ours, 0.001))
     rows = [*seed(), Member(SID, A, Cls.CONTROLLED, T1, None, "first_tao", (), MADE)]
     assert linked(run(c, rows), rows) == left | {B} == linked(run(c))
@@ -196,11 +277,9 @@ def test_tao_from_before_the_subnet_and_from_his_other_keys_is_his():
     assert linked(run(c, rows), rows) == {A} and linked(run(c)) == set()
 
 
-@pytest.mark.parametrize(("share", "left"), [(OL.ALPHA, {A}), (OL.KEYS, set()), (OL.SIDE, set())])
-def test_tao_of_another_owner_counts_with_the_two_other_ways(monkeypatch, share, left):
-    monkeypatch.setattr(OL, "SHARE", share)
+def test_tao_of_another_owner_counts():
     c = paid(5).tao(T2 + 9, TWO, A, 0.9)                          # 5 TAO of alpha from this owner, under 1 TAO from the other
-    assert linked(run(c)) == {A} and linked(run(c.tao(T2 + 10, TWO, A, 0.5))) == left
+    assert linked(run(c)) == {A} and linked(run(c.tao(T2 + 10, TWO, A, 0.5))) == set()
 
 
 # ---------------------------------------------------------------- a link that rests on another wallet

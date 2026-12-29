@@ -27,8 +27,17 @@ class Control(NamedTuple):
 
 def control_of(locks: Mapping[int, Iterable[LockPoint]]) -> Control | None:
     """the wallet with the largest lock on its stake (a pledged lock is not in the stake)"""
-    best = max(((x.locked - x.pledged, x.coldkey, n) for n, rows in locks.items() for x in rows), default=None)
-    return None if best is None or best[0] <= 10**6 else Control(best[1], best[2], best[0] - 10**6)
+    return next(iter(controls_of(locks)), None)
+
+
+def controls_of(locks: Mapping[int, Iterable[LockPoint]]) -> list[Control]:
+    """that one, and the next two wallets: should the chain ever show a lock above its wallet's stake, all scores would hang on this one odd wallet"""
+    best: dict[str, Control] = {}
+    for held, ck, n in sorted(((x.locked - x.pledged, x.coldkey, n) for n, rows in locks.items() for x in rows), reverse=True):
+        if held <= 10**6 or len(best) == 3:
+            break
+        best.setdefault(ck, Control(ck, n, held - 10**6))
+    return list(best.values())
 
 
 def control_in(wallets: Mapping[tuple[int, str], WalletPoint | None]) -> Control | None:

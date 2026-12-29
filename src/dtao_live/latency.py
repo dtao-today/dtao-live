@@ -16,7 +16,7 @@ from statistics import median
 
 HOUR_S = 3600
 LEAST = 3                                     # so many uploads in the hour before anything is said: the slower it is, the fewer there are
-OLDEST_S = 720                                # so old the last live.json may get; the page falls back to its built-in numbers after 15 minutes
+OLDEST_S = 720                                # so old the last live.json may get; after 15 minutes the page says itself that its numbers are old
 LIMIT_S = {"prices": 240, "scores": 360, "page": 420}
 NAMES = {"prices": "Prices", "scores": "Scores after an owner's trade or lock", "page": "Subnet pages after an owner's trade or lock"}
 

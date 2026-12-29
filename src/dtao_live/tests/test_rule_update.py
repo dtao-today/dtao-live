@@ -7,7 +7,6 @@ import pytest
 from dtao_live import cycle as CY
 from dtao_live import miner_facts as MF
 from dtao_live.cut_days import Who, outdated
-from dtao_live.cycle import Cycle
 from dtao_live.detect import RULES, is_open
 from dtao_live.model import RAO, Cls, Member, SubnetId, View
 from dtao_live.tests import test_cut_live as CL
@@ -33,7 +32,7 @@ def classes(w, n, ck):
 
 def start_new(w, monkeypatch, **big):
     monkeypatch.setattr(MF, "load", lambda: facts(**big))
-    w.svc.cycle = Cycle(w.source, w.nodes, w.states, w.settings)
+    w.svc.cycle = w.cycle()
     w.svc.__post_init__()
 
 

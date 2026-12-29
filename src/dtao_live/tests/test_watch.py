@@ -164,7 +164,7 @@ def test_after_the_last_restart_of_the_day_he_has_to_help(host):
     host.run(2)
     host.alive = False                                                                # and it hangs again, and does not help itself
     host.run(20)
-    assert len(host.sent) == 2 and "docker/dtao.sh restart" in host.sent[1] and host.chat.loud == [True, True]
+    assert len(host.sent) == 2 and "docker/dtao.sh restart" in host.sent[1] and host.chat.loud == [False, True]
 
 
 def test_restarts_from_before_the_watcher_knew_them_are_no_news(host):

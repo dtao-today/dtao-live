@@ -11,7 +11,10 @@ not explain up to the next exact pool is spread evenly, as in pool_grid.between.
 The files are made once an hour by a process of its own (Charts), so nothing waits for them: the first time it works through 180 days of trades, which takes minutes.
 A subnet whose trades cannot be read keeps the chart it has.
 
-High and low are prices after a block: what a trade did and another one of the same block took back was never the price anybody could see."""
+High and low are prices after a block: what a trade did and another one of the same block took back was never the price anybody could see.
+
+A limit: for hours more than 95 days back the blocks of high and low (and so their times) can be 1.5 to 4 hours late; their prices are right. No page shows these times. Whoever wants to show them
+has to mend that first."""
 from __future__ import annotations
 
 import json

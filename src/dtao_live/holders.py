@@ -19,6 +19,7 @@ from typing import Any
 
 from .model import LENT_CASH, LENT_UNKNOWN
 from .reads import (
+    Lost,
     PinnedReader,
     ReadError,
     State,
@@ -30,7 +31,6 @@ from .reads import (
     ss58,
     uint,
 )
-
 from .stakes import ByHotkey, Control, Stakes, read_stakes
 
 LINE = 0.10                  # RULES section 3: wallets above 10% of circulating
@@ -173,7 +173,7 @@ class Search:
         """(netuid, hotkey) -> stake on it that belongs to nobody we know, where that is more than this part of the subnet"""
         pairs = self._hotkeys(netuids)
         keys = {pair: key_account("TotalHotkeyAlpha", pair[1]) + pair[0].to_bytes(2, "little").hex() for pair in pairs - self._alpha.keys()}
-        got = self.r.storage(list(keys.values()))
+        got = self.r.storage(list(keys.values()), again=True)           # often one single subnet, and a young one can have many hotkeys without alpha
         self._alpha |= {pair: 0 if got[k] is None else uint(got[k], 8, "TotalHotkeyAlpha") for pair, k in keys.items()}
         known = {n: self.books[n].on_hotkeys() for n in netuids}
         out = {}
@@ -226,6 +226,8 @@ def read_near(r: PinnedReader, state: State, stakes: Stakes, by_hotkey: ByHotkey
         search.by_hotkeys()
         if full:
             search.by_everyone()
+    except Lost:
+        raise
     except ReadError as e:
         state.near = dict.fromkeys(asked)
         state.missing["near"] = f"holder search failed: {e}"

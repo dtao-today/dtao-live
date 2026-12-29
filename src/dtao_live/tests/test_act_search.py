@@ -89,10 +89,19 @@ def test_a_transfer_of_the_owner_is_followed_by_a_search_in_the_same_score_and_t
     assert done == [3]
 
 
+def test_a_subnet_with_a_new_miner_is_searched_with_the_next_score(w, monkeypatch):
+    """miner_lists.py asks for it"""
+    done = quiet(w, monkeypatch)
+    w.svc.cycle.search({3: "a new miner"})
+    w.step()
+    assert done == [3] and w.svc.cycle.wanted == {}
+
+
 def test_switched_off_it_works_like_0_2_8(w, monkeypatch):
     w.svc.cycle.settings = dataclasses.replace(w.settings, search_on_acts=False)
     done = quiet(w, monkeypatch)
     pay(w, 3, 1003, 555, 100, w.chain.head + 3)
+    w.svc.cycle.search({3: "a new miner"})
     w.step()
     assert done == [] and w.svc.cycle.wanted == {}
     w.now += 3600
@@ -184,7 +193,7 @@ def test_an_alpha_transfer_of_another_owner_counts_at_once(w, monkeypatch):
 def test_a_new_process_takes_the_events_since_the_last_score(w, monkeypatch):
     quiet(w, monkeypatch)
     pay(w, 3, 1003, 555, 100, w.chain.head + 3)
-    w.svc.cycle = Cycle(w.source, w.nodes, w.states, w.settings)
+    w.svc.cycle = w.cycle()
     w.svc.__post_init__()
     done = small_steps(w, monkeypatch, 6)
     w.step()

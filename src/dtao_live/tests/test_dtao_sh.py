@@ -24,6 +24,7 @@ case "$1" in
   compose)
     case "$*" in
       *" run "*make_config*) cat > /dev/null; echo made ;;
+      *" once --deep "*) [ ! -f "$FAKE/tries" ] || { n=$(cat "$FAKE/tries"); [ "$n" = 0 ] || { echo $((n - 1)) > "$FAKE/tries"; exit 1; }; } ;;
       *" run "*) if [ -f "$FAKE/slow" ]; then sleep 30; fi; [ ! -f "$FAKE/fail" ] || exit "$(cat "$FAKE/fail")" ;;
       *" ps -q app") [ ! -f "$FAKE/running" ] || echo 1 ;;
       *" stop app") rm -f "$FAKE/running" ;;
@@ -176,6 +177,15 @@ def deletions(m):
     return [x for x in m.calls().splitlines() if x.startswith(("run ", "volume rm", "image rm")) or " down " in x or " rm " in x]
 
 
+def test_the_first_scores_are_tried_again_until_the_nodes_answer(m, tmp_path):
+    (tmp_path / "bin/sleep").write_text("#!/bin/sh\necho \"$@\" >> \"$FAKE/slept\"\n")
+    (tmp_path / "bin/sleep").chmod(0o755)
+    (m.state / "tries").write_text("2")
+    said, code = m.run("start")
+    assert code == 0 and said.count("again in 5 minutes") == 2 and (m.state / "slept").read_text().split().count("300") == 2
+    assert m.calls().count("once --deep") == 3 and m.has("running") and "RUNNING" in said
+
+
 def test_a_database_that_does_not_start_is_told_and_never_deleted(m):
     (m.state / "nodb").write_text("")
     for _ in range(2):
@@ -219,6 +229,21 @@ def test_a_second_command_does_not_end_the_first(m, words):
 def test_the_files_the_containers_read_are_readable(m):
     m.run("start")
     assert all((m.home / f).stat().st_mode & 0o444 == 0o444 for f in ("docker/init-db.sh", "docker/pg_hba.conf", "src/dtao_live/deploy/roles.sql")) and (m.home / "docker/init-db.sh").stat().st_mode & 0o111 == 0o111
+
+
+def test_without_docker_or_its_compose_plugin_it_says_what_is_needed(m):
+    fake = Path(shutil.which("docker", path=m.env["PATH"]) or "")
+    whole = fake.read_text()
+    fake.write_text('#!/usr/bin/env bash\n[ "$1" != compose ] || { echo "docker: \'compose\' is not a docker command." >&2; exit 1; }\n')
+    out, code = m.run("start")
+    assert code == 2 and "Docker with its compose plugin is needed (docker is here, the plugin is not)" in out and not m.data.exists()
+    fake.unlink()
+    if shutil.which("docker", path=m.env["PATH"]) is None:
+        out, code = m.run("status")
+        assert code == 2 and "(there is no docker here)" in out and "INSTALL.md, Without containers" in out and "command not found" not in out
+    fake.write_text(whole)
+    fake.chmod(0o755)
+    assert m.run("start")[1] == 0
 
 
 def test_rootless_docker_is_refused(m):

@@ -23,6 +23,7 @@ class Settings:
     endpoints: tuple[Mapping[str, Any], ...]
     sqd_url: str = "https://portal.sqd.dev/datasets/bittensor/stream"   # audit only: a second opinion on events; "" = off
     # chain
+    witness_url: str = "wss://entrypoint-finney.opentensor.ai:443"     # public: asked for one block hash when two of our nodes name different ones; "" = nobody is
     max_lag: int = 10                  # [3..100] blocks a node may be behind the best one
     recover_polls: int = 5             # [1..50] good polls before going back to a better node
     timeout_s: float = 60.0            # [10..300] per request
@@ -56,8 +57,10 @@ class Settings:
     usd_key_file: str = "coingecko_key"
     detail_min_s: int = 300            # a subnet file; every 15 minutes when the month's uploads run short (publish.file_interval)
     packs: int = 0                     # [8..30] the subnet files in so many packs, all new every pack_every_s (packs.py); 0 = single files, the older way. The site must know them first
+    publish_trail: bool = True         # trail/<netuid>-<version>.json, the whole trail of the owner's alpha for the tracing page; goes with publish_scores
     charts: bool = False               # price charts of the subnet pages and the table, new every hour (price_chart.py)
     owner_positions: bool = False      # the open longs and shorts of the owner side in the subnet files (owner_positions.py). The site must know them first
+    subnet_names: bool = True          # the chain's name of each subnet in live.json (names.py). A site that does not know the field ignores it
     pack_every_s: int = 60             # [60..900] 15 packs a minute are 657,000 uploads a month
     page_jobs: int = 2                 # [1..4] processes that make the subnet pages side by side, about 350 MB each
     blob_token_file: str = ""
@@ -143,7 +146,8 @@ def make_nodes(s: Settings, alert: Alert = lambda _k, _t: None) -> Nodes:
         if not url.startswith(("ws://", "wss://")):
             raise SystemExit(f"STOP: endpoint {e['name']}: not a ws address")
         out.append(Node(e["name"], connector(url, s.timeout_s), int(e.get("keep_blocks", 0)), bool(e.get("external", False)), s.read_connections))
-    return Nodes(out, alert, max_lag=s.max_lag, recover_polls=s.recover_polls)
+    others = [Node("witness", connector(s.witness_url, min(s.timeout_s, 20.0)), external=True)] if s.witness_url else []
+    return Nodes(out, alert, max_lag=s.max_lag, recover_polls=s.recover_polls, witnesses=others)
 
 
 addon.into(globals())

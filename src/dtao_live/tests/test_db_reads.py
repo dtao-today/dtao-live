@@ -10,6 +10,7 @@ from dtao_live import holders, reads
 from dtao_live.locks import pledged_now
 from dtao_live.model import LENT_CASH, LockPoint
 from dtao_live.publish import public_reason
+from dtao_live.reads import ReadError
 
 RAO = 10**9
 HEAD, REG = 9_770_000, 5_000_000
@@ -306,8 +307,8 @@ def test_a_pledge_without_a_position_or_in_another_form_is_not_trusted():
     assert st.wallets[1, ck(1001)] is None and "pledged" in st.missing[f"wallet:1:{ck(1001)}"]
     table = node.table
     node.table = lambda b: table(b) | {node.pledge_key(1, 1001): b"\1" * 60}
-    st = read(node, near="off")
-    assert "another form" in st.missing["locks"] and st.wallets[1, ck(1001)] is None and st.locks_on_owner[1] is None
+    with pytest.raises(ReadError, match="another form"):                                                # the whole map: no score of any subnet can be right
+        read(node, near="off")
 
 
 def test_a_lock_that_is_missing_against_the_chains_own_totals_gives_no_value():
@@ -344,7 +345,8 @@ def test_an_empty_pledge_map_counts_only_when_a_second_connection_says_so():
             return []
         return keys(head)
     node.keys = once_empty
-    assert "second" in read(node, near="off").missing["locks"]
+    with pytest.raises(ReadError, match="second"):
+        read(node, near="off")
     node.pledges.clear()
     node.longs.clear()
     assert read(node, near="off").missing == {}                                                         # before runtime 601, or nobody pledged
@@ -382,8 +384,12 @@ def test_state_of_another_block_is_refused():
 def test_unread_wallet_is_none_not_zero():
     node = Node()
     node.glitch["get_stake_info_for_coldkeys"] = [None] * 40
-    st = read(node, near="off")
-    assert st.wallets[1, ck(1001)] is None and "answered" in st.missing[f"wallet:1:{ck(1001)}"]
+    with pytest.raises(reads.Lost, match="the stake of no wallet .* answered"):
+        read(node, near="off")
+    node.glitch["get_stake_info_for_coldkeys"] = [None] * 40
+    r, why = reads.PinnedReader(reads.Link(node.connect), reads.Pin(HEAD, h(HEAD))), {}
+    from dtao_live.stakes import Control, read_stakes
+    assert read_stakes(r, [ck(1001)], why, Control(ck(1001), 1, 5)) == {ck(1001): None} and "answered" in why[f"stake:{ck(1001)}"]
 
 
 def lying(node, liar, times):
@@ -430,16 +436,35 @@ def test_an_empty_answer_counts_when_a_fresh_connection_says_the_same():
 
 
 def test_an_answer_in_which_the_control_wallet_is_empty_is_refused():
+    """a wallet with less stake than its lock is not read, never 0; the others are read against the next largest lock. When three in a row fail, it is the node"""
     st = read(lying(largest_lock(Node(), 1), 1001, 10**6), [(2, ck(9002))], near="off")
-    assert st.wallets[2, ck(9002)] is None and "control" in st.missing[f"wallet:2:{ck(9002)}"]
-    assert st.wallets[1, ck(1001)] is None and st.wallets[2, ck(1002)] is None
+    assert st.wallets[1, ck(1001)] is None and "control wallet holds 0" in st.missing[f"wallet:1:{ck(1001)}"] and st.wallets[2, ck(9002)].alpha > 0
+    node = Node(tuple(range(1, 6)))
+    node.stake = {k: {} for k in node.stake}
+    with pytest.raises(reads.Lost, match="control"):
+        read(node, [(2, ck(9002))], near="off")
+
+
+def test_a_node_that_does_not_answer_says_nothing_about_the_control_wallet(monkeypatch):
+    from dtao_live import stakes
+    real, asked = stakes.read_stakes, []
+
+    def once_no_answer(r, coldkeys, why_not, control, by_hotkey):
+        asked.append(control.coldkey)
+        if len(asked) == 1:
+            why_not.update(dict.fromkeys(coldkeys, "TimeoutError: no answer"))
+            return dict.fromkeys(coldkeys)
+        return real(r, coldkeys, why_not, control, by_hotkey)
+    monkeypatch.setattr(stakes, "read_stakes", once_no_answer)
+    st = read(largest_lock(Node(), 1), near="off")
+    assert asked[0] == ck(1001) != asked[1] and st.wallets[1, ck(1001)].alpha > 0 and not any(k.startswith("stake:") for k in st.missing)
 
 
 def test_no_control_wallet_no_holdings():
     node = Node()
     node.modes = {}
-    st = read(node, [(1, ck(9001))])
-    assert st.wallets[1, ck(9001)] is None and st.near[1] is None
+    with pytest.raises(ReadError, match="lock maps empty"):
+        read(node, [(1, ck(9001))])
 
 
 def test_a_subnet_without_a_registration_block_stays_with_nulls_and_the_reason():
@@ -464,11 +489,24 @@ def test_parallel_reads_give_the_same_state():
     assert one["calls"] == four["calls"] and one == four
 
 
-def test_empty_lock_mode_map_makes_wallets_missing():
+def test_one_odd_lock_or_position_takes_out_only_its_own_subnet():
+    """audit of 28 Dec 2026: one lock on SN2 with last_update 0, and no subnet had a new score"""
     node = Node()
-    node.modes = {}
+    node.locks.append((1002, 2, 2002, 1 * RAO, 0))
     st = read(node)
-    assert st.wallets[1, ck(1001)] is None and st.locks_on_owner[1] is None and "locks" in st.missing
+    assert st.wallets[2, ck(1002)] is None and "last_update 0" in st.missing[f"wallet:2:{ck(1002)}"] and st.locks_on_owner[2] is None
+    assert st.wallets[1, ck(1001)].alpha and st.locks_on_owner[1] and st.near[1]
+    node = Node()
+    node.buys = [(1, 1001, 7 * RAO, RAO, RAO), (2, 1002, 5 * RAO, RAO, RAO)]
+    real = Sub.query_map
+
+    class Odd(Sub):
+        def query_map(self, pallet, item, block_hash, page_size):
+            return [(k, {"x": 1} if item == "BuyLongPositions" and k[0] == 2 else v) for k, v in real(self, pallet, item, block_hash, page_size)]
+    node.connect = lambda: Odd(node)
+    st = read(node)
+    assert st.wallets[1, ck(1001)].collateral == 7 * RAO and st.pools[1].circulating and st.near[1]
+    assert st.wallets[2, ck(1002)] is None and st.pools[2].circulating is None and st.near[2] is None and "do not add up" in st.missing[f"wallet:2:{ck(1002)}"]
 
 
 def test_collateral_counts_and_is_checked_against_the_books():
@@ -476,8 +514,8 @@ def test_collateral_counts_and_is_checked_against_the_books():
     node.buys = [(1, 1001, 7 * RAO, RAO, RAO)]
     assert read(node).wallets[1, ck(1001)].collateral == 7 * RAO
     node.positions = 2                                 # the chain counts one more than we can read
-    st = read(node)
-    assert "chain counts 2" in st.missing["collateral"] and st.wallets[1, ck(1001)] is None and st.near[1] is None
+    with pytest.raises(ReadError, match="chain counts 2"):
+        read(node)
 
 
 def test_alpha_lent_to_longs_does_not_circulate():
@@ -528,22 +566,35 @@ def test_the_price_step_knows_the_pledged_lock_as_the_score_does(releasing):
     assert pledged_now(r) == {(1, ck(1001)): want} and (want < 19_000 * RAO if releasing else want == 25_000 * RAO)
 
 
-def test_a_position_of_another_form_takes_the_market_caps_and_not_the_whole_score(monkeypatch):
-    node = Node()
-    node.buys = [(1, 1001, 40_000 * RAO, 1_000 * RAO, 3_000 * RAO)]
-    real = reads.read_longs
+def test_positions_of_another_form_or_unread_are_no_score_and_never_0():
+    """a value that every subnet needs: the last scores stay with their time"""
     for gone in ("collateral", "lifted_alpha", "lifted_tao"):
-        monkeypatch.setattr(reads, "read_longs", lambda r, gone=gone: (x := real(r))._replace(rows=[(k, {f"{a}_v2" if a == gone else a: b for a, b in v.items()}) for k, v in x.rows]))
-        st = read(node)
-        assert st.pools[1].price_rao and st.pools[1].circulating is None and gone in st.missing["longs"] + st.missing["collateral"], gone
+        node = Node()
+        node.buys = [(1, 1001, 40_000 * RAO, 1_000 * RAO, 3_000 * RAO)]
+        real = Sub.query_map
 
-
-def test_longs_that_cannot_be_read_take_the_market_caps_and_no_price():
+        class Other(Sub):
+            def query_map(self, pallet, item, block_hash, page_size, gone=gone, real=real):
+                return [(k, {f"{a}_v2" if a == gone else a: b for a, b in v.items()} if isinstance(v, dict) else v) for k, v in real(self, pallet, item, block_hash, page_size)]
+        node.connect = lambda node=node, Other=Other: Other(node)
+        with pytest.raises(reads.Lost, match=gone):
+            read(node)
     node = Node()
-    node.longs = [(1, 1001, 10_000 * RAO)]
-    node.lost = {"LongPositions"}
+    node.longs, node.lost = [(1, 1001, 10_000 * RAO)], {"LongPositions"}
+    with pytest.raises(ReadError, match="LongPositions"):
+        read(node)
+
+
+def test_the_price_comes_from_the_pool_when_the_price_answer_cannot_be_read(monkeypatch):
+    node, real = Node(), Sub.runtime_call
+    monkeypatch.setattr(Sub, "runtime_call", lambda self, api, method, params, block_hash: [{"netuid": x["netuid"], "alpha_price": x["price"]} for x in got]
+                        if isinstance(got := real(self, api, method, params, block_hash), list) and method == "current_alpha_price_all" else got)
     st = read(node)
-    assert all(p is not None and p.price_rao and p.circulating is None for n, p in st.pools.items() if n) and st.missing["longs"] and st.missing["collateral"]
+    for n in (1, 2):
+        p = st.pools[n]
+        assert p.price_rao == round(p.tao_in * 10**9 / p.alpha_in) and reads.FROM_POOL["why"].startswith(f"since block {HEAD}, KeyError")
+    monkeypatch.setattr(Sub, "runtime_call", real)
+    assert read(node).pools[1].price_rao == 50_000_000 and reads.FROM_POOL == {}
 
 
 # ---- holders near 10%
@@ -685,3 +736,26 @@ def test_a_deposit_that_cannot_be_read_is_not_known_and_never_0():
     node.keys = lambda head: [] if head == DEPOSITS else [head + "00"] if head == reads.prefix("SubtensorModule", "MinerCollateral") else keys(head)
     st = read(node, near="off")
     assert "hotkeys do" in st.missing["deposits"]                                                              # the node lost the map
+
+
+def test_a_young_subnet_with_many_empty_hotkeys_does_not_end_the_read(monkeypatch):
+    """its 60 registered hotkeys hold nothing, and only this subnet was asked for. It is not proven complete, all others are read"""
+    class Young(Node):
+        def table(self, block):
+            out = super().table(block)
+            out[reads.key_netuid("SubtensorModule", "SubnetworkN", 2)] = (60).to_bytes(2, "little")
+            for uid in range(60):
+                hot = 50_000 + uid if uid else self.hot[2]
+                out[reads.key_netuid("SubtensorModule", "Keys", 2) + uid.to_bytes(2, "little").hex()] = raw(hot)
+                out[reads.key_account("TotalHotkeyAlpha", ck(hot)) + (2).to_bytes(2, "little").hex()] = None
+                out[reads.key_account("Owner", ck(hot))] = raw(60_000 + uid)
+            out[reads.key_netuid("SubtensorModule", "TotalAlphaStaked", 2)] = u64(1000 * RAO)
+            return out
+    node = Young((1, 2))
+    node.stake.pop(9002)
+    node.stake[node.owner[2]] = {}
+    node.locks = [x for x in node.locks if x[1] != 2]
+    node.pool[2]["a_out"] = 1000 * RAO
+    monkeypatch.setattr(reads, "GUARD_FROM", [HEAD])
+    st = read(node, [(1, ck(node.owner[1])), (2, ck(node.owner[2]))], candidates={1: [ck(9001)]})
+    assert st.near[1] is not None and st.near.get(2) is None and "not proven complete" in st.missing["near:2"] and reads.EMPTY == {}

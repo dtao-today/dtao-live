@@ -69,6 +69,11 @@ def inner(block: int) -> bool:
     return (block - G0) % MID == 0
 
 
+def mids(a: int, b: int) -> list[int]:
+    """the points every 1,800 blocks between the ends of a day"""
+    return [*range(G0 + ((a - G0) // MID + 1) * MID, b, MID)]
+
+
 def grid(a: int, b: int) -> list[int]:
     """the blocks at which the epochs of (a, b] are seen: the grid point at or before `a`, those between, and `b`"""
     first = G0 + (a - G0) // GRID * GRID
@@ -223,6 +228,11 @@ def take_labels(nu: int, hotkeys: Iterable[str], side: Iterable[str]) -> list[st
 
 def parent_labels(nu: int, parents: Iterable[str]) -> list[str]:
     return [lb for p in sorted(parents) for lb in (f"AD|{nu}|{p}", f"RAD|{nu}|{p}", f"DT|{p}", f"PCH|{nu}|{p}", f"POW|{p}")]
+
+
+def share_labels(nu: int) -> list[str]:
+    """how the miner slot is shared at a block, by both mechanisms"""
+    return [f"INC|{nu}", f"INC|{4096 + nu}", f"MC|{nu}", f"MS|{nu}"]
 
 
 def subnet_labels(nu: int, edge: bool) -> list[str]:

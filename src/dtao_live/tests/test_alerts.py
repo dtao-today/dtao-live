@@ -70,7 +70,7 @@ def test_what_he_has_to_do_gets_a_sound_even_when_the_message_is_already_there(d
     chat = desk.run(4, prices="No new prices")
     assert len(chat.sent) == 1 and "Nothing to do now" in chat.sent[0]
     desk.run(12, prices="No new prices", publish="1 file(s): TimeoutError")
-    assert len(chat.sent) == 2 and chat.loud == [True, True] and chat.answers[101] == 100 and "docker/dtao.sh service testpublish" in chat.sent[1]
+    assert len(chat.sent) == 2 and chat.loud == [False, True] and chat.answers[101] == 100 and "docker/dtao.sh service testpublish" in chat.sent[1]
     desk.run(2, prices=None, publish=None)
     desk.run(12)
     assert len(chat.sent) == 2 and all("solved" in t for t in chat.now_shown.values())
@@ -164,9 +164,9 @@ def test_a_subnet_with_an_old_score_is_told_after_a_quarter_of_an_hour(desk):
     chat = desk.run(12, held__53=CUT)
     assert chat.sent == []
     desk.run(4, held__53=CUT)
-    assert chat.loud == [True] and chat.sent[0].split("\n") == [
+    assert chat.loud == [False] and chat.sent[0].split("\n") == [
         "🔴 dtao-live: SN53 shows an old score", "The score of 02:59 UTC is shown. " + CUT + ".", "Price and market cap are live, and so are all other subnets.",
-        "The service tries again with every new score, about once a minute.", "Nothing to do now. This message changes when it is over.", "Ann & Co"]
+        "The service tries again with every new score, about once a minute.", "Nothing to do now. This message changes when it is over."]
     desk.run(14, held__53=CUT, held__7="it is still being checked whether a wallet belongs to the owner")
     assert "SN7" not in chat.now_shown[100]
     desk.run(4, held__53=CUT, held__7="it is still being checked whether a wallet belongs to the owner", fell__70="another check got worse meanwhile, and Rug risk is missing: x")
@@ -179,15 +179,25 @@ def test_a_subnet_with_an_old_score_is_told_after_a_quarter_of_an_hour(desk):
     assert len(chat.sent) == 2 and chat.sent[1].startswith("🔴 dtao-live: SN12 shows an old score") and "solved" in chat.now_shown[100]
 
 
-def test_a_failed_subnet_or_a_score_that_is_gone_needs_somebody(desk):
+def test_a_failed_subnet_needs_somebody(desk):
     chat = desk.run(30, held__53=CUT)
     assert len(chat.sent) == 1 and "Nothing to do now" in chat.sent[0]
-    desk.run(4, held__53=None, expired__53="there was no settled score for more than 36 hours")
-    assert len(chat.sent) == 2 and "SN53 has no score" in chat.sent[1] and "Open an issue with this message" in chat.sent[1] and "solved" not in chat.now_shown[100]
-    desk.run(2, expired__53=None)
-    desk.run(14)
+    desk.run(16, held__53=None)
     chat = desk.run(20, subnet__9="SN9 has no new score. wallet X holds less. 3 repairs were tried.")
-    assert "The stored trades and the chain do not agree, and the automatic repairs did not help" in chat.sent[2] and "Detail: SN9 has no new score. wallet X" in chat.sent[2]
+    assert len(chat.sent) == 2 and "Open an issue with this message" in chat.sent[1]
+    assert "The stored trades and the chain do not agree, and the automatic repairs did not help" in chat.sent[1] and "Detail: SN9 has no new score. wallet X" in chat.sent[1]
+
+
+def test_an_old_score_is_told_once_without_a_sound_and_then_a_line_in_the_summary(desk):
+    """the last score stays with its date for as long as it takes"""
+    desk.run(2)
+    chat = desk.run(56 * 60, held__53=CUT, held__7=CUT)
+    told = [t for t in chat.sent if "summary" not in t]
+    assert len(told) == 1 and not any(chat.loud) and "still open" not in "".join(chat.sent)
+    days = [t for t in chat.sent if "summary" in t]
+    assert len(days) == 2 and all("SN7, SN53: the last score is shown, the oldest is of" in t and "<b>open for" in t or "open for" in t for t in days)
+    chat = desk.run(20, held__53=CUT, subnet__9="SN9 has no new score. wallet X holds less. 3 repairs were tried.")
+    assert chat.loud[-1], "a subnet that needs somebody still has its sound"
 
 
 def test_old_scores_behind_a_bigger_incident_are_part_of_it(desk):
@@ -218,8 +228,8 @@ def test_every_reason_of_the_code_has_plain_words():
                 if text := "X".join(p.value for p in parts if isinstance(p, ast.Constant) and isinstance(p.value, str)):
                     found.add(text)
     bare = {" not read", " X not read", ": ", "Owner flow: "}         # a name goes before these; the ones that occur:
-    found |= {"router_balance:X not read", "lock_start:X not read", "lock_mode:X not read", "miner deposit of X not read", "holding of X not read", "locks not read", "collateral not read"}
-    assert len(found) >= 44 and [t for t in sorted(found - bare) if HW.reason(t) == HW.UNKNOWN] == []
+    found |= {"lock_start:X not read", "lock_mode:X not read", "miner deposit of X not read", "holding of X not read", "locks not read", "collateral not read"}
+    assert len(found) >= 39 and [t for t in sorted(found - bare) if HW.reason(t) == HW.UNKNOWN] == []
     assert HW.missing(("score",), "cut: paid wallets not measured") == "Owner cut lock is missing: a payment of the owner could not be followed yet, the next hourly update does it"
     assert HW.missing(("score",), "rug: holder list not proven complete: 5 alpha; flow: moves of X not read") == "Rug risk and Owner flow are missing: it is not sure that every large holder is known"
     assert HW.missing(("rug",), "something new") == "Rug risk is missing: " + HW.UNKNOWN and HW.missing(("score",), None) == HW.UNKNOWN
@@ -268,7 +278,7 @@ def test_every_key_of_the_code_is_in_the_table_and_nothing_else():
                     used.add(a.values[0].value.rstrip(":"))
     assert {"mass", "nodes:none", "subnet", "watch:hung", "watch:disk", "links"} <= used
     assert [k for k in used if T.rule(k) is T.DEFAULT] == []
-    by_variable = {"audit", "upgrade", "unknown", "hold", "chain", "disk", "disk:database", "disk:backups", "former", "subnets", "held", "fell", "expired", "watch:starting", "watch:stopped", "watch:full", "clean", "tables"}
+    by_variable = {"audit", "upgrade", "unknown", "hold", "chain", "disk", "disk:database", "disk:backups", "former", "subnets", "held", "fell", "expired", "watch:starting", "watch:stopped", "watch:full", "clean", "tables", "pools:other"}
     assert sorted(k for k in set(T.RULES) - by_variable if not any(u == k or u.startswith(k + ":") for u in used)) == []
 
 
@@ -276,7 +286,7 @@ def every_loud_message(tag=TAG):
     for k, r in T.RULES.items():
         if r.group == T.SUBNETS:
             for n in (1, 9, 60):
-                f = T.subnets_fact([T.Fact(f"{k if k != 'subnets' else 'held'}:{i}", ("<b>x</b> & y" if i % 2 else "z" * 900) + str(i % 6), T0 - i) for i in range(1, n + 1)], T0)
+                f = T.subnets_fact([T.Fact(f"{k if k not in ('subnets', 'expired') else 'held'}:{i}", ("<b>x</b> & y" if i % 2 else "z" * 900) + str(i % 6), T0 - i) for i in range(1, n + 1)], T0)
                 yield k, T.problem(f, T0, tag)
                 yield k, T.problem(f, T0, tag, remind=3 * HOUR)
         elif r.how == T.LOUD:
@@ -292,7 +302,7 @@ def test_every_message_is_good_html_short_and_ready_to_use():
         for tag in ("b", "i", "code", "a"):
             assert len(re.findall(f"<{tag}[ >]", text)) == text.count(f"</{tag}>"), k
         assert re.sub(r"&(amp|lt|gt|quot|#x27);", "", text).count("&") == 0 and "{" not in text, k
-        assert text.splitlines()[-1] == TAG.html() and "None" not in text, k
+        assert (text.splitlines()[-1] == TAG.html()) is ("Nothing to do now" not in text or k == "scores") and "None" not in text, k
     assert all("tg://" not in text for _k, text in every_loud_message(T.Tag()))
 
 
@@ -350,9 +360,44 @@ def test_the_settings_are_optional_and_checked(tmp_path):
             load_in(tmp_path, p)
 
 
+def test_nothing_to_do_makes_no_sound_until_it_is_still_open_after_three_hours(desk):
+    """a sound only when he can do something"""
+    chat = desk.run(20, prices="x")
+    assert chat.loud == [False] and "Nothing to do now" in chat.sent[0] and "tg://" not in chat.html[0]
+    desk.run(181, prices="x")
+    assert chat.loud == [False, True] and "still open after 3 h" in chat.sent[1] and "<b>You:</b>" in chat.html[1] and "tg://" in chat.html[1]
+
+
+def test_old_scores_have_a_sound_from_the_first_message_on(desk):
+    """what he cares about most: also when there is nothing to do yet. It is the only rule of that kind"""
+    assert [k for k, r in T.RULES.items() if r.sound] == ["scores"]
+    chat = desk.run(20, prices="x")
+    desk.run(5, prices="x", scores="x")                                            # it joins a silent message: then a second one, with sound
+    assert chat.loud == [False, True] and "The scores on the site are old" in chat.sent[1] and "tg://" in chat.html[1] and "Nothing to do now" in chat.sent[1]
+
+
+@pytest.mark.parametrize("cause", ["events:read", "events:gap", "behind", "mass", "publish:check"])
+def test_old_scores_have_their_sound_also_under_the_words_of_their_cause(desk, cause):
+    """a silent cause stood above it, and the first sound came after 3 hours and 12 minutes"""
+    key = cause.replace(":", "__")
+    chat = desk.run(12, **{key: "x"})
+    desk.run(5, **{key: "x"}, scores="x")
+    assert True in chat.loud and chat.loud.index(True) == len(chat.loud) - 1 and len(chat.loud) <= 2 and "tg://" in chat.html[-1]
+    desk.run(60, **{key: "x"}, scores="x")
+    assert chat.loud.count(True) == 1, "one sound, and the reminder only after 3 hours"
+
+
 def test_back_again_with_something_to_do_makes_a_sound(desk):
     chat = desk.run(4, prices="x")
     desk.run(2, prices=None)
     desk.run(14)
     desk.run(12, publish="1 file(s): HTTP 403")
-    assert len(chat.sent) == 2 and "docker/dtao.sh service testpublish" in chat.sent[1] and "came back" in chat.now_shown[100] and chat.loud == [True, True]
+    assert len(chat.sent) == 2 and "docker/dtao.sh service testpublish" in chat.sent[1] and "came back" in chat.now_shown[100] and chat.loud == [False, True]
+
+
+def test_two_notes_of_the_same_second_are_both_kept():
+    memory = Memory()
+    a = AL.Alerts(memory, Chat(), lambda: 1000.0)
+    for text in ("block 5", "block 6", "block 6"):
+        a.note("events:two", text)
+    assert [x.text for x in memory.all().values()] == ["block 5; block 6"]

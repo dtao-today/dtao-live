@@ -266,7 +266,17 @@ def test_a_day_on_which_the_owner_kept_nothing_needs_no_epoch_read():
     old = made_without_take(chain, ev)
     got, plain, asked = cheap(chain, ev, old)
     assert plain and old.parts["take"] == 0 and {lb for _b, lb in asked if lb.startswith(("AD|", "CKB", "TS|", "PK|"))} == set()
-    assert len([1 for _b, lb in asked if lb == f"CK|8|{HK}"]) == len(NL._points(DAY_X)) == 5
+    assert len([1 for _b, lb in asked if lb == f"CK|8|{HK}"]) == len(set(world(chain, ev).points(8, A, B)))
+    same(got, full(chain, ev, old))
+
+
+def test_a_day_with_a_take_but_no_childkey_take_gives_the_new_wallet_its_term():
+    """SN75: the owner's hotkey took its part, and the new wallet had stake there. The day's "take" is 0.0 whatever was taken, so it must not say that nothing was kept"""
+    ev, chain = Ev(), Chain()
+    chain.extra |= {(b, f"CK|8|{HK}"): None for b in range(A - 1000, B + 1)}
+    old = before(chain, ev)
+    got, plain, _asked = cheap(chain, ev, old)
+    assert plain and got.parts[f"take:{OWNER}:{NEW}"] < 0
     same(got, full(chain, ev, old))
 
 
@@ -302,10 +312,10 @@ def test_a_childkey_take_is_never_overlooked_when_the_total_of_the_day_is_0(from
 
 def test_what_the_owner_kept_counts_also_when_there_is_no_childkey_take():
     w = world(Chain(), Ev())
-    for y in NL._points(DAY_X):
+    for y in w.points(8, A, B):
         w.values.by.setdefault(y, {})[f"CK|8|{HK}"] = num(0, 2)
-    kept = lambda x: NL._nothing_kept(w, DAY_X, DayPart(SID, A, B, {"take": x}), HK)  # noqa: E731
-    assert kept(0.0) and kept(-1e-6) and not kept(1.0) and not kept(None)
+    kept = lambda x, back=0.0: NL._nothing_kept(w, DAY_X, DayPart(SID, A, B, {"take": None if x is None else 0.0, f"take:{OWNER}": x, f"take:{OWNER}:{OWNER}": back}), HK)  # noqa: E731
+    assert kept(0.0) and kept(5.0, -5.0) and not kept(1.0) and not kept(None)
 
 
 # ---------------------------------------------------------------- the day is the reference: only new names come in
@@ -346,6 +356,15 @@ def grown(conn, folder, cheap_links, hotkey):
     return w
 
 
+def same_digits(a, b):
+    """to the last digits: the parts are added in another order"""
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same_digits(a[k], b[k]) for k in a)
+    if isinstance(a, tuple):
+        return len(a) == len(b) and all(map(same_digits, a, b))
+    return a == pytest.approx(b, rel=1e-9, abs=1e-9) if isinstance(a, float) and b is not None else a == b
+
+
 @pytest.mark.parametrize("hotkey", [False, True])
 @pytest.mark.parametrize("kind", BOTH)
 def test_the_service_gives_the_same_days_with_and_without(kind, hotkey, tmp_path):
@@ -357,4 +376,4 @@ def test_the_service_gives_the_same_days_with_and_without(kind, hotkey, tmp_path
         assert day[f"covers:{W}"] == 1 and any(k.startswith("rate") for k in day) is on
         got.append(({k: v for k, v in day.items() if not k.startswith("rate")}, {v: (x.value, x.grade, x.parts) for v, (_b, x) in w.kept().items()}))
     assert got[0][0].keys() == got[1][0].keys() and all(near(got[1][0][k], v) for k, v in got[0][0].items())
-    assert got[0][0][f"take:{TR.ck(1001)}:{W}"] and str(got[0][1]) == str(got[1][1])
+    assert got[0][0][f"take:{TR.ck(1001)}:{W}"] and same_digits(got[0][1], got[1][1])

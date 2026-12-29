@@ -19,10 +19,9 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, S
 from dataclasses import replace
 
 from .contracts import CONTRACT, PAYOUT, SIGNS, WALLETS
-from .detect import RULES, UNDECIDED, Act, Detection, MovesFn, Need, Swap, TaoFn, is_keyless, is_open
+from .detect import RULES, UNDECIDED, Act, Detection, MovesFn, Need, Swap, TaoFn, _ended, is_keyless, is_open
 from .former_owner import cut_moves, cut_tao, starts
 from .model import RAO, Cls, Kind, Member, Move, SubnetId
-from . import owner_links as OL
 from .owner_links import Era, Got, second_owner
 from .payout_status import Judged, Span, Status, Then
 from .sign_subnet import Sign, SignInputs, Subnet
@@ -49,11 +48,10 @@ def _second(s: Subnet, w: str) -> Era | str | None:
     sent = {(n, b, src) for k, rows in x.alpha_from(win).items() for n, b, src in rows if (win[k] is None or b <= win[k]) and src not in win}
     here = {e for e in x.owners.eras if (e.netuid, e.reg_block) == (s.sid.netuid, s.sid.reg_block) and x.owners.group[e] not in own}      # a change here is former_owner.py's
     eras = [e for e in x.owners.eras if e not in here and any(n == e.netuid and src in e.keys and e.covers(b) for n, b, src in sent)]
-    cash = [] if OL.SHARE == OL.ALPHA else _tao_from_owners(s, w, here)
+    cash = _tao_from_owners(s, w, here)
     if all(x.owners.group[e] in own for e in (*eras, *(g.era for g in cash))):
         return None
-    if OL.SHARE == OL.SIDE:
-        cash += _from_his_side(s, w, next(e for e in x.owners.eras if x.owners.group[e] in own and (e.netuid, e.reg_block) == (s.sid.netuid, s.sid.reg_block)))
+    cash += _from_his_side(s, w, next(e for e in x.owners.eras if x.owners.group[e] in own and (e.netuid, e.reg_block) == (s.sid.netuid, s.sid.reg_block)))
     got = cash + [Got(e, (m.block, m.event_idx), None if (p := x.slow_price(e.netuid, e.reg_block, m.block)) is None else (m.alpha or 0) / RAO * p)
            for e in eras for m in _owner_alpha_on(s, w, e)]
     if any(g.worth is None for g in got):
@@ -62,12 +60,12 @@ def _second(s: Subnet, w: str) -> Era | str | None:
 
 
 def _tao_from_owners(s: Subnet, w: str, here: Collection[Era]) -> list[Got]:
-    """TAO the owners of any subnets sent it while they had one; what this owner's side sent is counted there (SIDE). An account that owns several is one owner, so any of its subnets stands for it"""
+    """TAO the owners of any subnets sent it while they had one; what this owner's side sent is counted in _from_his_side. An account that owns several is one owner, so any of its subnets stands for it"""
     assert s.x.owners is not None
     win, out = s.windows(w), []
     s.load_tao((), win)
     for t in {t for k, end in win.items() for t in s.into[k] if t.src not in win and (end is None or t.block <= end)}:
-        if (OL.SHARE != OL.SIDE or t.src not in s.side) and (e := next((e for e in s.x.owners.eras if t.src in e.keys and e.covers(t.block) and e not in here), None)):
+        if t.src not in s.side and (e := next((e for e in s.x.owners.eras if t.src in e.keys and e.covers(t.block) and e not in here), None)):
             out.append(Got(e, (t.block, t.event_idx), t.amount / RAO))
     return out
 
@@ -93,8 +91,7 @@ def shared(s: Subnet, wallets: Iterable[str]) -> set[str]:
     """those with a second owner. One that cannot be decided stays what it is: a held one is no member of this set, a new one is not linked"""
     out = set()
     for w in sorted(set(wallets)):
-        if w not in s.second or OL.SHARE == OL.SIDE:                # his side grows with every round
-            s.second[w] = _second(s, w)
+        s.second[w] = _second(s, w)                                 # asked again every time: his side grows with every round
         if s.second[w] is not None and (w not in s.held or not isinstance(s.second[w], str)):
             out.add(w)
     return out
@@ -176,7 +173,12 @@ def _shown(s: Subnet, active: Callable[[Iterable[str]], set[str]]) -> dict[str, 
     new: dict[str, Sign] = {}
     for w in sorted(cand):
         mine = [TESTS[s.held[w]], *tests] if s.held.get(w) in TESTS else tests                 # a sign that is no rule any more: only those of now
-        hit = next((h for t in mine if (h := t(s, w))), None)
+        hits = (h for t in mine if (h := _sign(s, w, t)))
+        hit = min(hits, key=lambda h: h.block, default=None) if w in s.swapped else next(hits, None)              # which swaps carry the link on depends on the block
+        had = s.held.get(w, "")
+        if hit and hit.name != had and w in s.shown and any(why.split(":")[0] == had for why in s.unsettled.get(w, ())) and not (_rests_on(s, w, s.lost | s.payouts) or _paid_by_no_key(s, w)):
+            s.kept[w] = f"kept, not decided: {had}"                                             # no answer is no proof against its own sign: another one doesn't take its place
+            hit = Sign(had, 0, (), "held")
         if hit:
             new[w] = hit
             s.unsettled.pop(w, None)
@@ -187,14 +189,50 @@ def _shown(s: Subnet, active: Callable[[Iterable[str]], set[str]]) -> dict[str, 
     return new
 
 
+def _sign(s: Subnet, w: str, test: Callable[[Subnet, str], Sign | None]) -> Sign | None:
+    """the sign at the first moment it is true for this wallet. Old and new key are one wallet from the swap on and were two before (RULES 10.3.2, Coldkey swap): so what another key did counts
+    here from its swap on, a sign its history made before that counts from the swap, and a sign this key made by itself before is not undone by it"""
+    into = sorted({b for b, _old, new in s.swap_rows if new == w}) if w in s.swapped else []
+    if not into:
+        return test(s, w)
+    try:
+        for a, b in zip([0, *into], [*into, s.hi], strict=True):
+            s.known_to[w] = a
+            if (h := test(s, w)) and h.block <= b:
+                return h._replace(block=max(h.block, a))
+    finally:
+        del s.known_to[w]
+    return None
+
+
+def _complete_first(s: Subnet, found: Mapping[str, Sign]) -> dict[str, Sign]:
+    """a wallet that carries more than one sign is on the owner side from the one that was complete first (RULES 10.3.1), whichever the search met first and whatever its row says: so a new
+    installation and one that runs for months come to the same row. A sign that cannot be read is asked for (s.needs), named (s.kept) and changes nothing"""
+    out, at = dict(found), {w: s.began[w] if x.why == "held" else x.block for w, x in found.items()}
+    for w, now in found.items():
+        if (s.held[w] if now.why == "held" else now.name) not in {*TESTS, "coldkey_swap"}:
+            continue
+        s.unsettled.pop(w, None)
+        shown = [h for t, f in TESTS.items() if (s.x.tests is None or t in s.x.tests) and (h := _sign(s, w, f))]
+        best = min(shown, key=lambda h: h.block, default=now)
+        if best.block < at[w]:
+            out[w], at[w] = best, best.block
+        if signs := {why.split(":")[0] for why in s.unsettled.pop(w, ())} - {out[w].name, s.held.get(w)}:
+            s.kept.setdefault(w, f"stays as it is, not decided: was {', '.join(sorted(signs))} complete before")
+    for x in sorted(s.swaps, key=lambda x: (x.block, x.event_idx)):           # a linked wallet that was swapped to it brings it over at the swap
+        if x.new in out and x.old in at and at[x.old] <= x.block <= at[x.new] and out[x.new].name in {*TESTS, "coldkey_swap"}:
+            out[x.new], at[x.new] = Sign("coldkey_swap", x.block, ((x.block, x.event_idx),), f"swapped from {x.old[:8]}"), x.block
+    return out
+
+
 def _left(s: Subnet, found: Mapping[str, Sign]) -> dict[str, Sign]:
     """held links that stay although no sign is shown now (s.kept: why): it cannot be decided, or something came later. Not one that rests on a wallet whose
     own link has ended"""
     rest = s.held.keys() - found.keys() - s.barred
     rest -= shared(s, rest)
     lost = (s.lost | s.held.keys()) - found.keys() - s.side
-    froms = {x.new: x.old for x in s.swaps}
-    s.kept |= (new := {w: why for w in sorted(rest) if (why := _stays(s, w, lost, froms.get(w) in found))})
+    carried = {x.new for x in s.swaps if x.old in found and (found[x.old].block or s.began.get(x.old, 0)) <= x.block}
+    s.kept |= (new := {w: why for w in sorted(rest) if (why := _stays(s, w, lost, w in carried))})
     s.asked |= {n for n in s.needs if any(n.coldkey in s.windows(w) for w in new)}           # the next round begins a new list
     return {w: Sign(s.held[w], 0, (), "held") for w in new}
 
@@ -261,8 +299,8 @@ def _later_keys(s: Subnet, signs: Mapping[str, Sign]) -> dict[str, Sign]:
     at = {(x.block, x.new): x for x in s.swaps}
     out = {}
     for w, sign in signs.items():
-        for k, block in RULES.swap_final_key(s.swap_rows, w, min((b for b, _ in sign.evidence), default=0))[1] if w in s.swapped else ():
-            if k not in s.keys and k not in s.barred and k not in s.routers:
+        for k, block in RULES.swap_final_key(s.swap_rows, w, sign.block or s.began.get(w, 0))[1] if w in s.swapped else ():
+            if k != w and k not in s.keys and k not in s.barred and k not in s.routers and (k not in out or block < out[k].block):      # swapped away and back: under its own sign; to the same key again: from the first time
                 out[k] = Sign("coldkey_swap", block, ((block, at[(block, k)].event_idx),), f"swapped from {w[:8]}")
     return out
 
@@ -357,6 +395,7 @@ def detect_deep(sid: SubnetId, hi: int, members: Sequence[Member], swaps: Sequen
     s = Subnet(sid, hi, keys, (), [x for x in swaps or () if x.block <= hi], miner_reads, moves, tao_transfers, inputs)
     s.was_router = {m.coldkey: m for m in open_rows if m.cls is Cls.ROUTER and m.coldkey not in keys}
     s.held = {m.coldkey: m.sign for m in open_rows if m.cls in (Cls.CONTROLLED, Cls.ROUTER) and m.coldkey not in keys}
+    s.began = {m.coldkey: m.from_block for m in open_rows if m.cls in (Cls.CONTROLLED, Cls.ROUTER)}
     routers = routers_of(s)
     mine = [m for m in members if m.sid == sid]
     contracts = contracts_of(s, routers.keys(), mine)
@@ -383,14 +422,14 @@ def detect_deep(sid: SubnetId, hi: int, members: Sequence[Member], swaps: Sequen
         out.not_evaluated |= {f"sign:{n}": "not looked for on new wallets" for n in TESTS if n not in inputs.tests}
     if swaps is None:
         out.not_evaluated["coldkey_swaps"] = "swaps of linked wallets not followed"
-    found = controlled(s, _active(s))
+    found = _complete_first(s, controlled(s, _active(s)))
     # a row from before the rule is replaced by one that names its transactions; one whose sign fell while another one holds the wallet, and one that names a payout, too
-    other = {ck for ck, m in held.items() if ck in found and found[ck].why != "held" and (ck not in s.shown or found[ck].name != m.sign or _rests_on(s, ck, s.payouts))}
+    other = {ck for ck, m in held.items() if ck in found and found[ck].why != "held" and (ck not in s.shown or found[ck].name != m.sign or found[ck].block < m.from_block or ck in s.swapped and found[ck].block > m.from_block or _rests_on(s, ck, s.payouts))}
     gone = sorted(held.keys() - found.keys())
     out.ended = {ck: _why_ended(s, ck, set(gone) | s.lost) for ck in gone}
     out.not_evaluated |= {f"wallet:{ck}": f"second owner not decided: {why}" for ck, why in sorted(s.second.items()) if isinstance(why, str)}
     out.not_evaluated |= {f"wallet:{ck}": why for ck, why in sorted(s.kept.items())}
-    out.closed = [replace(held[ck], to_block=hi) for ck in sorted({*gone, *other})]
+    out.closed = [_ended(held[ck], hi) for ck in sorted({*gone, *other})]
     out.new = [Member(sid, ck, Cls.CONTROLLED, max(sid.reg_block, sg.block), None, sg.name, sg.evidence, MADE) for ck, sg in sorted(found.items())
                if ck not in held or ck in other]
     out.new = [m for m in out.new if m.coldkey in other or m.coldkey not in {x.coldkey for x in open_rows if x.cls in (Cls.CONTROLLED, Cls.OWNER_KEY)}]
@@ -405,7 +444,7 @@ def detect_deep(sid: SubnetId, hi: int, members: Sequence[Member], swaps: Sequen
             out.not_evaluated[f"wallet:{ck}"] = "not decided: " + ", ".join(sorted(signs))
             if ck not in waits and s.life.of(ck):              # it has alpha here: as a controlled wallet it would count
                 out.new.append(Member(sid, ck, Cls.PENDING, hi, None, UNDECIDED, (), source))
-    out.closed += [replace(m, to_block=hi) for ck, m in sorted(waits.items()) if ck in found or not s.unsettled.get(ck)]
+    out.closed += [_ended(m, hi) for ck, m in sorted(waits.items()) if ck in found or not s.unsettled.get(ck)]
     if undecided := {ck for cks in status.open.values() for ck in cks}:
         out.not_evaluated |= {f"wallet:{c}": "a payout contract or not: not decided" for c in status.open}
         near = {k for ck in undecided for k in s.windows(ck)}
@@ -427,7 +466,7 @@ def _router_rows(s: Subnet, open_rows: Sequence[Member], routers: Mapping[str, S
     for cls in (Cls.ROUTER, Cls.CONTROLLED):
         have = {m.coldkey: m for m in open_rows if m.cls is cls and (cls is Cls.ROUTER or m.coldkey in routers)}
         stays = {w for w, sg in routers.items() if w in have and (sg.why == "held" or (have[w].sign, bool(have[w].evidence)) == (sg.name, True))}
-        out.closed += [replace(have[w], to_block=s.hi) for w in sorted(have.keys() - stays)]
+        out.closed += [_ended(have[w], s.hi) for w in sorted(have.keys() - stays)]
         out.new += [Member(s.sid, w, cls, max(s.sid.reg_block, sg.block), None, sg.name, sg.evidence, MADE) for w, sg in sorted(routers.items()) if w not in stays and sg.why != "held"]
 
 
@@ -438,7 +477,7 @@ def _contract_rows(s: Subnet, open_rows: Sequence[Member], contracts: Mapping[st
         sign = PAYOUT if ten else CONTRACT
         if any(m.sign == sign and m.evidence for m in have):
             continue
-        out.closed += [replace(m, to_block=s.hi) for m in have]
+        out.closed += [_ended(m, s.hi) for m in have]
         out.new.append(Member(s.sid, c, Cls.CONTROLLED, max(s.sid.reg_block, first[0]), None, sign, (first, ten) if ten else (first,), MADE))
 
 

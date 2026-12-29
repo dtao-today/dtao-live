@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from dtao_live.lock_walk import WAGE, state_at, walk
+from dtao_live.lock_walk import state_at, walk
 from dtao_live.model import RAO, Act, LockLife
 from dtao_live.score import RULES
 
@@ -25,7 +25,7 @@ def life(*acts, last=None, loose=()):
 
 
 def go(*acts, side=(K, K2), last=None, loose=(), start=START):
-    r = walk(life(*acts, last=last, loose=loose), side, start, END, lambda e: WAGE if e.miner and e.who in side else "")
+    r = walk(life(*acts, last=last, loose=loose), side, start, END, lambda e: bool(e.miner) and e.who in side)
     return {k: round(v / RAO, 3) for k, v in r.new.items() if abs(v) > 1}, round(r.release / RAO, 3), r
 
 
@@ -65,7 +65,7 @@ def test_a_strangers_lock_is_never_new_and_its_release_counts_only_at_the_side()
 
 def test_the_moved_part_leaves_first_the_oldest_arrival_first():
     r = go(OLD, (-20, "add", P, 400), (3, "move", K, 300, P), (4, "end", P, 350))
-    assert r[1] == 300.0 and r[2].own[P] == 50 * RAO
+    assert r[1] == 300.0 and r[2].end[P] == {P: 350 * RAO}, "the other 50 were its own: they count for nobody"
     new, released, _r = go(OLD, (1, "add", K2, 100), (3, "move", K, 300, P), (4, "move", K2, 100, P), (5, "end", P, 350))
     assert released == 300.0 and new == {K2: 50.0}
     r = go(OLD, (3, "move", S, 0, K), (-1, "add", S, 200), (2, "move", S, 200, K), (4, "move", K, 200, P))
@@ -74,16 +74,23 @@ def test_the_moved_part_leaves_first_the_oldest_arrival_first():
 
 def test_a_payout_comes_off_the_new_locks_and_its_release_counts_for_nobody():
     new, released, r = go((1, "add", K, 300), (2, "wage", K, 100, P), (3, "end", P, 100))
-    assert (new, released) == ({K: 200.0}, 0.0) and not r.quiet and not r.ever.get(P) and not r.own.get(P)
+    assert (new, released) == ({K: 200.0}, 0.0) and not r.quiet and not r.ever
     assert go((-40, "add", K, 300), (-35, "wage", K, 100, P), (3, "end", P, 100))[:2] == ({}, 0.0), "the same when the window begins after the payout"
     assert go((-40, "add", K, 300), (2, "wage", K, 100, P))[:2] == ({K: -100.0}, 0.0), "an old lock comes off too, as every payout did before"
 
 
-def test_a_payout_that_comes_back_is_undone():
+def test_a_payout_that_comes_back_is_not_undone_the_lock_is_one_made_by_others():
+    """RULES 10.14, 6 and 4: no new lock again, and at the owner side it leaves first and its release counts, like any lock that came from outside"""
     new, released, r = go((1, "add", K, 300), (2, "wage", K, 100, P), (3, "move", P, 100, Q), (4, "move", Q, 100, K))
-    assert (new, released, r.undone) == ({K: 300.0}, 0.0, {WAGE: 100 * RAO}), "in its window: the new lock is back, and so is the payroll"
-    new, released, r = go((-40, "add", K, 300), (-35, "wage", K, 100, P), (3, "move", P, 100, K), (4, "end", K, 300))
-    assert (new, released, r.undone) == ({}, 300.0, {}), "a payout before the window: an old lock again"
+    assert (new, released, r.payouts) == ({K: 200.0}, 0.0, 100 * RAO)
+    assert go((1, "add", K, 300), (2, "wage", K, 100, P), (3, "move", P, 100, K), (4, "end", K, 100))[:2] == ({K: 200.0}, 100.0)
+    assert go((-40, "add", K, 300), (-35, "wage", K, 100, P), (3, "move", P, 100, K), (4, "end", K, 300))[:2] == ({}, 300.0), "a payout before the window"
+
+
+def test_what_lies_in_a_contract_is_paid_at_its_tenth_payout():
+    new, released, r = go((1, "add", K, 300), (2, "move", K, 100, K2), (3, "paid", K2, 0), (4, "add", K2, 20), (5, "end", K2, 60))
+    assert (new, released, r.payouts) == ({K: 200.0, K2: 20.0}, 0.0, 100 * RAO)
+    assert go((1, "add", S, 100), (2, "move", S, 100, K2), (3, "paid", K2, 0), (4, "end", K2, 100))[:2] == ({}, 100.0), "a lock others made is no pay of the owner side"
 
 
 def test_unlocked_and_locked_again_is_no_new_lock():
@@ -116,10 +123,16 @@ def test_the_part_of_a_window_does_not_depend_on_who_is_linked():
     assert go(*acts, side=(K,))[1] == go(*acts, side=(K, P))[1] == go(*acts, side=(K, P, S))[1] == 100.0
 
 
-def test_the_makers_class_of_today_decides():
+def test_a_lock_counts_when_its_maker_is_owner_side_now_or_was_when_he_made_it():
     acts = ((1, "add", S, 100), (2, "move", S, 100, P), OLD, (-35, "move", K, 1000, S))
     assert go(*acts, side=(K,))[:2] == ({}, 0.0) and go(*acts, side=(K, S))[:2] == ({S: 100.0}, 0.0), "linked after it locked: its lock counts, for the whole window"
-    assert go(*acts, side=(K2,))[:2] == ({}, 0.0) and go(*acts, side=(K2,))[2].quiet, "a former owner's lock is nobody's of the new owner side"
+    assert go(*acts, side=(K2,))[:2] == ({}, 0.0) and go(*acts, side=(K2,))[2].quiet, "K is in no set at any block"
+
+    def owner(who: str, block: int) -> bool:                                 # K sold the subnet to K2 without a coldkey swap, 30 days before the window
+        return who == (K if block < START - 30 * DAY else K2)
+    new, released, r = go(*acts, (3, "end", S, 100), (4, "add", K, 50), (5, "add", K2, 70), side=owner)
+    assert released == 100.0 and not r.quiet, "a former owner's lock is followed: what it releases counts, wherever it lies"
+    assert new == {K2: 70.0}, "what he locks later is his own"
 
 
 def test_quiet_only_when_nothing_of_the_side_was_ever_elsewhere():
@@ -138,6 +151,8 @@ def test_the_cases_of_the_reviews():
         acts = LockLife(tuple(Act(*a) for a in c["acts"]))
         for e in c["expected"]:
             side = set(e["side"])
-            r = walk(acts, side, c["window_start"], c["block"], lambda a, side=side: WAGE if a.miner and a.who in side else "")
+            r = walk(acts, side, c["window_start"], c["block"], lambda a, side=side: bool(a.miner) and a.who in side)
+            if e["undone"]:                                                  # these cases are from the rule before: a payout that came back was undone
+                continue
             assert {k: v for k, v in r.new.items() if abs(v) > RAO} == pytest.approx({k: v for k, v in e["new_locks"].items() if abs(v) > RAO}, rel=1e-6), c["name"]
-            assert (r.release, r.undone.get(WAGE, 0.0)) == pytest.approx((e["release"], e["undone"]), rel=1e-6, abs=RAO), c["name"]
+            assert r.release == pytest.approx(e["release"], rel=1e-6, abs=RAO), c["name"]

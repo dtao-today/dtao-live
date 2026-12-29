@@ -88,11 +88,11 @@ class PoolGrid:
         """the pools at the window starts of a score block (reads.State)"""
         opening = {(n, b) for per in st.starts.values() for n, b in per.items() if b is not None and b == st.subnets[n].activation}
         got, why = self.at(((st.subnets[n].sid, b) for per in st.starts.values() for n, b in per.items() if b is not None), opening)
-        idle = [(s.sid, st.block - d * 7200) for s in st.subnets.values() if s.activation is None for d in st.starts if s.sid.reg_block <= st.block - d * 7200]
-        prices = self.idle(idle)
+        idle = {(s.sid.netuid, d): max(st.block - d * 7200, s.sid.reg_block) for s in st.subnets.values() if s.activation is None for d in st.starts}
+        prices = self.idle((st.subnets[n].sid, b) for (n, _d), b in idle.items())
         for d, per in st.starts.items():
             st.pool_starts[d] = {n: None if b is None else got.get((n, b)) for n, b in per.items()}
-            st.idle_starts[d] = {n: p for (n, b), p in prices.items() if b == st.block - d * 7200}
+            st.idle_starts[d] = {n: prices[n, b] for (n, x), b in idle.items() if x == d and (n, b) in prices}
             for n, b in per.items():
                 if b is None or (n, b) not in got:
                     st.missing[f"pool_start_{d}:{n}"] = "trading never started" if b is None else why[n, b]

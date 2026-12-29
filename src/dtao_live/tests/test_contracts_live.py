@@ -10,7 +10,6 @@ import xxhash
 from dtao_live import contract_values as CV
 from dtao_live import cycle as CY
 from dtao_live.contracts import CONTRACT, PAYOUT
-from dtao_live.cycle import Cycle
 from dtao_live.detect import RULES, Swap, is_open
 from dtao_live.model import RAO, Cls, Member, SubnetId, View
 from dtao_live.owner_links import Era
@@ -120,7 +119,7 @@ def test_the_first_pass_makes_the_old_contract_a_payout_contract_and_the_second_
     assert w.source.points.contracts() == {BLACK} and w.source.points.uploaders() == {BLACK: TR.ck(42)}
     before = [r for r in w.source.points.members(SN1)]
     asked = w.contracts.asked
-    w.svc.cycle = Cycle(w.source, w.nodes, w.states, w.settings)
+    w.svc.cycle = w.cycle()
     w.svc.__post_init__()
     assert w.step() and w.source.points.members(SN1) == before and w.contracts.asked == asked
 
@@ -136,14 +135,16 @@ def test_who_uploaded_the_code_is_shown_and_decides_nothing(w, monkeypatch, src,
     assert got == ({BLACK: {"by": TR.ck(42), "from": TR.ck(1001), "block": w.chain.head - 9}} if shown else {}) and rows(w)[0][1] == PAYOUT
 
 
-def test_what_the_owner_put_in_is_a_sale_at_the_chains_value(w, monkeypatch):
+def test_what_the_owner_put_in_is_no_sale_yet_and_followed(w, monkeypatch):
+    """rules 7.4: until 7.2 the entry counted as sold; now the alpha counts when somebody sells it"""
     start_new(w, monkeypatch, n1=[R])
     w.step(deep=True)
     b = w.source.bundle(SN1, w.chain.head)
-    assert b.transfer_tao == {(w.at + 46, 2): 5}                                                     # `pay` writes 5 rao as the value
+    assert b.transfer_tao[w.at + 46, 2] == 5 and "ledger" not in b.missing                              # `pay` writes 5 rao as the value
     for view in (View.L30, View.K30):
         flow = next(r for r in w.svc.outcome.results if r.sid == SN1 and r.view is view).flow
-        assert flow.parts["tao_own_sold"] == pytest.approx(-5 / RAO) and next(x for x in flow.rows if x["coldkey"] == TR.ck(1001))["contract_alpha"] == 100
+        assert flow.value == 0 and flow.parts["tao_own_sold"] == flow.parts["tao_sold_by_others"] == 0
+        assert b.ledgers[view is View.L30].totals.held >= 100 * RAO
 
 
 def test_a_contract_that_is_gone_from_the_chain_stays_and_without_an_answer_nothing_changes(w, monkeypatch, caplog):
@@ -201,6 +202,9 @@ def test_from_which_block_an_owner_key_was_one_after_its_swaps(w):
     hi, s = at + 11, Subnet(SN1, TR.ck(1001), TR.ck(2003), REG, TR.ck(41))
     own = [Era(1, REG, REG, None, frozenset({TR.ck(1001)}))]
     assert src.key_spans(s, (), hi, own) == src.key_spans(replace(s, owner_hotkey=TR.ck(2002)), (), at + 4, own) == {TR.ck(41): [(at + 2, None)]}
+    assert src.owner_hotkeys(s, hi) == {TR.ck(2009): [(at + 1, at + 2)], TR.ck(2001): [(at + 2, at + 4)], TR.ck(2002): [(at + 4, at + 5)], TR.ck(2003): [(at + 5, None)]}
+    never = replace(s, sid=replace(SN1, reg_block=at + 3))
+    assert src.owner_hotkeys(never, hi) == {TR.ck(2001): [(at + 3, at + 4)], TR.ck(2002): [(at + 4, at + 5)], TR.ck(2003): [(at + 5, None)]}, "never named: back through its names"
     assert src.key_spans(replace(s, owner_hotkey=TR.ck(2004)), (), hi, own)[TR.ck(41)] == [(at + 2, at + 2)], "that swap was on another subnet: nothing says how this one became the owner hotkey"
     got = src.key_spans(replace(s, hotkey_coldkey=TR.ck(42)), [Swap(at + 8, 1, TR.ck(41), TR.ck(42))], hi, own)
     assert got == {TR.ck(41): [(at + 2, None)], TR.ck(42): [(at + 8, None)]}, "the key it had when it was named, and the one it has now"

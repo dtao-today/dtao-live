@@ -57,7 +57,7 @@ def twice(r: PinnedReader, keys: list[str]) -> dict[str, bytes | None]:
     """an absent or empty value counts only when a second connection says the same"""
     got = r.storage(keys)
     if empty := [k for k, v in got.items() if not (v or b"").strip(b"\0")]:
-        again = PinnedReader(r.link.second(), r.pin).storage(empty)
+        again = PinnedReader(r.link.second(), r.pin).storage(empty, again=True)
         if again != {k: got[k] for k in empty}:
             raise ReadError("two reads of one key differ")
     return got

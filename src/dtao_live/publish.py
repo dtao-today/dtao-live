@@ -62,7 +62,7 @@ def by_subnet(results: Iterable[Result]) -> dict[SubnetId, dict[View, Result]]:
 
 def live_doc(reads: Mapping[str, Any], results: Iterable[Result], at: datetime, *, scores: bool, withheld: Mapping[SubnetId, str],
              idle: Mapping[int, int] | None = None, first: Mapping[str, Any] | None = None, auto_lock: Mapping[int, bool | None] | None = None,
-             cut_setting: Mapping[int, float] | None = None) -> dict[str, Any]:
+             cut_setting: Mapping[int, float] | None = None, leave_out: Collection[int] = ()) -> dict[str, Any]:
     """live.json through pages/live.py, the function the built page is checked against. reads: reads.to_json of the score block. withheld: subnets whose
     scores must not be shown now. A subnet without a result is in the file as well, every score "pending". idle: rao per alpha at the block of the subnets that do
     not trade yet, first: their prices at the window starts (first_prices.py). auto_lock, cut_setting: is new owner cut locked by itself, and the owner's share of new alpha."""
@@ -71,6 +71,8 @@ def live_doc(reads: Mapping[str, Any], results: Iterable[Result], at: datetime, 
     have = {sid.netuid: views for sid, views in by_subnet(results).items()}
     block, full = int(reads["block"]), {}
     for n, s in reads["subnets"].items():
+        if int(n) in leave_out:
+            continue
         views = have.get(int(n), {})
         if set(views) != set(View):
             views = null_results(SubnetId(int(n), int(s["sid"]["reg_block"])), block, "not scored at this block") | views
@@ -126,6 +128,8 @@ def _check(c: CheckValue, hide: Collection[str]) -> dict[str, Any]:
 
 def detail_doc(block: int, at: datetime, sid: SubnetId, views: Mapping[View, Result], hide: Collection[str] = (), multisig: Collection[str] = ()) -> dict[str, Any]:
     """views = {}: the subnet's scores are withheld, the old file must not stay. multisig: every known multisig account, those of the rows are named"""
+    from .pages.older_rule import of_result
+    views = {v: of_result(r) for v, r in views.items()}                       # a held score of the rules before 7.4 has other names for its groups and lines
     shown = {x["coldkey"] for r in views.values() for k in CHECKS for x in getattr(r, k).rows if x.get("coldkey")} - set(hide)
     return {"schema": SCHEMA, "block": block, "time": at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), "netuid": sid.netuid, "reg": sid.reg_block,
             "multisig": sorted(shown & set(multisig)), "views": {v.value: {"grade": r.grade, "why": public_reason(r.why_unrated), **{k: _check(getattr(r, k), hide) for k in CHECKS}} for v, r in sorted(views.items())}}
@@ -348,6 +352,14 @@ class Publisher:
                 self.history.log_publish(f"{top}/pack-{name.partition('-')[2] or 'lines.json'}", hashlib.sha256(bodies[path]).hexdigest(), len(bodies[path]), block, self.sink.mode)
         return out
 
+    def put_named(self, bodies: Mapping[str, bytes], log_as: str, block: int) -> dict[str, str | None]:
+        """files whose name is their content (trail_files.py), counted for the month under one name"""
+        out = self._put(bodies, PACK_AGE_S)
+        for path, why in out.items():
+            if why is None:
+                self.history.log_publish(log_as, hashlib.sha256(bodies[path]).hexdigest(), len(bodies[path]), block, self.sink.mode)
+        return out
+
     def pointers(self) -> dict[int, Pointer]:
         """netuid -> what is online; after a start from the log, with the block of the upload"""
         if self._files is None:
@@ -417,7 +429,7 @@ class Publisher:
 
     def off(self) -> list[str]:
         """the page goes back to its built-in numbers: every file we ever put there is overwritten"""
-        paths = [LIVE, *sorted(p for p in self.history.last_published(self.sink.mode) if p != LIVE and "/pack-" not in p)]
+        paths = [LIVE, *sorted(p for p in self.history.last_published(self.sink.mode) if p != LIVE and "/pack-" not in p and not p.startswith("trail/"))]
         body = encode(OFF)
         failed = self._put(dict.fromkeys(paths, body))
         for path in paths:

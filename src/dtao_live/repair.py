@@ -1,4 +1,4 @@
-"""One self-repair attempt of one subnet (states.py says when). The next score block is the test: only passed checks release the subnet.
+"""One self-repair attempt of one subnet (states.py says when), a few seconds in every pass. The next score block is the test: only passed checks release the subnet.
 
 attempt 1   forget what is kept in memory and rebuild from the stored events and a new chain read; damaged stored blocks are fetched again at once
 attempt 2   the whole suspicious block range again from two nodes (or one that fits the stored hash and event count), replaced when the stored rows differ
@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass, field
 
 from .redact import clean
 from .follower import Decoder, library_decoder, repair_range
@@ -17,7 +17,7 @@ from .reads import ReadError
 from .states import States, Status
 
 log = logging.getLogger("dtao.repair")
-STEP = 500                            # blocks per call: each is one transaction and one line in `repair`
+STEP = 20                             # blocks per call: each is one transaction and one line in `repair`, and up to about 6 s
 MOST = 14_400                         # blocks of one attempt at most (two reads of about 2 calls each per block)
 
 
@@ -30,32 +30,56 @@ def suspicious(s: Status, cursor: int) -> tuple[int, int]:
     return max(1, lo, hi - MOST + 1), hi
 
 
-def attempt(states: States, source: PgSource, nodes: Nodes, s: Status, *, decode: Decoder = library_decoder,
-            stop: Callable[[], bool] = lambda: False, fetch: Callable[..., str] = repair_range) -> str:
-    """does the work and records it; returns what was done"""
+@dataclass
+class Repair:
+    """one attempt under way. In memory only: after a restart it begins again"""
+    status: Status
+    lo: int
+    hi: int
+    at: int                               # the next block
+    done: dict[str, int] = field(default_factory=dict)
+
+
+def begin(source: PgSource, s: Status) -> Repair | None:
+    """what this attempt has to read again; None = nothing"""
     cursor = source.store.cursor()
     assert cursor is not None
     lo, hi = suspicious(s, cursor[0])
-    try:
-        if s.attempts == 0:
-            bad = source.store.damaged(lo, hi)
-            note = "rebuilt from the stored events" if not bad else _again(source, nodes, min(bad), max(bad), s, decode, stop, fetch)
-        else:
-            note = _again(source, nodes, lo, hi, s, decode, stop, fetch)
-    except ReadError as e:
-        note = f"no second source: {clean(str(e))[:200]}"
-    source.forget()
-    states.attempted(s.sid, note)
-    log.info("SN%s attempt %s: %s", s.sid.netuid, s.attempts + 1, note)
+    if s.attempts == 0:
+        if not (bad := source.store.damaged(lo, hi)):
+            return None
+        lo, hi = min(bad), max(bad)
+    return Repair(s, lo, hi, lo)
+
+
+def go_on(x: Repair, source: PgSource, nodes: Nodes, until: Callable[[], bool], *, decode: Decoder = library_decoder, fetch: Callable[..., str] = repair_range) -> str | None:
+    """some more blocks, until `until` says that others are waiting; the note of the attempt when it is over"""
+    s = x.status
+    while x.at <= x.hi:
+        b = min(x.hi, x.at + STEP - 1)
+        try:
+            what = fetch(source.store, nodes, x.at, b, f"SN{s.sid.netuid} {s.trigger}: {s.reason}"[:300], netuid=s.sid.netuid, decode=decode)
+        except ReadError as e:
+            return f"no second source: {clean(str(e))[:200]}"
+        x.done[what] = x.done.get(what, 0) + b - x.at + 1
+        x.at = b + 1
+        if what == "replaced":
+            source.forget()
+        if x.at <= x.hi and until():
+            return None
+    return f"blocks {x.lo} to {x.hi} read again and compared: " + ", ".join(f"{n} {what}" for what, n in x.done.items())
+
+
+def attempt(states: States, source: PgSource, nodes: Nodes, s: Status, *, decode: Decoder = library_decoder,
+            stop: Callable[[], bool] = lambda: False, fetch: Callable[..., str] = repair_range) -> str:
+    """a whole attempt in one go: the command line, where nothing else waits"""
+    x = begin(source, s)
+    note = "rebuilt from the stored events" if x is None else go_on(x, source, nodes, stop, decode=decode, fetch=fetch) or "stopped"
+    end(states, source, s, note)
     return note
 
 
-def _again(source: PgSource, nodes: Nodes, lo: int, hi: int, s: Status, decode: Decoder, stop: Callable[[], bool], fetch: Callable[..., Any]) -> str:
-    done: dict[str, int] = {}
-    for a in range(lo, hi + 1, STEP):
-        if stop():
-            break
-        b = min(hi, a + STEP - 1)
-        what = fetch(source.store, nodes, a, b, f"SN{s.sid.netuid} {s.trigger}: {s.reason}"[:300], netuid=s.sid.netuid, decode=decode)
-        done[what] = done.get(what, 0) + b - a + 1
-    return f"blocks {lo} to {hi} read again and compared: " + (", ".join(f"{n} {what}" for what, n in done.items()) or "stopped")
+def end(states: States, source: PgSource, s: Status, note: str) -> None:
+    source.forget()
+    states.attempted(s.sid, note)
+    log.info("SN%s attempt %s: %s", s.sid.netuid, s.attempts + 1, note)

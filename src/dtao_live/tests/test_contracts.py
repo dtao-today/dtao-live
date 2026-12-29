@@ -14,9 +14,10 @@ from dtao_live.contracts import CONTRACT, PAYOUT
 from dtao_live.cut import core_flow
 from dtao_live.detect import Swap, apply, detect_live, is_open
 from dtao_live.detect_signs import LATER, detect_deep
-from dtao_live.model import RAO, CheckValue, Cls, Kind, Member, Move, View
+from dtao_live.events import address
+from dtao_live.model import RAO, CheckValue, Cls, Kind, LockPoint, Member, Move, View
 from dtao_live.owner_links import Owners, Seen
-from dtao_live.score import flow_check, large_holders, rug_check, score, sets_of
+from dtao_live.score import flow_check, large_holders, rug_check, sets_of
 from dtao_live import payout_status as PS
 from dtao_live.payout_status import Judged, Status
 from dtao_live.tests import test_cut as TC
@@ -368,10 +369,10 @@ def life(n, merge):
 
 
 def test_17_random_lives_give_the_host_and_a_new_installation_the_same():
-    """a wallet that swaps its key to one with a life of its own can lose a sign that was made; the host keeps such a link (10.22), so with these only the contracts are compared"""
+    """also when a wallet swaps its key to one with a life of its own"""
     kinds, changes = Counter(), 0
     for n in range(400):
-        r, c, swaps, big_ = life(n, merge := bool(n % 2))
+        r, c, swaps, big_ = life(n, bool(n % 2))
 
         def run(rows, hi, known=None, c=c, swaps=swaps, big_=big_):
             done = tuple(x for x in swaps if x.block <= hi)
@@ -389,7 +390,7 @@ def test_17_random_lives_give_the_host_and_a_new_installation_the_same():
         new = seed()
         for _ in range(4):
             new = apply(new, run(new, end, known))
-        assert contracts(rows) == contracts(new) and (merge or classes(rows) == classes(new)), n
+        assert contracts(rows) == contracts(new) and classes(rows) == classes(new), n
         kinds.update(m.sign for m in rows if is_open(m))
     assert kinds[PAYOUT] > 150 and kinds[CONTRACT] > 150 and kinds["coldkey_swap"] > 15 and kinds["payout_router"] > 850 and changes == kinds[PAYOUT], kinds
 
@@ -465,26 +466,28 @@ def mv(block, src, dst, alpha, idx=0):
 OURS = {"own", "ctrl", "key2", "r"}
 
 
-def test_5_6_7_and_14_what_comes_back_undoes_the_wallets_own_the_latest_first_and_then_the_routers():
+def test_5_6_7_and_14_the_days_take_what_comes_back_off_the_router_up_to_what_it_put_in():
+    """100 from the router and 60 of the owner side: cut.py sets it right at the score"""
     ms = [mv(1, "r", "con", 100), mv(2, "own", "con", 30), mv(3, "ctrl", "con", 20), mv(4, "own", "con", 10), mv(5, "stranger", "con", 500), mv(6, "con", "own", 15), mv(7, "con", "own", 45),
           mv(8, "con", "key2", 10), mv(9, "con", "own", 500)]
-    f = CT.flows(ms, OURS, {"r"})
-    assert [(p.move.block, p.left) for p in f.puts] == [(2, 0), (3, 20), (4, 0)], "what one wallet gets undoes nothing of another"
-    assert [(x.move.block, x.put.block, x.before, x.alpha) for x in f.undone] == [(6, 4, 0, 10), (6, 2, 0, 5), (7, 2, 5, 25)]
-    assert [(x.move.block, x.router, x.alpha) for x in f.back] == [(7, "r", 20), (8, "r", 10), (9, "r", 70)], "never more than the router put in"
-    assert [x.value(1000) for x in f.undone if x.put.block == 2] == [166, 834], "the parts of one deposit add up to it"
-    swapped = CT.flows([ms[1], ms[7]], OURS, {"r"}, (), CT.final_keys([(3, "own", "key2")]))
-    assert swapped.puts[0].left == 20 and not swapped.back, "the later key of the wallet that put it in"
-    old = CT.flows([mv(1, "before", "con", 30), mv(4, "con", "before", 10)], OURS, {"r"}, (), CT.final_keys([(3, "before", "own")]))
-    assert old.puts[0].left == 20, "and an earlier one"
+
+    def back(moves):
+        return [(x.move.block, x.router, x.alpha) for x in CT.returns(moves, OURS, {"r"})]
+    assert back(ms) == [(6, "r", 15), (7, "r", 45), (8, "r", 10), (9, "r", 30)], "never more than the router put in"
+    assert back([*ms[1:5], ms[6]]) == [], "no router put anything in"
+
+
+def test_a_routers_own_payout_comes_back_first_also_under_its_new_key():
+    ms = [mv(1, "r", "con", 100), mv(2, "s", "con", 40), mv(5, "con", "s", 50), mv(6, "con", "r2", 10)]
+    got = CT.returns(ms, {"r", "r2", "s"}, {"r", "r2", "s"}, (), CT.final_keys([(3, "r", "r2")]))
+    assert [(x.move.block, x.router, x.alpha) for x in got] == [(5, "s", 40), (5, "r", 10), (6, "r", 10)]
 
 
 def test_15_between_two_payout_contracts_nothing_counts():
     ms = [mv(1, "r", "con", 100), mv(2, "c2", "con", 30), mv(3, "con", "c2", 60)]
-    f = CT.flows(ms, OURS | {"con", "c2"}, {"r"}, {"con", "c2"})
-    assert not f.puts and not f.undone and not f.back
-    f = CT.flows(ms, OURS | {"con", "c2"}, {"r"}, {"con"})
-    assert f.puts[0].move.peer == "c2" and f.undone[0].alpha == 30 and f.back[0].alpha == 30, "one that is an ordinary wallet still: like any other"
+    assert not CT.returns(ms, OURS | {"con", "c2"}, {"r"}, {"con", "c2"})
+    got = CT.returns(ms, OURS | {"con", "c2"}, {"r"}, {"con"})
+    assert [(x.router, x.alpha) for x in got] == [("r", 60)], "one that is an ordinary wallet of the owner side still: like any other"
 
 
 def test_a_key_that_was_swapped_again_and_back():
@@ -535,9 +538,11 @@ def test_the_kept_wallet_list_of_the_hour_names_a_payout_contract_and_nothing_wh
 
 def test_5_to_7_what_comes_back_comes_off_the_payouts_of_its_day_and_can_make_them_negative():
     p, _w = a_day([*FLOW, *both(FROM + 9, CON, OWN, 12)])
-    assert p.parts["router_paid"] == 37 * RAO and p.parts["router_paid_tao"] == pytest.approx(3.7 * RAO)       # 9 undo the owner's own, 3 come off
+    assert p.parts["router_paid"] == 28 * RAO and p.parts["router_paid_tao"] == pytest.approx(2.8 * RAO)
+    p, _w = a_day([*FLOW[:4], *both(FROM + 9, CON, OWN, 12)])
+    assert p.parts["router_paid"] == 28 * RAO, "nothing paid out yet, so 9 of the 12 can be the owner's own: the day does not know that, the score has the returns by itself (test_cut.py)"
     p, _w = a_day([*both(FROM - 50, ROUTER, CON, 40), *both(FROM + 9, CON, OWN, 100)])
-    assert p.parts["router_paid"] == -40 * RAO and p.parts["router_paid_tao"] == pytest.approx(-4 * RAO)
+    assert p.parts["router_paid"] == -40 * RAO and p.parts["router_paid_tao"] == pytest.approx(-4 * RAO), "never more than the router put in"
     days = [TC.day(TC.B0, TC.B1, router_paid={TC.ROUTER: 100 * RAO}), TC.day(TC.B1, TC.B2, router_paid={TC.ROUTER: -300 * RAO})]
     r = TC.cut(TC.bundle(*days, members=((TC.ROUTER, Cls.ROUTER),)))
     assert r.parts["router_paid"] == -200 and r.parts["net_kept"] == pytest.approx(TC.OWNER_SLOT + 200), "what came back is his again"
@@ -561,61 +566,72 @@ def test_2_a_day_from_before_the_tenth_wallet_is_made_again_once_and_is_then_the
 
 
 # ---------------------------------------------------------------- the score
+# KEY = owner, CTRL = controlled, PAID = the payment router, HOP = its contract, BACK = a new wallet the contract pays, BIG = a stranger
+TENTH = TS.B - 910, 5                                          # the contract has paid its 10th wallet
+LAST, A_KEY = (address("0x" + c * 64) for c in "78")
+
+
 def members(sign=PAYOUT):
     return [TS.key(), Member(TS.SID, TS.CTRL, Cls.CONTROLLED, 0), Member(TS.SID, TS.PAID, Cls.ROUTER, 0), Member(TS.SID, TS.PAID, Cls.CONTROLLED, 0),
-            Member(TS.SID, TS.HOP, Cls.CONTROLLED, 0, sign=sign, evidence=((TS.B - 900, 0), (TS.B - 800, 0)))]
+            Member(TS.SID, TS.HOP, Cls.CONTROLLED, 0, sign=sign, evidence=((TS.B - 950, 0), TENTH))]
 
 
-def scored(moves, sign=PAYOUT, worth=0.1, wallets=(), **kw):
+def scored(moves, sign=PAYOUT, wallets=(), **kw):
     ms = members(sign)
-    return TS.bundle(ms, [*(TS.wallet(m.coldkey, 0) for m in ms if m.coldkey not in {w.coldkey for w in wallets}), *wallets], moves,
-                     transfer_tao={(m.block, m.event_idx): round(m.alpha * worth) for m in moves if m.kind is Kind.XFER_IN and m.peer in (TS.KEY, TS.CTRL)}, **kw)
+    return TS.followed(ms, moves, [*(TS.wallet(m.coldkey, 0) for m in ms if m.coldkey not in {w.coldkey for w in wallets}), *wallets], routers={TS.PAID: 0}, contracts={TS.HOP: TENTH} if sign == PAYOUT else {}, **kw)
 
 
-IN = [*TS.sent(TS.PAID, TS.HOP, 5000, TS.B - 900), *TS.sent(TS.KEY, TS.HOP, 300, TS.B - 500), *TS.sent(TS.CTRL, TS.HOP, 200, TS.B - 400), *TS.sent(TS.BIG, TS.HOP, 700, TS.B - 300)]
+def tao(moves, **kw):
+    """(net TAO of Owner flow with Tracing on, and off)"""
+    b = scored(moves, **kw)
+    return tuple(round(flow_check(b, v).parts["tao"], 6) for v in (View.L30, View.K30))
 
 
-def test_4_what_the_owner_side_puts_in_is_sold_at_that_moment():
-    b = scored(IN)
-    on, off = flow_check(b, View.L30), flow_check(b, View.K30)
-    assert on.parts["tao"] == on.parts["tao_own_sold"] == pytest.approx(-50) and off.parts["tao"] == off.parts["tao_own_sold"] == pytest.approx(-30)
-    rows = {r["coldkey"]: r for r in on.rows}
-    assert rows[TS.KEY]["tao"] == pytest.approx(-30) and rows[TS.KEY]["contract_alpha"] == 300 and rows[TS.PAID]["tao"] == rows[TS.HOP]["tao"] == 0
-    assert flow_check(scored(IN, CONTRACT), View.L30).parts["tao"] == 0, "an ordinary owner-side wallet: nothing was sold"
-    early = [replace(m, block=TS.START[30]) for m in TS.sent(TS.KEY, TS.HOP, 300, TS.B - 500)]
-    assert flow_check(scored(early), View.K30).parts["tao"] == 0 and flow_check(scored(early), View.K180).parts["tao"] == pytest.approx(-30)
+BEFORE = [*TS.sent(TS.KEY, TS.HOP, 200, TS.B - 940), *TS.sent(TS.HOP, LAST, 50, TENTH[0], TENTH[1])]
+IN = [*BEFORE, *TS.sent(TS.PAID, TS.HOP, 5000, TS.B - 900), *TS.sent(TS.KEY, TS.HOP, 300, TS.B - 500), *TS.sent(TS.CTRL, TS.HOP, 200, TS.B - 400), *TS.sent(TS.BIG, TS.HOP, 700, TS.B - 300)]
+PAYEE = [*TS.sent(TS.HOP, TS.BACK, 1000, TS.B - 100), TS.move(TS.BACK, Kind.SELL, 1000, 100, TS.B - 50)]
 
 
-def test_5_and_14_what_comes_back_is_entered_when_it_comes_back_at_the_value_it_was_sold_at():
-    b = scored([*IN, *TS.sent(TS.HOP, TS.KEY, 100, TS.B - 200)])
-    assert flow_check(b, View.K30).parts["tao"] == pytest.approx(-20) and flow_check(b, View.L30).parts["tao"] == pytest.approx(-40)
-    b = scored([*IN, *TS.sent(TS.HOP, TS.KEY, 900, TS.B - 200)])
-    assert flow_check(b, View.K30).parts["tao"] == 0 and flow_check(b, View.L30).parts["tao"] == pytest.approx(-20)
-    first = [*IN[:2], *TS.sent(TS.KEY, TS.HOP, 100, TS.START[30] - 50)]                                       # put in before the 30 days, back inside them
-    b = scored([*first, *TS.sent(TS.HOP, TS.KEY, 100, TS.B - 200)])
-    b.transfer_tao = {k: 7 * RAO for k in b.transfer_tao}                                                      # its value then; what the return is worth plays no part
-    assert (flow_check(scored(first), View.K180).parts["tao"], flow_check(b, View.K180).parts["tao"], flow_check(b, View.K30).parts["tao"]) == (-10, 0, 7)
+def test_4_what_goes_into_a_payout_contract_is_miner_pay_and_what_it_pays_out_is_nothing() -> None:
+    """RULES 10.8: the payee's sale counts nowhere, whoever put the alpha in; what lay in it at its 10th payout is pay from then on"""
+    assert tao([*IN, *PAYEE]) == (0, 0)
+    b = scored([*IN, *PAYEE])
+    into = {on: [(h.src, h.dst, h.ended // RAO, h.pay) for h in b.ledgers[on].trail if h.pay] for on in (True, False)}
+    assert into[True] == [(TS.HOP, TS.HOP, 150, "contract"), (TS.PAID, TS.HOP, 5000, "contract"), (TS.KEY, TS.HOP, 300, "contract"), (TS.CTRL, TS.HOP, 200, "contract")]
+    assert into[False] == [(TS.HOP, TS.HOP, 150, "contract"), (TS.KEY, TS.HOP, 300, "contract")], "the owner's part: the router and the controlled wallet had none"
 
 
-def test_14_the_latest_deposit_is_undone_first():
-    ms = [*IN[:2], *TS.sent(TS.KEY, TS.HOP, 100, TS.START[180] + 5000), *TS.sent(TS.KEY, TS.HOP, 100, TS.B - 500), *TS.sent(TS.HOP, TS.KEY, 100, TS.B - 100)]
-    assert flow_check(scored(ms), View.K30).parts["tao"] == 0 and flow_check(scored(ms), View.K180).parts["tao"] == pytest.approx(-10)
-    ms = list(IN[:2])
-    for i in range(3):                                                                                         # the same alpha in and out again
-        ms += [*TS.sent(TS.KEY, TS.HOP, 100, TS.B - 500 + 10 * i), *TS.sent(TS.HOP, TS.KEY, 100, TS.B - 495 + 10 * i)]
-    assert flow_check(scored(ms), View.K30).parts["tao"] == 0
+def test_the_row_of_a_wallet_that_got_miner_pay_adds_up_and_the_stock_of_a_contract_is_in_it_once() -> None:
+    """Tracing off: 200 in, 50 out, 150 pay at the 10th payout; then 300 of the owner's wallet, pay as well"""
+    b = scored(IN, wallets=[TS.wallet(TS.HOP, 5_000)])
+    b.locks_on_owner = [LockPoint(TS.HOP, TS.HOT, RAO, 0)]                                    # a backer has a row whether it sold or not
+    r = next(r for r in flow_check(b, View.K30).rows if r["coldkey"] == TS.HOP)
+    assert (r["got_alpha"], r["held_alpha"], r["owner_lock_alpha"]) == (500, 0, 0) and r["went"] == {"sold": 0, "sent": 50, "to_exchange": 0, "ended": 450, "home": 0, "pay": 300, "paid": 150}
 
 
-def test_the_contracts_own_trades_are_those_of_an_owner_side_wallet():
-    assert flow_check(scored([*IN, TS.move(TS.HOP, Kind.SELL, 100, 7)]), View.L30).parts["tao"] == pytest.approx(-57)
+def test_4_its_tenth_payout_and_those_before_are_followed_like_any_other() -> None:
+    sale = TS.move(LAST, Kind.SELL, 100, 10, TS.B - 50)
+    assert tao([*IN, sale]) == (-5, -5), "50 of the 100 are the owner's"
 
 
-def test_a_transfer_without_its_value_is_no_value_and_no_zero():
-    c = flow_check(replace(scored(IN), transfer_tao={}), View.L30)
-    assert c.value is None and "into the contract" in c.why_null
-    early = scored([*IN[:2], *TS.sent(TS.KEY, TS.HOP, 300, TS.START[180] - 5000), *TS.sent(TS.CTRL, TS.HOP, 300, TS.B - 500)])
-    early.transfer_tao = {}
-    assert flow_check(early, View.K30).value == flow_check(early, View.K180).value == 0, "one before the window, or of a wallet that does not count here, is not asked for"
+def test_until_its_tenth_wallet_a_contract_is_a_wallet_of_the_owner_side() -> None:
+    """Tracing on: all it sends is the owner's, 1,000 sold for 100. Off: by its account, 200 - 50 + 300 of it"""
+    assert tao([*IN, *PAYEE], sign=CONTRACT) == (-100, -45)
+
+
+def test_a_new_wallet_before_the_router_hides_nothing() -> None:
+    """cases 18 and 20: owner -> A -> router -> new wallet -> pool. It is pay when the router sends it, in Core flow, and in no line of Owner flow"""
+    way = [*TS.sent(TS.KEY, A_KEY, 800, TS.B - 900), *TS.sent(A_KEY, TS.PAID, 800, TS.B - 880), *TS.sent(TS.PAID, TS.BACK, 1000, TS.B - 860)]
+    b = scored([*BEFORE, *way, TS.move(TS.BACK, Kind.SELL, 1000, 100, TS.B - 50)])
+    assert [flow_check(b, v).parts["tao"] for v in (View.L30, View.K30)] == [0, 0]
+    assert [sum(h.ended for h in b.ledgers[on].trail if h.pay) // RAO for on in (True, False)] == [1150, 950]
+
+
+def test_the_contracts_own_sale_is_the_owner_sides_with_tracing_on_and_nothing_without() -> None:
+    """limit 19 (f): it sells 100 of what went in as pay for 7 TAO. With Tracing off no alpha of the owner is left in it"""
+    b = scored([*IN, TS.move(TS.HOP, Kind.SELL, 100, 7, TS.B - 150)])
+    on, off = flow_check(b, View.L30).parts, flow_check(b, View.K30).parts
+    assert (on["own"], on["paid"]) == (pytest.approx(-7), 0) and (off["own"], off["paid"]) == (0, 0)
 
 
 def test_8_all_it_holds_counts_in_rug_risk_and_it_is_no_large_holder():
@@ -630,7 +646,3 @@ def test_3_core_flow_has_the_routers_transfers_and_not_the_payouts_of_the_contra
     b = TC.bundle(TC.day(TC.B0, TC.B2, core=parts), members=((TC.ROUTER, Cls.ROUTER),))
     c = core_flow(b, View.L30, CheckValue(0.0, 5, parts={"tao": -3.0}))
     assert c.parts["router_paid"] == -4 and c.parts["owner"] == -3
-
-
-def test_the_grade_is_that_of_the_weakest_check_with_the_sales_into_the_contract():
-    assert score(scored(IN), TS.OPEN)[View.K30].flow.parts["tao_own_sold"] == pytest.approx(-30)

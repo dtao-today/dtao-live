@@ -113,6 +113,26 @@ def test_every_start_marks_the_days_an_older_release_made_with_such_a_transfer(b
     assert start() == (1, [1])
 
 
+@pytest.mark.parametrize("backend", BOTH)
+def test_every_start_marks_the_days_with_a_payout_contract_that_were_made_before_the_return_came_off_whole(backend, monkeypatch):
+    """those of 0.2.15 have its sign and only the pay taken off: with the owner's part put back at the score it would count twice (130 instead of 100)"""
+    p = PgSource(EventStore(connect(backend))).points
+    p.apply_detection([Member(SID, key(59), Cls.OWNER_KEY, SID.reg_block)], [], A)
+    monkeypatch.setattr(p, "current_subnets", lambda: [SID])
+    old, con = {"payroll": 0, paid_miners.NEW_7_1: 1}, {f"{CD.MARK}:{key(64)}": 1}
+    p.add_day_parts([DayPart(SID, A + i * 7200, A + (i + 1) * 7200, x) for i, x in enumerate((old, old | con, con, {"payroll": 0, CD.NEW: 1} | con))])
+    source = SimpleNamespace(points=p, swaps=lambda _hi: (), moves=lambda *_a: [])
+    assert paid_miners.bring(source, B) == 2 and [CD.AGAIN in d.parts for d in p.day_parts(SID, 0, 2**31 - 1)] == [False, True, True, False]
+    assert paid_miners.bring(source, B) == 0 and CD.NEW != paid_miners.NEW_7_1 and CD.NEW.split(":")[0] == paid_miners.NEW_7_1.split(":")[0]
+
+
+def test_a_day_of_the_release_before_with_a_contract_gets_the_payouts_of_now():
+    p, _w = day(ROUTER, 30 * RAO, None)
+    old = replace(p, parts={k: v for k, v in p.parts.items() if k != CD.NEW} | {paid_miners.NEW_7_1: 1, CD.AGAIN: 1, "router_paid": 60 * RAO, f"router_paid:{ROUTER}": 60 * RAO})
+    q, _w = day(ROUTER, 30 * RAO, None, WHO, old)
+    assert dict(q.parts) == dict(p.parts) and paid_miners.NEW_7_1 not in q.parts
+
+
 def test_a_day_with_older_payouts_is_not_compared_with_one_of_now():
     a, _w = day(CONTROLLED, 30 * RAO, True)
     old = replace(a, parts={k: v for k, v in a.parts.items() if k != CD.NEW} | {"payroll": 0})

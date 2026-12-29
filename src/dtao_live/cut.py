@@ -1,6 +1,6 @@
 """Owner cut lock and Core flow from per-day parts. Pure: no file, network, clock or environment is read by any function here.
 
-    net kept  = owner slot + validator take + own mining + router mining + lock release - router payouts - payroll - recycled
+    net kept  = owner slot + validator take + own mining + router mining + lock release - miner pay - recycled
     cut lock  = 100 x new locks / net kept, 0..100;  net kept under 1% of new alpha = nothing kept: not judged, grade 5 (RULES 10.14)
 Alpha sent to other subnets (gamma) is not part of the cut; its day part `gamma_out` is stored for Owner flow only.
 
@@ -10,34 +10,37 @@ a group that was read = 0; a wallet without covers:<ck> / covers_lock:<ck> is un
   mined         mined:<ck>                           miner incentive by the coldkey behind the UID, every mechanism, routers too
   mined_linked                                       1 when the UIDs of paid wallets were read too (their mined:<ck> is listed only)
   take          take:<owner>, take:<owner>:<staker>  validator take, split so that it adds up for ANY owner side (see take_parts)
-  router_paid   router_paid:<router>                 alpha a router paid to outside miners or into its payout contract, less what came back (contracts.py): can be negative; for Tracing off also router_out / router_in_keys
-                                                     per router and router_balance / router_balance_start (its stake at the ends)
-  payroll       payroll:<payer>                      alpha an owner-side wallet paid to registered miners
+  router_paid   router_paid:<router>                 alpha a router paid to outside miners or into its payout contract, less what came back (contracts.py): can be negative. What the score sets right in it: _routers_change
+  router_out, router_in_keys, router_balance, router_balance_start, payroll, payroll_tao       per wallet; no check of this release reads them. Releases up to 0.2.15 do: they stay as long as a host can
+                                                     go back to one of them. Miner pay of the other owner-side wallets, and the owner's part with Tracing off, come from the trail (miner_pay)
   recycled      recycled:<ck>                        alpha burned or recycled
   locks         lock_ev:... (every lock event, see LockEvent); lock_start_perm:<ck> and lock_start_rel:<ck> (permanent and releasing
                 lock at the day's start), lock_start_mode:<ck> (1 permanent, 0 releasing, when it is known without a lock), lock:<ck>
                 (lock at the day's end), lock_mode:<ck> (its mode there). What an old key of the wallet held or did is in them (old_keys.py)
 Core flow: miner_tao (TAO value of the miner slot), withheld (share the chain kept back), inc:<ck>, inc_owner_hotkey (shares),
-  router_paid_tao, payroll_tao:<payer>, chain_buys_tao, root_sells_tao. A day read at more than one point has `pieces` = n and the
+  router_paid_tao, chain_buys_tao, root_sells_tao. A day read at more than one point has `pieces` = n and the
   first four names once more per further piece with @1, @2 .. behind them."""
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
-from .bundles import former_owner_starts
+from .contracts import ZERO, contracts_of, lying_in, payout_contracts, returns
 from .detect import is_keyless
-from .lock_walk import PAID, ROUTER as TO_ROUTER, WAGE, Walked, walk
-from .model import BLOCKS_PER_DAY, RAO, Act, Bundle, CheckValue, Cls, DayPart, Result, SubnetId, View
-from .score import RULES, Missing, Paid, Sets, _alive, final_grade, flow_figures, paid_ledger, sets_of
+from .ledger import Hop, Ledger
+from .lock_walk import Walked, walk
+from .model import BLOCKS_PER_DAY, RAO, Act, Bundle, CheckValue, Cls, DayPart, Kind, LockLife, Member, Move, Result, SubnetId, View
+from .one_wallet import wallets_of
+from .score import RULES, Missing, Sets, _alive, _moves, final_grade, flow_figures, sets_of
 
 Parts = dict[str, float | int | None]
 U16, U64 = 65535, 2**64 - 1
 OWNER, VALIDATOR = 2, 3                        # positions in SubnetEmissionWeights: burn, recycle, owner, validator, miner
 FULL_TAKE = 0.999                              # a hotkey that keeps everything: no dividend left to scale up from
 CUT_WORST, CUT_BEST = RULES.check_grade("nc", 0.0), 5
-ZERO = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM"                     # the all-zero account: what is sent there is burned
 LOCK_EPS = 0.05 * RAO                          # storage rounding of the lock reads; never decides a class or a grade
 
 
@@ -189,6 +192,11 @@ def is_payout(router: bool, to: str, own: Collection[str], contracts: Collection
     return False if to in own or to == ZERO or is_keyless(to) else miner()
 
 
+def never_pay(m: Move, exchanges: Collection[str]) -> bool:
+    """a transfer to a listed exchange or an account without a key: never miner pay, also from a payment router (RULES 10.3.6). To the all-zero address it is burned, and no day has it as paid"""
+    return m.kind is Kind.XFER_OUT and bool(m.peer) and m.peer != ZERO and (m.peer in exchanges or is_keyless(m.peer or ""))
+
+
 Rates = Sequence[tuple[int, Sequence[int]]]          # (block, the emission weights of the blocks after it), in order
 
 
@@ -210,11 +218,49 @@ def rate_parts(rates: Rates, issued_per_block: float) -> Parts:
 
 
 # ---------------------------------------------------------------- a window of days
+Side = Callable[[int], frozenset[str]]              # block -> who counts then
+
+
+def side_at(bundle: Bundle, tracing: bool, s: Sets) -> Side:
+    """the owner side of the view. After an owner change without a coldkey swap: before it the former owner's wallets, with those they controlled, as they were at the block (RULES 10.17)"""
+    now = s.side if tracing else s.keys
+    if not bundle.changes:
+        return lambda _block: now
+    terms, changed = bundle.sides[tracing], bundle.changes[-1]
+    return lambda block: now if block >= changed else frozenset(ck for ck, spans in terms.items() if any(t.holds(block) for t in spans))
+
+
+def linked_at(bundle: Bundle) -> Callable[[str, int], bool]:
+    """was a wallet owner side with Tracing on at a block, by the links as they stood there? What is miner pay is judged so: no link that came later changes it (RULES 10.3.6). A wallet is one
+    with the keys it had been swapped from or to by that block; a key it takes only later is a stranger's until then"""
+    side, wallets = bundle.sides.get(True, {}), wallets_of(bundle.swaps)
+
+    def linked(ck: str, block: int) -> bool:
+        return any(t.holds(block) for k in wallets.group(ck, (block + 1, -1)) for t in side.get(k, ()))
+    return linked
+
+
+def _of_its_time(bundle: Bundle, now: Collection[str], left: Callable[[Sequence[Member]], Collection[str]]) -> Side:
+    """`now` since the last owner change, before it what `left` finds among the links of the former owner of that time"""
+    spans = [(c, frozenset(left([m for m in bundle.left if m.to_block == c]))) for c in bundle.changes]
+    last = frozenset(now)
+    return lambda block: next((was for c, was in spans if block < c), last)
+
+
+def routers_at(bundle: Bundle, now: Collection[str]) -> Side:
+    contracts = payout_contracts([*bundle.members, *bundle.left])                       # one that meets the sign of a router as well stays a contract
+    return _of_its_time(bundle, set(now) - contracts, lambda left: [m.coldkey for m in left if m.cls is Cls.ROUTER and m.coldkey not in contracts])
+
+
+def contracts_at(bundle: Bundle, now: Collection[str]) -> Side:
+    return _of_its_time(bundle, now, payout_contracts)
+
+
 class Window:
     """the day parts that tile (start, block] without a hole"""
 
     def __init__(self, bundle: Bundle, start: int):
-        self.start, self.block = start, bundle.block
+        self.start, self.block, self.last_key = start, bundle.block, bundle.last_key
         by = {d.from_block: d for d in bundle.day_parts if d.sid == bundle.sid and d.from_block >= start and d.to_block <= bundle.block}
         at, days = start, []
         while (d := by.get(at)) is not None:            # another window's first day (cut_trim.py) starts elsewhere and is passed over
@@ -232,24 +278,35 @@ class Window:
         return sum(self.per_day(group, name), 0.0)
 
     def per_day(self, group: str, name: str | None = None) -> list[float]:
-        out = []
+        return [self._value(d, group, name or group) for d in self.days]
+
+    @staticmethod
+    def _value(d: DayPart, group: str, name: str) -> float:
+        if d.parts.get(group) is None:
+            raise Missing(f"{group} not read for blocks {d.from_block + 1} to {d.to_block}")
+        v = d.parts.get(name, 0)
+        if v is None:
+            raise Missing(f"{name} not read for blocks {d.from_block + 1} to {d.to_block}")
+        return v
+
+    def wallets(self, group: str, who: Side) -> dict[str, float]:
+        """what each wallet has on the days on which it counts"""
+        got: dict[str, float] = {}
         for d in self.days:
-            if d.parts.get(group) is None:
-                raise Missing(f"{group} not read for blocks {d.from_block + 1} to {d.to_block}")
-            v = d.parts.get(name or group, 0)
-            if v is None:
-                raise Missing(f"{name} not read for blocks {d.from_block + 1} to {d.to_block}")
-            out.append(v)
-        return out
+            for ck in sorted(who(d.to_block)):
+                got[ck] = got.get(ck, 0.0) + self._value(d, group, f"{group}:{ck}")
+        return {ck: v for ck, v in sorted(got.items()) if v}
 
-    def wallets(self, group: str, who: Iterable[str]) -> dict[str, float]:
-        got = {ck: self.total(group, f"{group}:{ck}") for ck in sorted(who)}
-        return {ck: v for ck, v in got.items() if v}
+    def take(self, who: Side) -> float:
+        """the owner side's take on other people's stake; see take_parts"""
+        return sum((self._value(d, "take", name) for d in self.days for o in sorted(who(d.to_block)) for name in (f"take:{o}", *(f"take:{o}:{ck}" for ck in sorted(who(d.to_block))))), 0.0)
 
-    def covered(self, who: Iterable[str], kind: str = "covers") -> None:
+    def covered(self, who: Side, kind: str = "covers") -> None:
         """every day was made with these wallets in mind; a name that is absent would read as 0 otherwise"""
         for d in self.days:
-            gap = sorted(ck for ck in who if not d.parts.get(f"{kind}:{ck}"))
+            has = {ck for ck in who(d.to_block) if d.parts.get(f"{kind}:{ck}")}
+            same = {self.last_key.get(ck, ck) for ck in has}                                  # an old key stands in the days under the key the wallet had then
+            gap = sorted(ck for ck in who(d.to_block) - has if self.last_key.get(ck, ck) not in same)
             if gap:
                 raise Missing(f"day parts of blocks {d.from_block + 1} to {d.to_block} do not cover {', '.join(gap[:3])}")
 
@@ -274,16 +331,10 @@ def _window(bundle: Bundle, days: int) -> Window:
         raise Missing(f"no {days}-day window start")
     if "day_parts" in bundle.missing:
         raise Missing(bundle.missing["day_parts"])
-    for ck, since in sorted(former_owner_starts([m for m in bundle.members if m.sid == bundle.sid and _alive(m, bundle.block)]).items()):
-        if since > start + 1:                      # what it did before the owner change does not count (RULES 10.17), and its days cannot be split
-            raise Missing(f"former owner {ck} is an owner key from block {since} on, inside the window")
-    return Window(bundle, start)
-
-
-def validator_take(w: Window, side: Iterable[str]) -> float:
-    """the owner side's take on other people's stake; see take_parts"""
-    who = sorted(side)
-    return sum(w.total("take", f"take:{o}") + sum(w.total("take", f"take:{o}:{ck}") for ck in who) for o in who)
+    w = Window(bundle, start)
+    if (split := next(((c, d) for c in bundle.changes for d in w.days if d.from_block < c - 1 and d.to_block >= c), None)) is not None:
+        raise Missing(f"the owner changed at block {split[0]}, and the day of blocks {split[1].from_block + 1} to {split[1].to_block} is not divided there")
+    return w
 
 
 @dataclass(slots=True)
@@ -371,7 +422,7 @@ def owner_locks(w: Window, side: frozenset[str]) -> Locks:
     the start lock the walk over the lock events must end at the exact lock read of the end; otherwise there is no value. A wallet that never
     held a part of it needs no walk: it released nothing that counts, and what it holds at the end is new or came from inside the side."""
     w.total("locks")
-    w.covered(side, "covers_lock")
+    w.covered(lambda _block: side, "covers_lock")
     st = {ck: _start_state(w, ck) for ck in sorted(side)}
     first = {ck: s.locked for ck, s in st.items()}
     carried = {ck for ck, x in first.items() if x}                         # wallets that held a part of the start lock
@@ -397,32 +448,52 @@ def owner_locks(w: Window, side: frozenset[str]) -> Locks:
                  {ck: s.start_key for ck, s in st.items() if s.start_key})
 
 
-def side_locks(bundle: Bundle, w: Window, s: Sets, side: frozenset[str]) -> Locks:
+def _parties(life: LockLife, who: Side) -> Callable[[str, int], bool]:
+    """is a wallet, by its last key, on the side at a block"""
+    seen: dict[frozenset[str], frozenset[str]] = {}
+
+    def on(party: str, block: int) -> bool:
+        if (now := who(block)) not in seen:
+            seen[now] = frozenset(map(life.party, now))
+        return party in seen[now]
+    return on
+
+
+def side_locks(bundle: Bundle, w: Window, s: Sets, tracing: bool) -> Locks:
     """New locks and lock release of the owner side, wherever its locks lie now (RULES 10.14, lock_walk.py). As long as no lock of it was outside and none came in, the
     sum of its own locks says the same: then it is that one, with its own proof against the locks read at the end"""
     life = bundle.lock_life
     if life is None or life.bad:
         raise Missing(life.bad if life and life.bad else "lock history not given")
-    counted, ours, routers, contracts = ({life.party(ck) for ck in who} for who in (side, s.side, s.routers, s.contracts))
+    who = side_at(bundle, tracing, s)
+    side = who(w.block)
+    counted = {life.party(ck) for ck in side}
     for ck, extra in sorted(life.more.items()):                                          # never new: nobody saw it being locked
         if life.party(ck) in counted:
             raise Missing(f"the lock of {ck} is {extra / RAO:.3f} alpha larger than its events say")
-    if not life.acts:
+    if not life.acts and not bundle.changes:
         return owner_locks(w, side)
+    (on, router), linked = (_parties(life, x) for x in (who, routers_at(bundle, s.routers))), linked_at(bundle)
+    if bundle.changes:
+        life = replace(life, acts=life.every)
 
-    def paid_out(e: Act) -> str:
-        """a payout of the counted side comes off the new locks and off the kept alpha, both by the same definition. What goes into a contract, into a router that is not counted (Tracing off:
-        its payouts come off by the share the owner's wallets funded) or to the all-zero account comes off as that"""
-        me, you = life.party(e.who), life.party(e.to or "")
-        if me not in counted or me in contracts:                                # what a payout contract sends on came off when it went in
-            return ""
-        if you in contracts or you in routers - counted or e.to == ZERO:
-            return TO_ROUTER
-        paid = is_payout(me in routers, you, ours, contracts, life.hubs, lambda: e.miner)
-        if paid is None:
-            raise Missing(f"locked alpha that went to {e.to} at block {e.block}: whether that was a miner is not read")
-        return "" if not paid else PAID if me in routers else WAGE
-    r = walk(life, side, w.start, w.block, paid_out)
+    ledger = _ledger(bundle, tracing)
+    pays, follows = ({(h.block, h.src, h.dst) for h in ledger.trail if bool(h.pay) is x} for x in (True, False))
+    since = contracts_of([*bundle.members, *bundle.left])
+
+    def paid_out(e: Act) -> bool:
+        """locked alpha that is miner pay, or burned, comes off the new locks as it comes off the kept alpha (RULES 10.14, 6). A router pays out more than the trail has: what it mined"""
+        me, at = life.party(e.who), (e.block, e.who, e.to or "")
+        if at in pays or e.to == ZERO and on(me, e.block):
+            return True
+        if e.who in since and (e.block, e.idx) > since[e.who]:
+            return not linked(e.to or "", e.block)
+        if not router(me, e.block) or not on(me, e.block) or at in follows:
+            return False
+        return (e.block, e.idx) > since[e.to] if e.to in since else not linked(e.to or "", e.block)
+    if since and life.acts:
+        life = replace(life, acts=tuple(sorted([*life.acts, *(Act(*at, "paid", c, 0.0) for c, at in since.items())], key=lambda e: (e.block, e.idx))))
+    r = walk(life, on if bundle.changes else side, w.start, w.block, paid_out, bundle.changes)
     for ck, extra in sorted(life.more.items()):
         if any(m in counted for m in r.end.get(ck, ())):
             raise Missing(f"the lock of {ck} is {extra / RAO:.3f} alpha larger than its events say")
@@ -430,12 +501,13 @@ def side_locks(bundle: Bundle, w: Window, s: Sets, side: frozenset[str]) -> Lock
         raise Missing(f"{r.lost / RAO:.3f} locked alpha left without a known transfer, and the lock of {min(life.more)} is larger than its events say")
     if r.doubt:
         raise Missing(f"the transfers of locked alpha at block {r.doubt} do not say who got the lock")
-    if r.quiet:
+    if r.quiet and not bundle.changes:
         return replace(owner_locks(w, side), walked=r)
     w.total("locks")
-    w.covered(side, "covers_lock")
+    w.covered(lambda block: side if block == w.block or not bundle.changes else frozenset(), "covers_lock")          # days before an owner change name the wallets of their time; what counts is the read at the end
     read, held = dict[str, float](), dict[str, float]()
-    for ck in side | s.evidence.keys():
+    lent = {ck for ck, parts in r.end.items() if any(m in counted for m in parts)}                          # wallets outside that hold a lock of the side
+    for ck in side | lent:
         if ck in side or w.days[-1].parts.get(f"covers_lock:{ck}"):
             read[life.party(ck)] = read.get(life.party(ck), 0.0) + w.edge(f"lock:{ck}", False)
     for ck, parts in r.end.items():
@@ -445,110 +517,10 @@ def side_locks(bundle: Bundle, w: Window, s: Sets, side: frozenset[str]) -> Lock
     return Locks({ck: v for ck, v in r.new.items() if abs(v) > LOCK_EPS}, r.release, r.start_key, r)
 
 
-def _paid_release(w: Window, ck: str, end: float) -> float:
-    """what was released of a paid wallet's own lock: the one it had at the start and those it made since (RULES 10.10), in the mode it had at each
-    block (a mode event changes it) and with what was unlocked. A lock can leave or
-    arrive with a stake transfer, which makes no lock event; that is no release (RULES 10.14 / 10.18 T-f): what left is taken off at its block, and
-    what arrived is not the wallet's own. A permanent lock releases nothing. The part that left a releasing lock must be known exactly. The lock of
-    an old key is in the start and the acts already (old_keys.py); a "carry" is the mode the lock had after such a coldkey swap."""
-    first = _start_state(w, ck)
-    known = w.days[0].parts.get(f"lock_start_mode:{ck}") is not None or bool(first.locked)
-    acts = sorted((e for e in w.lock_events() if e.coldkey == ck and e.to != ck), key=lambda e: (e.block, e.idx))       # to itself = to another hotkey
-    walked, unread = [replace(first, permanent=m) for m in ([first.permanent] if known else [False, True])], 0      # no entry on the chain = releasing
-    for e in acts:
-        if e.kind in ("mode", "carry") and e.amount is None:                     # not read: both modes are followed, the exact lock at the end tells which it was
-            if any(s.locked > LOCK_EPS for s in walked):
-                unread = e.block
-                walked = [replace(s) for s in walked for _ in range(2)]
-        for i, s in enumerate(walked):
-            s.to(e.block)
-            if e.kind == "add":
-                s.start += e.amount or 0.0
-                s.locked += e.amount or 0.0
-            elif e.kind == "swap":                                     # the whole lock went to the new key
-                s.take(s.locked)
-            elif e.kind in ("mode", "carry"):
-                s.permanent = bool(i % 2) if e.amount is None else bool(e.amount)
-            elif e.amount is None and (e.kind == "unlock" or not s.permanent):
-                raise Missing(f"amount of the lock that left {ck} at block {e.block} not read")
-            else:
-                part = s.take(min(e.amount or 0.0, s.locked))
-                s.released += part if e.kind == "unlock" else 0.0
-    for s in walked:
-        s.to(w.block)
-    fit = [s for s in walked if abs(s.locked - end) <= LOCK_EPS]
-    if unread and (not fit or max(s.released for s in fit) - min(s.released for s in fit) > 2 * LOCK_EPS):
-        raise Missing(f"mode of the lock of {ck} from block {unread} on not read")
-    last = w.days[-1].parts.get(f"lock_mode:{ck}")
-    left = [s for s in fit or walked if last is not None and s.permanent == bool(last)] or fit or walked
-    if any(e.kind == "mode" for e in acts) and max(s.released for s in left) - min(s.released for s in left) > 2 * LOCK_EPS:
-        raise Missing(f"mode of the lock of {ck} before it changed in the window not read")
-    own = left[0]
-    if own.locked > LOCK_EPS:
-        _end_mode(w, ck, own, end)
-    if (not own.permanent or own.released > LOCK_EPS) and own.locked - end > LOCK_EPS:
-        raise Missing(f"{(own.locked - end) / RAO:.3f} alpha of the lock of paid wallet {ck} left without a known transfer")
-    return own.released
-
-
-def paid_lock_rows(bundle: Bundle, w: Window, s: Sets, ledger: Mapping[str, Paid], r: Walked | None = None) -> list[dict]:
-    """new locks of paid wallets, up to the owner alpha they got and do not hold unlocked (RULES 10.10). The cap is a state at the score
-    block and a sum over the wallet's life, so this part is computed per window and never stored per day.
-    r = the locks of the owner side were followed: what lies here of them is counted there, and takes its part of the cap"""
-    out = []
-    w.total("locks")
-    for ck, p in sorted(ledger.items()):
-        if not p.paid or ck in s.side:
-            continue
-        w.covered([ck], "covers_lock")
-        events = [e for e in w.lock_events() if e.coldkey == ck and (e.kind not in ("move", "swap", "carry") or e.to == ck)]     # events only (RULES 10.15 T9)
-        end = w.edge(f"lock:{ck}", False)
-        perm, rel = w.edge(f"lock_start_perm:{ck}", True), w.edge(f"lock_start_rel:{ck}", True)
-        if not events and not end and not perm and not rel:
-            continue
-        me = bundle.lock_life.party(ck) if bundle.lock_life else ck
-        ever = r.ever.get(me, 0.0) / RAO if r else 0.0                             # what the owner side sent it with a lock, over its life
-        theirs = min(r.theirs.get(me, 0.0) / (perm + rel), 1.0) if r and perm + rel else 0.0         # share of its start lock that is the owner side's
-        free = max(p.received - p.returned - ever, 0.0)                         # what it was paid without a lock: its own locks count up to that
-        free = free if free > 0.011 + 1e-9 * p.received else 0.0
-        release = min(_paid_release(w, ck, end) / RAO if r is None or r.quiet else r.own.get(me, 0.0) / RAO, free)
-        if any(e.kind != "add" for e in events):                                # T9 bars the credit; what was released counts (10.10)
-            out.append({"coldkey": ck, "group": p.cls.value, "new_locks": 0.0, "release": release, "note": "lock moved or changed mode: no credit"})
-            continue
-        point = bundle.wallets.get(ck)
-        if point is None:
-            raise Missing(bundle.missing.get(f"wallet:{ck}", f"holding of {ck} not read"))
-        new = sum(e.amount or 0.0 for e in events) - (r.sent.get(me, 0.0) if r else 0.0)       # what it sent on stopped counting there
-        if bundle.pool is None and point.borrowed_tao:                          # what its loan takes back depends on the pool: not read is not "nothing"
-            raise Missing(f"what {ck} must sell to pay back its loan is not known: {bundle.missing.get('pool', 'pool not read')}")
-        owed = point.repay(bundle.pool) if bundle.pool is not None else 0
-        spare, kept = point.alpha + point.collateral - owed - end, RULES.lock_s(perm * (1 - theirs) / RAO, rel * (1 - theirs) / RAO, w.block - w.start)
-        most = [spare] if point.miner_deposit is None else []                     # a miner deposit is no unlocked alpha. Not read: from none to all of it
-        caps = [RULES.paid_lock_cap(free if ever else p.received - p.returned, max(spare - x, 0.0) / RAO) for x in (point.miner_deposit or 0, *most)]
-        credit = {RULES.paid_lock_credit(cap, kept, new / RAO) for cap in caps}
-        if len(credit) > 1:
-            raise Missing(f"miner deposit of {ck} not read")
-        out.append({"coldkey": ck, "group": p.cls.value, "new_locks": credit.pop(), "cap": caps[0], "release": release})
-    return out
-
-
 # ---------------------------------------------------------------- owner cut lock
-def router_payouts(w: Window, routers: Iterable[str], tracing: bool) -> float:
-    """Tracing on: everything the routers paid out. Off: only the share the owner keys funded = their top-ups / (what the router earned or
-    received), over the window: earned + received = balance at the end - at the start + everything that left it"""
-    total = 0.0
-    for r in routers:
-        paid = w.total("router_paid", f"router_paid:{r}")
-        funded = paid if tracing or not paid else w.total("router_paid", f"router_in_keys:{r}")
-        if tracing or not funded:                      # no payout, or no top-up from the owner keys: nothing of it was theirs
-            total += paid if tracing else 0.0
-            continue
-        ends = [d.parts.get(k) for d, k in ((w.days[0], f"router_balance_start:{r}"), (w.days[-1], f"router_balance:{r}"))]
-        if ends[0] is None or ends[1] is None:
-            raise Missing(f"stake of router {r} at the window ends not read")
-        fund = ends[1] - ends[0] + w.total("router_paid", f"router_out:{r}")
-        total += paid * funded / fund if fund > 0 else 0.0
-    return total
+def _router_days(w: Window, routers: Side, name: str) -> float:
+    """a value of the payment routers of the time, over the days"""
+    return math.fsum(w._value(d, "router_paid", f"{name}:{r}") for d in w.days for r in sorted(routers(d.to_block)))
 
 
 @dataclass(slots=True)
@@ -566,50 +538,167 @@ class Net:
     rows: list[dict]
 
 
-def linked_miners(w: Window, s: Sets) -> list[dict]:
-    """what paid wallets mined (RULES 10.12: listed, never counted): `counts` False, so the owner side's rows alone add up to the parts.
+def linked_miners(bundle: Bundle, w: Window, view: View, s: Sets) -> list[dict]:
+    """what wallets with alpha from the owner mined (RULES 10.12: listed, never counted): `counts` False, so the owner side's rows alone add up to the parts.
     Their UIDs not read on every day = no such rows"""
-    who = {ck: "paid" if ck in s.direct or ck in s.tao_only else "passed_on" for ck in s.evidence.keys() | s.tao_only}
-    if any(d.parts.get("mined_linked") is None for d in w.days):
+    if view.tracing not in bundle.ledgers or any(d.parts.get("mined_linked") is None for d in w.days):
         return []
-    return [{"coldkey": ck, "group": who[ck], "mined": v / RAO, "router": False, "counts": False} for ck, v in w.wallets("mined", who).items()]
+    others = frozenset(ck for ck in bundle.ledgers[view.tracing].accounts if ck not in s.side)
+    return [{"coldkey": ck, "group": "from_owner", "mined": v / RAO, "router": False, "counts": False} for ck, v in w.wallets("mined", lambda _block: others).items()]
 
 
-def _net(bundle: Bundle, view: View, s: Sets, ledger: Mapping[str, Paid] | None) -> Net:
+class Paid(NamedTuple):
+    """miner pay of a window (RULES 10.3.6), in rao"""
+    router: float                              # what the payment routers paid out, and what a payout contract sent back taken off
+    direct: float                              # what the other wallets of the owner side sent miners, or into a payout contract
+
+
+Worth = Callable[[tuple[int, int], int, int], float]          # (block, event) of a transfer, rao of it, rao of the whole transfer -> its worth
+
+
+def _pay_hops(ledger: Ledger, start: int, routers: Side) -> tuple[list[Hop], list[Hop]]:
+    """the miner pay of the window in the trail -> (by a payment router, by others)"""
+    hops = [h for h in ledger.trail if h.pay and h.block > start]
+    return [h for h in hops if h.src in routers(h.block)], [h for h in hops if h.src not in routers(h.block)]
+
+
+def _home(bundle: Bundle) -> Callable[[str, int], bool]:
+    """is it a return when a payout contract sends alpha there? Not to another payout contract"""
+    contracts, linked = contracts_of([*bundle.members, *bundle.left]), linked_at(bundle)
+    return lambda ck, block: ck not in contracts and linked(ck, block)
+
+
+def _sent_back(moves: Iterable[Move], since: tuple[int, int], went_in: Mapping[tuple[int, int], int], ours: Callable[[str, int], bool]) -> list[tuple[Move, int]]:
+    """what a payout contract sent back to the owner side of that block, at most what counted when it went in (RULES 10.8)"""
+    out, left = [], 0
+    for m in sorted(moves, key=lambda m: (m.block, m.event_idx)):
+        at = m.block, m.event_idx
+        left += went_in.get(at, 0)
+        if m.kind is Kind.XFER_OUT and at > since and ours(m.peer or "", m.block) and (back := min(m.alpha or 0, left)):
+            left -= back
+            out.append((m, back))
+    return out
+
+
+def _routers_stock(bundle: Bundle, tracing: bool, c: str, moves: Sequence[Move], since: tuple[int, int], routers: Side) -> int:
+    """what lies in a contract behind the payout to its 10th wallet counts as sent into it then. The trail has the owner's alpha of it; this is the rest: what a router put in by its final
+    class, so also before its sign was complete, as its mining counts (RULES 10.8). In full in both views, like all its payouts in Core flow"""
+    trail, linked = _ledger(bundle, tracing).trail, linked_at(bundle)
+    part = {(h.block, h.idx): h.free + h.locked for h in trail}
+
+    def came(m: Move) -> int:
+        if m.peer in routers(m.block):
+            return m.alpha or 0
+        if not linked(m.peer or "", m.block):
+            return 0
+        return m.alpha or 0 if tracing else part.get((m.block, m.event_idx), 0)
+    return max(lying_in(moves, since, came) - sum(h.ended for h in trail if h.src == h.dst == c), 0)
+
+
+def _routers_change(bundle: Bundle, tracing: bool, s: Sets, start: int, worth: Worth) -> float:
+    """what the payouts of the routers as the days have them lack: the days count by the final class under the owner of their time, know no exchanges and take what a contract sent back off the routers alone. A payout goes
+    to a wallet that was outside the owner side at that block, and to no exchange and no account without a key. Off it comes what the router passed on of the owner's alpha before its sign
+    was complete (it is followed, into a payout contract too), and what went into a contract before the payout to its 10th wallet"""
+    routers, contracts, linked = routers_at(bundle, s.routers), contracts_at(bundle, s.contracts), linked_at(bundle)
+    known = contracts_of([*bundle.members, *bundle.left])
+    side = _of_its_time(bundle, s.side, lambda left: [m.coldkey for m in left if m.cls in (Cls.OWNER_KEY, Cls.CONTROLLED, Cls.ROUTER)])        # as the days know it: each owner's by its final class
+
+    def outside(ck: str, block: int) -> bool:
+        return ck != ZERO and ck not in known and not linked(ck, block) and ck not in bundle.exchanges and not is_keyless(ck)
+    followed = {(h.block, h.idx): h for h in _ledger(bundle, tracing).trail if not h.pay and h.src in routers(h.block) and (outside(h.dst, h.block) or (h.block, h.idx) > known.get(h.dst, (math.inf, 0)))}
+    out = -math.fsum(worth(at, h.free + h.locked, h.whole) for at, h in followed.items() if h.block > start)
+    for r in sorted({m.coldkey for m in [*bundle.members, *bundle.left] if m.cls is Cls.ROUTER}):
+        for m in _moves(bundle, r):
+            if m.kind is Kind.XFER_OUT and m.peer and m.peer != ZERO and m.peer not in known and m.block > start and r in routers(m.block):
+                if change := outside(m.peer, m.block) - side(m.block).isdisjoint((m.peer, bundle.last_key.get(m.peer, m.peer))):
+                    out += change * worth((m.block, m.event_idx), m.alpha or 0, m.alpha or 0)
+    for c, since in known.items():
+        moves, went_in = _moves(bundle, c), {(h.block, h.idx): h.ended for h in _pay_hops(_ledger(bundle, tracing), 0, routers)[1] if h.dst == c}
+        for m in moves:
+            if m.kind is Kind.XFER_IN and m.alpha and m.peer in routers(m.block):
+                if (at := (m.block, m.event_idx)) > since:
+                    went_in[at] = m.alpha - (followed[at].free + followed[at].locked if at in followed else 0)
+                elif m.block > start:
+                    out -= worth(at, m.alpha, m.alpha)
+        if (own := _routers_stock(bundle, tracing, c, moves, since, routers)) and since[0] > start:
+            if not (whole := next((m.alpha for m in moves if (m.block, m.event_idx) == since), 0)):
+                raise Missing(f"the payout of {c} at block {since[0]} to its 10th wallet is without an amount")
+            out += worth(since, own, whole)
+        went_in[since] = went_in.get(since, 0) + _routers_stock(bundle, tracing, c, moves, since, routers)
+        for first, until in itertools.pairwise((0, *bundle.changes, bundle.block + 1)):                 # what the days took off: each owner with his own contracts
+            now = until - 1
+            back = returns([m for m in moves if m.block < until], side(now), routers(now), contracts(now), bundle.last_key) if c in contracts(now) else ()
+            out += math.fsum(worth((x.move.block, x.move.event_idx), x.alpha, x.move.alpha or 0) for x in back if x.move.block > start and x.move.block >= first)
+        out -= math.fsum(worth((m.block, m.event_idx), back, m.alpha or 0) for m, back in _sent_back(moves, since, went_in, _home(bundle)) if m.block > start)
+    return out
+
+
+def miner_pay(bundle: Bundle, w: Window, tracing: bool, s: Sets) -> Paid:
+    """what comes off the kept alpha. Tracing off: the owner's part by the accounts of that view"""
+    ledger, routers = _ledger(bundle, tracing), routers_at(bundle, s.routers)
+    by_router, direct = _pay_hops(ledger, w.start, routers)
+    if tracing:
+        router = _router_days(w, routers, "router_paid") + _routers_change(bundle, True, s, w.start, lambda _at, alpha, _whole: alpha)
+    else:
+        router = float(sum(h.ended for h in by_router))
+        for c, since in contracts_of([*bundle.members, *bundle.left]).items():
+            went_in = {(h.block, h.idx): h.ended for h in ledger.trail if h.pay and h.dst == c}
+            router -= sum(back for m, back in _sent_back(_moves(bundle, c), since, went_in, _home(bundle)) if m.block > w.start)
+    return Paid(router, float(sum(h.ended for h in direct)))
+
+
+def miner_pay_tao(bundle: Bundle, w: Window, tracing: bool, s: Sets) -> Paid:
+    """the same in TAO at the time of each transfer, for Core flow. The payouts of a router stand in full in both views (RULES 10.25)"""
+    def worth(at: tuple[int, int], alpha: int, whole: int) -> float:
+        if (tao := bundle.transfer_tao.get(at)) is None:
+            raise Missing(f"TAO value of the transfer at block {at[0]} not known")
+        return tao * alpha / whole
+    _by_router, direct = _pay_hops(_ledger(bundle, tracing), w.start, routers_at(bundle, s.routers))
+    return Paid(math.fsum(w.per_day("router_paid_tao")) + _routers_change(bundle, tracing, s, w.start, worth), math.fsum(worth((h.block, h.idx), h.ended, h.whole) for h in direct))
+
+
+def _ledger(bundle: Bundle, tracing: bool) -> Ledger:
+    if (ledger := bundle.ledgers.get(tracing)) is None:
+        raise Missing(bundle.missing.get("ledger", "the trail of the owner's alpha is not worked out"))
+    return ledger
+
+
+def _routers_of(bundle: Bundle) -> Side:
+    return routers_at(bundle, {m.coldkey for m in bundle.members if m.cls is Cls.ROUTER and m.sid == bundle.sid and _alive(m, bundle.block)})
+
+
+def _net(bundle: Bundle, view: View, s: Sets) -> Net:
     w = _window(bundle, view.days)
-    side = s.side if view.tracing else s.keys
-    routers = sorted({m.coldkey for m in bundle.members if m.cls is Cls.ROUTER and m.sid == bundle.sid and _alive(m, bundle.block)})
-    w.covered(side | set(routers) if view.tracing else side)
+    who = side_at(bundle, view.tracing, s)
+    collect = _routers_of(bundle)
+    routers = frozenset().union(*(collect(d.to_block) for d in w.days))
+    every = frozenset().union(*(who(d.to_block) for d in w.days))
+    w.covered((lambda block: who(block) | collect(block)) if view.tracing else who)
     issued = w.total("new_alpha") / RAO
     if issued <= 0:
         raise Missing("no new alpha in the window")
-    mined = w.wallets("mined", (side | set(routers)) if view.tracing else side - set(routers))
-    locks = side_locks(bundle, w, s, side)
-    undone: Mapping[str, float] = locks.walked.undone if locks.walked else {}             # locked alpha that was paid out and came back
-    burned = w.wallets("recycled", side)
-    group = {ck: "owner_key" if ck in s.keys else "controlled" for ck in side | set(routers)}
-    group |= {me: group[ck] for ck in sorted(side, key=lambda ck: ck in s.keys) if (me := bundle.lock_life.party(ck) if bundle.lock_life else ck) not in group or ck in s.keys}      # the walk names a wallet by its last key
-    rows = [{"coldkey": ck, "group": group[ck], "new_locks": locks.new.get(ck, 0.0) / RAO}
+    mined = w.wallets("mined", (lambda block: who(block) | collect(block)) if view.tracing else (lambda block: who(block) - collect(block)))
+    locks = side_locks(bundle, w, s, view.tracing)
+    paid = miner_pay(bundle, w, view.tracing, s)
+    burned = w.wallets("recycled", who)
+    group = {ck: "owner_key" if ck in s.keys else "controlled" if ck in s.side or ck in collect(w.block) else "former_owner" for ck in every | routers}
+    group |= {me: group[ck] for ck in sorted(every, key=lambda ck: ck in s.keys) if (me := bundle.lock_life.party(ck) if bundle.lock_life else ck) not in group or ck in s.keys}      # the walk names a wallet by its last key
+    rows = [{"coldkey": ck, "group": group.get(ck, "former_owner"), "new_locks": locks.new.get(ck, 0.0) / RAO}
             | ({"start_key": locks.start_key[ck]} if ck in locks.start_key else {}) for ck in sorted(locks.new.keys() | locks.start_key.keys())]
-    if view.tracing:
-        if ledger is None:
-            raise Missing("paid wallets not measured")
-        rows += paid_lock_rows(bundle, w, s, ledger, locks.walked)
-    release = locks.release / RAO + sum(r.get("release", 0.0) for r in rows)
+    release = locks.release / RAO
     parts: dict[str, float | None] = {
         "owner_slot": w.total("owner_slot") / RAO, "self_mining": sum(v for k, v in mined.items() if k not in routers) / RAO,
         "router_mining": sum(v for k, v in mined.items() if k in routers) / RAO, "lock_release": release,
-        "router_paid": (router_payouts(w, routers, view.tracing) - undone.get(PAID, 0.0)) / RAO, "payroll": (sum(w.wallets("payroll", side).values()) - undone.get(WAGE, 0.0)) / RAO,
+        "router_paid": paid.router / RAO, "payroll": paid.direct / RAO,
         "recycled_events": sum(burned.values()) / RAO, "new_alpha": issued}
     gross = sum(parts[k] or 0.0 for k in ("owner_slot", "self_mining", "router_mining"))
     fixed = gross + release - (parts["router_paid"] or 0.0) - (parts["payroll"] or 0.0)
     new = sum(r["new_locks"] for r in rows)
     rows += [{"coldkey": ck, "group": group[ck], "mined": v / RAO, "router": ck in routers} for ck, v in mined.items()]
     rows += [{"coldkey": ck, "group": group[ck], "recycled": v / RAO} for ck, v in burned.items()]
-    if view.tracing:
-        rows += linked_miners(w, s)
+    rows += linked_miners(bundle, w, view, s)
     try:
-        take: float | None = validator_take(w, side) / RAO
+        take: float | None = w.take(who) / RAO
         top, why_take = 0.0, ""
     except Missing as why:
         take, top, why_take = None, w.total("validator_slot") / RAO, str(why)
@@ -630,7 +719,7 @@ def _cut_grade(value: float | None, nothing: bool) -> int | None:
     return CUT_BEST if nothing else RULES.check_grade("nc", value)
 
 
-def owner_cut_lock(bundle: Bundle, view: View, s: Sets | None = None, ledger: Mapping[str, Paid] | None = None) -> CheckValue:
+def owner_cut_lock(bundle: Bundle, view: View, s: Sets | None = None) -> CheckValue:
     """Owner cut lock of one view. When only the validator take is not read, the check is computed with none of it and with the whole
     validator slot: the same answer at both ends is the answer (nothing new was locked = 0 whatever the net is); otherwise the value is
     None and parts carry grade_lo / grade_hi, the lowest and highest grade it can have."""
@@ -638,9 +727,7 @@ def owner_cut_lock(bundle: Bundle, view: View, s: Sets | None = None, ledger: Ma
     try:
         if not s.keys:
             raise Missing("no owner key")
-        if ledger is None and view.tracing:
-            ledger = paid_ledger(bundle, s)
-        n = _net(bundle, view, s, ledger)
+        n = _net(bundle, view, s)
     except (Missing, RULES.MissingInput) as why:
         return CheckValue(None, None, why_null=str(why))
     if n.take is not None:
@@ -674,11 +761,11 @@ def _at_grade(g: int) -> CheckValue:
 CORE_LEGS = ("owner", "miner_emission", "router_paid", "payroll", "chain_buys", "root_sells")
 
 
-def _miner_emission(w: Window, side: Iterable[str]) -> list[float]:
+def _miner_emission(w: Window, side: Side) -> list[float]:
     """per day the TAO value of what outside miners were paid: min(their share of the incentive, what the chain did not hold back) x slot"""
-    out, who = [], sorted(side)
+    out = []
     for d in w.days:
-        p, day = d.parts, 0.0
+        p, day, who = d.parts, 0.0, sorted(side(d.to_block))
         for i in range(int(p.get("pieces") or 1)):
             at = f"@{i}" if i else ""
             need = [p.get(k + at) for k in ("miner_tao", "withheld", "inc_owner_hotkey")]
@@ -698,15 +785,14 @@ def core_flow(bundle: Bundle, view: View, flow: CheckValue, s: Sets | None = Non
     legs: dict[str, float | None] = dict.fromkeys(CORE_LEGS)
     try:
         w = _window(bundle, view.days)
-        side = (s.side if view.tracing else s.keys)
-        routers = {m.coldkey for m in bundle.members if m.cls is Cls.ROUTER and m.sid == bundle.sid and _alive(m, bundle.block)}
+        who = side_at(bundle, view.tracing, s)
+        collect = _routers_of(bundle)
         if "never started" in (why_not := bundle.missing.get(f"pool_start:{view.days}", "")):
             raise Missing(why_not)
-        w.covered(side | routers)
-        paid, bought, sold = w.per_day("router_paid_tao"), w.per_day("chain_buys_tao"), w.per_day("root_sells_tao")
-        payroll = [w.per_day("payroll_tao", f"payroll_tao:{ck}") for ck in sorted(side - routers)]
-        days = {"miner_emission": [-x / RAO for x in _miner_emission(w, side | routers)], "router_paid": [-x / RAO for x in paid],
-                "payroll": [-math.fsum(x) / RAO for x in zip(*payroll, strict=True)] or [0.0] * len(w.days), "chain_buys": [x / RAO for x in bought], "root_sells": [-x / RAO for x in sold]}
+        w.covered(lambda block: who(block) | collect(block))
+        paid, bought, sold = miner_pay_tao(bundle, w, view.tracing, s), w.per_day("chain_buys_tao"), w.per_day("root_sells_tao")
+        days = {"miner_emission": [-x / RAO for x in _miner_emission(w, lambda block: who(block) | collect(block))], "router_paid": [-paid.router / RAO],
+                "payroll": [-paid.direct / RAO], "chain_buys": [x / RAO for x in bought], "root_sells": [-x / RAO for x in sold]}
         legs |= {k: math.fsum(v) for k, v in days.items()}
         if flow.value is None or flow.parts.get("tao") is None:
             raise Missing(f"Owner flow: {flow.why_null or 'no TAO total'}")

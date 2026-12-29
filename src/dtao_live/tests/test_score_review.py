@@ -2,16 +2,14 @@
 from __future__ import annotations
 
 import copy
-import random
 
 import pytest
 
-from dtao_live import score as score_mod
 from dtao_live.bundles import Reads, carry_swaps, rekey, score_all
 from dtao_live.events import moves_of_block
 from dtao_live.model import CheckValue, Cls, Kind, Member, Move, SubnetId, View
-from dtao_live.score import RULES, flow_check, paid_ledger, score, sets_of
-from dtao_live.tests.test_score import B, BIG, CTRL, HOP, HOT, KEY, OPEN, PAID, SID, START, bundle, key, move, paid, sent, wallet
+from dtao_live.score import flow_check, score, sets_of
+from dtao_live.tests.test_score import B, BIG, CTRL, HOP, HOT, KEY, OPEN, OTHER, SID, START, bundle, followed, key, move, sent, wallet
 from dtao_live.tests.test_score_bundles import DOC, NEW, OLD, OWNER, SD, SWAP, SWAPS, mv
 from dtao_live.tests.test_score_bundles import KEY as K5
 from dtao_live.tests.test_score_bundles import SID as S5
@@ -58,44 +56,11 @@ def test_03_an_owner_of_the_hotkey_that_was_not_read_nulls_every_check() -> None
 
 def test_03_the_scorer_itself_checks_the_owner() -> None:
     b = bundle()
-    b.owner_coldkey = PAID
+    b.owner_coldkey = OTHER
     assert score(b, OPEN)[View.K30].flow.value is None and score(b, OPEN)[View.K30].cut.value is None
 
 
-# ---------------------------------------------------------------- 4
-A1, A2 = (B - 5000, 1), (B - 4000, 2)
-
-
-def test_04_every_payment_of_the_evidence_must_be_in_the_moves() -> None:
-    ms = [*sent(KEY, PAID, 100, *A1), move(PAID, Kind.SELL, 1000, 100, B - 50)]
-    c = flow_check(bundle([key(), paid(PAID, A1, A2)], moves=ms), View.L30)
-    assert c.value is None and str(A2[0]) in (c.why_null or "")
-    assert flow_check(bundle([key(), paid(PAID, A1)], moves=ms), View.L30).value is not None
-
-
-def test_04_also_for_a_passed_on_wallet() -> None:
-    ms = [*sent(KEY, PAID, 100, *A1), *sent(PAID, HOP, 50, *A2), move(HOP, Kind.SELL, 1000, 100, B - 50)]
-    lost = (B - 3000, 3)
-    assert flow_check(bundle([key(), paid(PAID, A1), paid(HOP, A2, lost, cls=Cls.PASSED_ON)], moves=ms), View.L30).value is None
-    assert flow_check(bundle([key(), paid(PAID, A1), paid(HOP, A2, cls=Cls.PASSED_ON)], moves=ms), View.L30).value is not None
-
-
-def test_04_index_convention_members_and_moves_use_the_same_numbering() -> None:
-    """event_idx is the number events.py gives the move: the position in the stored list, or the chain's own index when the event carries it.
-    Either works when members and moves come from the same store; a mix is found out, never skipped."""
-    raw = [("Balances.Transfer", ["0x" + "1" * 64, "0x" + "3" * 64, "5"]),
-           ("SubtensorModule.StakeRemoved", ["0x" + "1" * 64, "0x" + "9" * 64, "9", "90", 5, "0"]),
-           ("SubtensorModule.StakeAdded", ["0x" + "3" * 64, "0x" + "9" * 64, "9", "90", 5, "0"]),
-           ("SubtensorModule.StakeTransferred", ["0x" + "1" * 64, "0x" + "3" * 64, "0x" + "9" * 64, 5, 5, "9"])]
-    listed = [{"name": n, "args": a, "extrinsicIndex": 1} for n, a in raw]
-    chain = [e | {"eventIndex": i + 40} for i, e in enumerate(listed)]
-    at = B - 5000
-    for events, idx, ok in ((listed, 3, True), (chain, 43, True), (chain, 3, False), (listed, 43, False)):
-        ms = moves_of_block(at, events, lambda _n, _b: SID)
-        c = flow_check(bundle([key(), paid(PAID, (at, idx))], moves=ms), View.L30)
-        assert (c.value is not None) is ok
-
-
+# ---------------------------------------------------------------- 4: a payment of the evidence that is not in the moves. No check reads the rows of payments any more, the ledger walks the moves
 # ---------------------------------------------------------------- 5
 def test_05_swaps_are_followed_per_wallet_not_per_row() -> None:
     def row(ck: str, block: int, sign: str = "") -> Member:
@@ -135,26 +100,11 @@ def test_06_a_check_at_zero_in_every_combination_decides_without_the_cut() -> No
 
 
 # ---------------------------------------------------------------- 7
-def test_07_large_receipts_do_not_trip_the_float_check_and_small_ones_are_bit_equal() -> None:
-    rnd, tripped = random.Random(1), 0
-    for _ in range(3000):
-        size = rnd.choice((10, 1e4, 1e6, 1e6, 5e6))
-        receipts = [(rnd.randrange(500), round(rnd.uniform(0, size), 9)) for _ in range(rnd.randrange(1, 40))]
-        sales = [(rnd.randrange(400, 1000), round(rnd.uniform(0, 500), 9), round(rnd.uniform(0, 2 * size), 9)) for _ in range(rnd.randrange(1, 40))]
-        returned = rnd.choice((0.0, round(rnd.uniform(0, size), 9)))
-        got = score_mod.paid_sales(receipts, returned, sales, 300)
-        try:
-            assert got == RULES.paid_sales_counted(receipts, returned, sales, 300)
-        except AssertionError as e:
-            assert e.args and isinstance(e.args[0], tuple), "the wrapper differs from the rule"
-            tripped += 1
-    assert tripped > 50                                  # the original does fail on these: otherwise this test shows nothing
-
-
-def test_07_the_whole_return_in_other_pieces_is_not_paid() -> None:
-    ms = [*sent(KEY, PAID, 0.1, B - 5000, 1), *sent(KEY, PAID, 0.2, B - 4999, 2), *sent(PAID, KEY, 0.3, B - 4000, 3)]
-    b = bundle([key(), paid(PAID, (B - 5000, 1), (B - 4999, 2))], moves=ms)
-    assert not paid_ledger(b, sets_of(b))[PAID].paid
+def test_07_the_whole_return_in_other_pieces_leaves_an_empty_account() -> None:
+    """0.1 and 0.2 are not 0.3 in floats; the account counts rao"""
+    ms = [*sent(KEY, OTHER, 0.1, B - 5000, 1), *sent(KEY, OTHER, 0.2, B - 4999, 2), *sent(OTHER, KEY, 0.3, B - 4000, 3), move(OTHER, Kind.SELL, 1, 100, B - 50)]
+    b = followed([key()], ms)
+    assert b.ledgers[False].accounts[OTHER].held == 0 and flow_check(b, View.L30).value == flow_check(b, View.K30).value == 0
 
 
 def test_07_one_broken_subnet_gets_nulls_with_the_reason_and_the_others_their_score() -> None:
@@ -244,21 +194,20 @@ def test_12_an_unknown_order_type_is_an_error() -> None:
 
 # ---------------------------------------------------------------- 14, 15
 def test_14_the_options_of_several_pending_rows_are_joined() -> None:
-    a, h = (B - 5000, 1), (B - 4000, 2)
-    rows = [key(), paid(PAID, a), Member(SID, HOP, Cls.PENDING, h[0], sign="unsettled_pass_on", evidence=(h,)),
-            Member(SID, HOP, Cls.PENDING, h[0], sign="")]
-    b = bundle(rows, [wallet(KEY, 20_000, 20_000), wallet(HOP, 9_000)], [*sent(KEY, PAID, 100, *a), *sent(PAID, HOP, 100, *h)])
+    """an open pass-on decides nothing any more; the possible control link beside it does"""
+    h = (B - 4000, 2)
+    rows = [key(), Member(SID, HOP, Cls.PENDING, h[0], sign="unsettled_pass_on", evidence=(h,)), Member(SID, HOP, Cls.PENDING, h[0], sign="")]
+    b = followed(rows, [*sent(KEY, OTHER, 100, B - 5000, 1), *sent(OTHER, HOP, 100, *h)], [wallet(KEY, 20_000, 20_000), wallet(HOP, 9_000)])
     seen = set()
 
     def cut_of(x, _view):
-        s = sets_of(x)
-        seen.add("side" if HOP in s.side else "passed" if HOP in s.evidence else "none")
+        seen.add("side" if HOP in sets_of(x).side else "none")
         return CheckValue(100.0, 5)
-    for r in (rows, rows[:2] + rows[:1:-1]):
+    for r in (rows, rows[:1] + rows[:0:-1]):
         seen.clear()
         b.members = r
         assert score(b, OPEN, cut_of=cut_of)[View.L30].grade is None               # controlled: Rug risk changes
-        assert seen == {"side", "passed", "none"}
+        assert seen == {"side", "none"}
 
 
 assert HOT and START

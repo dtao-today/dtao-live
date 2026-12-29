@@ -65,6 +65,6 @@ def read_day(link: Link, block: int, netuids: Iterable[int]) -> dict[int, int]:
     r = PinnedReader(link, pin_older(link, block))
     got = r.storage(list(keys.values()))
     if empty := [k for k in keys.values() if not (got[k] or b"").strip(b"\0")]:
-        if PinnedReader(link.second(), r.pin).storage(empty) != {k: got[k] for k in empty}:
+        if PinnedReader(link.second(), r.pin).storage(empty, again=True) != {k: got[k] for k in empty}:
             raise ReadError("two reads of the slow price differ")
     return {n: v for n, k in keys.items() if (v := int.from_bytes(got[k] or b"", "little", signed=True)) > 0}

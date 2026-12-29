@@ -18,8 +18,11 @@ from dtao_live.chain_news import ChainNews
 from dtao_live.cycle import Cycle
 from dtao_live.db.store import EventStore
 from dtao_live.follower import Follower, ThreadFetch
+from dtao_live.ledger_feed import LedgerFeed
+from dtao_live.ledger_reads import LedgerReads
 from dtao_live.model import Cls, Kind, Member, PoolPoint, SubnetId, View
-from dtao_live.nodes import Nodes, Stop
+from dtao_live.nodes import Nodes
+from dtao_live.owner_trail import Trail
 from dtao_live.pgsource import PgSource
 from dtao_live.reads import Link, Pin, ReadError, key_netuid, read_state
 from dtao_live.settings import Settings
@@ -99,7 +102,11 @@ class World:
         self.svc = SV.Service(self.settings, self.source, self.nodes, self.states, self.alerts, follower, Cycle(self.source, self.nodes, self.states, self.settings),
                               publish.Publisher(publish.FolderSink(folder / "out"), Sent(self)), clock=lambda: self.now)
         follower.on_commit = self.svc.on_commit
-        self.svc.news = ChainNews(self.source, self.nodes, lambda text: self.alerts.teller.send(text, True), self.alerts.teller.tag, decode=lambda *a: self.svc.follower.decode(*a), clock=lambda: self.now)
+        self.ledger = self.svc.cycle.ledger = LedgerReads(self.source.points, self.nodes, lambda: self.now)
+        nothing = Trail(0, REG, REG, REG, {}, {}, {}, {}, {}, {}, {})                            # the file of the release: here every answer comes from events and reads
+        self.source.trail = LedgerFeed(self.source, (), (), nothing, self.ledger.answer, self.ledger.read)
+        self.svc.strict = True                                  # an error of a part is an error of the test
+        self.svc.news = ChainNews(self.source, self.nodes, lambda text, loud: self.alerts.teller.send(text, loud), self.alerts.teller.tag, decode=lambda *a: self.svc.follower.decode(*a), clock=lambda: self.now)
         self.out = folder / "out"
         self.seed(store)
 
@@ -115,8 +122,15 @@ class World:
             self.source.points.save_state(read_state(Link(self.node.connect), self.start, [(r.sid.netuid, r.coldkey) for r in rows], at=Pin(self.start, TR.h(self.start))), "snapshot")
             pools = [p for p in self.source.points.load_state(self.start).pools.values() if p]
             self.source.points.keep_pools(dataclasses.replace(p, block=self.start - d * 7200 + k * 7200 - 3600) for p in pools for d in (30, 180) for k in range(25))          # what the release brings along
+        self.source.points.set_lock_cursor(10**9)               # no lock moves in these tests; test_lock_moves has its own mark
         self.svc.follower.start()
         self.svc.news.start()
+
+    def cycle(self):
+        """as after a new start"""
+        out = Cycle(self.source, self.nodes, self.states, self.settings)
+        out.ledger = self.ledger
+        return out
 
     def step(self, blocks=10, seconds=120, deep=False):
         self.chain.head += blocks
@@ -441,7 +455,7 @@ def test_status_page_has_states_and_no_address(w):
     assert json.loads(doc)["subnets"]["5"]["status"] == "quarantined" and "5 of 6 ok" in page
 
 
-def test_the_daily_value_stays_when_a_counted_wallet_locks_and_ends_after_36_hours(w, monkeypatch):
+def test_the_daily_value_stays_when_a_counted_wallet_locks_and_after_36_hours_the_last_score_is_held(w, monkeypatch):
     from dtao_live.model import CheckValue
     for v in View:
         w.source.points.keep_check(SubnetId(1, REG), v, "cut", START, CheckValue(60.0, 4), "snapshot")
@@ -452,8 +466,9 @@ def test_the_daily_value_stays_when_a_counted_wallet_locks_and_ends_after_36_hou
     w.step()
     assert w.view(1)[3] == 60.0 and w.view(1)[0] is not None                                # "as of the last daily update"
     monkeypatch.setattr(CY, "KEEP_DAILY", w.chain.head + 5 - START)
+    was = w.chain.head
     w.step()
-    assert w.view(1)[3] is None and "older than 36 hours" in w.svc.outcome.results[0].cut.why_null and w.svc.shown.held == {}
+    assert "older than 36 hours" in w.svc.outcome.results[0].cut.why_null and w.view(1)[3] == 60.0 and {h.block for (s, _v), h in w.svc.shown.held.items() if s.netuid == 1} == {was}
 
 
 def test_the_service_shows_life_in_every_long_part(w, monkeypatch):
@@ -477,10 +492,17 @@ def test_each_disk_has_its_own_alert_and_its_own_stop(w, monkeypatch):
     w.svc.resources()
     w.alerts.tick()
     assert len(w.sent) == 1 and "Only 3 GB free on the disk of the backups" in w.sent[0]
-    free.update(database=41.0, backups=200.0)
-    with pytest.raises(Stop, match="disk of the database"):
-        w.svc.resources()
+    free.update(database=41.0, backups=200.0)                                       # audit of 28 Dec 2026: one such reading ended the service for good
+    at = w.live()["block"] if (w.out / "live.json").exists() else None
+    assert w.step(deep=True) is False and w.svc.full and (w.out / "live.json").exists() is (at is not None) and w.source.store.cursor()[0] < w.chain.head
+    w.svc.care()
+    assert "Nothing new is written until there is more room" in w.alerts.open()["disk:database"].text
+    free.update(database=43.0)
+    assert w.step() is False, "2 GB more than the limit first"
     free.update(database=200.0)
+    assert w.step(deep=True) and not w.svc.full and w.live()["block"] == w.chain.head
+    w.svc.care()
+    assert "disk:database" not in w.alerts.open()
     free.update(backups=41.0)
     status_page.write(w.svc)
     assert json.loads(Path(w.settings.status_dir, "status.json").read_text())["disk_free_gb"] == {"database": 200, "backups": 41}
@@ -527,10 +549,23 @@ def test_a_subnet_before_trading_has_its_price_and_its_price_change(quiet):
 
 def test_the_first_price_of_an_earlier_subnet_is_not_used(quiet):
     w = quiet
-    w.svc.first_prices["3"]["reg"] = REG - 1000
+    w.svc.first_prices["3"]["reg"] = REG - 1000                                          # its price of 1 rao would be +5,000,000,000%
     w.step(deep=True)
     row = w.live()["subnets"]["3"]
-    assert row["price"] == 0.05 and row["show"]["ch"] == {"30": None, "180": None}
+    assert row["price"] == 0.05 and row["show"]["ch"]["30"] == row["show"]["ch"]["180"] == ["+25%", "up"]        # from our own reads
+    w.svc.first_prices = {}                                                              # an installation without a site
+    w.step(seconds=700)
+    assert w.live()["subnets"]["3"]["show"]["ch"]["30"] == ["+25%", "up"]
+
+
+def test_a_young_subnet_before_trading_has_the_price_change_since_its_registration():
+    """SN142: registered after the site was built, or in an installation without a site: its price change was missing"""
+    from dtao_live import first_prices as FP
+    sid, block = SubnetId(142, 9_800_000), 9_822_000
+    out = FP.of({}, [sid], block, {30: {142: 7}, 180: {142: 7}})
+    assert out == {"142": {"reg": 9_800_000, "30": 7, "180": 7, "start": {"30": 9_800_000, "180": 9_800_000}}}
+    assert FP.of({"142": {"reg": 5, "30": 1, "start": {"30": 5}}}, [sid], block, {30: {142: 7}})["142"] == {"reg": 9_800_000, "30": 7, "start": {"30": 9_800_000}}
+    assert FP.of({}, [sid], block, {30: {}, 180: {}}) == {}                             # nothing read: no price change, never a guess
 
 
 @pytest.mark.parametrize("fault", ["activation", "price"])
@@ -596,7 +631,7 @@ def test_a_restart_in_the_middle_goes_on_with_the_others(w, monkeypatch):
     done = small_steps(w, monkeypatch)
     w.step(blocks=310)
     old = w.svc.cycle
-    w.svc.cycle = Cycle(w.source, w.nodes, w.states, w.settings)                         # a new process: the stored lists tell which subnets had their turn
+    w.svc.cycle = w.cycle()                         # a new process: the stored lists tell which subnets had their turn
     w.svc.__post_init__()
     assert {n for n, (_sid, at) in old.searched.items() if w.now - at < 600} == {1, 2}
     more = small_steps(w, monkeypatch)
@@ -609,13 +644,13 @@ def test_restarts_after_every_cycle_still_reach_every_subnet(w, monkeypatch):
     """with the search times only in memory, the high numbers never had their turn, and no alert said so"""
     done = []
     for blocks in (310, 10, 10):
-        w.svc.cycle = Cycle(w.source, w.nodes, w.states, w.settings)
+        w.svc.cycle = w.cycle()
         w.svc.__post_init__()
         got = small_steps(w, monkeypatch)
         w.step(blocks=blocks)
         done += got
     assert sorted(done) == [1, 2, 3, 4, 5, 6]
-    w.svc.cycle = Cycle(w.source, w.nodes, w.states, w.settings)
+    w.svc.cycle = w.cycle()
     w.svc.__post_init__()
     small_steps(w, monkeypatch, most=0)
     w.now += 5 * 3600
@@ -642,8 +677,13 @@ def test_a_stop_in_the_middle_of_the_search_ends_the_pass_and_stores_nothing(w, 
     assert w.svc.pass_once() and w.svc.points.last_state_block() == w.chain.head
 
 
+def test_an_error_in_the_list_of_all_hotkeys_does_not_end_the_full_search():
+    assert not SV.listed(SimpleNamespace(cycle=SimpleNamespace(whole_hotkeys=lambda: 1 / 0)))
+    assert SV.listed(SimpleNamespace(cycle=SimpleNamespace(whole_hotkeys=lambda: True)))
+
+
 def test_once_tries_the_missing_blocks_three_times_and_says_when_it_fails(monkeypatch, capsys):
-    tries, ended = [], [False, ReadError("no node answers"), True]
+    tries, ended, missing = [], [False, ReadError("no node answers"), True], [False]
 
     def catch_up():
         x = ended[len(tries)]
@@ -651,7 +691,7 @@ def test_once_tries_the_missing_blocks_three_times_and_says_when_it_fails(monkey
         if isinstance(x, Exception):
             raise x
         return x
-    svc = SimpleNamespace(follower=SimpleNamespace(start=lambda: 1, behind=lambda: 40), nodes=SimpleNamespace(poll=lambda: 1, head=9), catch_up=catch_up, pass_once=lambda deep: True, outcome="x", outdated=lambda: False, wait_for_parts=lambda: None, prices=None,
+    svc = SimpleNamespace(follower=SimpleNamespace(start=lambda: 1, behind=lambda: 40), nodes=SimpleNamespace(poll=lambda: 1, head=9), catch_up=catch_up, pass_once=lambda deep: True, outcome="x", pools_missing=lambda: missing[0], outdated=lambda: False, wait_for_parts=lambda: None, prices=None,
                           cycle=SimpleNamespace(whole_hotkeys=lambda: did.append("list") or True))
     did = []
     monkeypatch.setattr(SV, "build", lambda _s: svc)
@@ -659,13 +699,47 @@ def test_once_tries_the_missing_blocks_three_times_and_says_when_it_fails(monkey
     monkeypatch.setattr(SV, "summary", lambda *_a: "summary")
     monkeypatch.setattr(SV.status_page, "write", lambda _s: did.append("status"))
     monkeypatch.setattr(SV.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(SV.nodes_._pace, "patience", 0.0)
+    monkeypatch.setattr(SV.nodes_._pace, "gap", 0.0)
     assert SV.cmd_once(None, True) == 0 and len(tries) == 3 and did == ["daily", "list", "status"] and "summary" in capsys.readouterr().out
+    assert SV.nodes_._pace.patience == 0, "without a limit (our own host): a refusal goes to the next node at once"
+    tries.clear()
+    did.clear()
+    SV.nodes_._pace.gap = 0.2                                                            # calls_s = 5, as every new installation has it
+    assert SV.cmd_once(None, True) == 0 and SV.nodes_._pace.patience == 900, "a node that refuses too many requests is waited for, as in the bootstrap"
+    capsys.readouterr()
     tries.clear()
     did.clear()
     ended[:] = [False] * 3
     assert SV.cmd_once(None, True) == 1 and len(tries) == 3 and did == ["status"]
     said = capsys.readouterr().out
-    assert "STOP: 40 blocks are still missing after 3 tries" in said and "summary" not in said
+    assert "STOP: 40 blocks are still missing. The lines above say why." in said and "summary" not in said
+    tries.clear()                                                                       # a node that refuses now and then: a try that brought blocks is none of the three
+    left = [40, 40, 30, 20, 20, 10, 0]
+    svc.follower.behind = lambda: left.pop(0) if len(left) > 1 else left[0]
+    ended[:] = [False] * 5 + [True]
+    assert SV.cmd_once(None, True) == 0 and len(tries) == 6 and "10 blocks are still to come, it goes on" in capsys.readouterr().out
+    now, step = [0.0], [0]                                                               # one that gives a few blocks at a time, as many as the chain makes: it ends after an hour
+    monkeypatch.setattr(SV.time, "monotonic", lambda: now[0])
+
+    def slow():
+        now[0] += 60 * 10
+        step[0] += 1
+        return False
+    svc.catch_up, svc.follower.behind = slow, lambda: 40 + step[0] % 2
+    assert SV.cmd_once(None, True) == 1 and 6 <= step[0] <= 8
+    said = capsys.readouterr().out
+    assert "for an hour the chain has been going on as fast as the node gives its blocks" in said and "blocks are still missing" in said
+    step[0] = 0
+    svc.follower.behind = lambda: 400 - step[0]                                          # slow, but it comes closer: it may take a day
+    svc.catch_up = lambda: slow() or step[0] >= 100
+    assert SV.cmd_once(None, True) == 0 and step[0] == 100
+    capsys.readouterr()
+    svc.catch_up, svc.follower.behind = catch_up, lambda: 40
+    tries.clear()                                                                       # the blocks are there, the price pools are not: nothing is published, and the exit code says so
+    ended[:], missing[0] = [True], True
+    assert SV.cmd_once(None, True) == 1 and "NO VALUES YET" in capsys.readouterr().out
+    missing[0] = False
     tries.clear()
     ended[:] = [ReadError("no node answers")] * 3
     svc.nodes.head = 0
@@ -761,10 +835,9 @@ def test_a_node_without_the_miner_deposits_does_not_hold_the_scores_when_another
 def test_when_no_node_reads_the_miner_deposits_the_last_settled_scores_stay_and_the_next_block_asks_again(w):
     w.step(blocks=80, deep=True)
     before, (_asked, again) = w.view(1), no_deposits(w.state)
-    w.step(blocks=80, deep=True)
-    st, r = w.svc.outcome.state, next(r for r in w.svc.outcome.results if r.sid.netuid == 1)
-    assert st.wallets[1, TR.ck(1001)].miner_deposit is None and r.rug.value is None and r.grade is None and "deposit" in r.rug.why_null
-    assert w.view(1) == before and w.svc.audit().ok and w.svc.blocked() is None
+    online = w.live()["block"]
+    assert w.step(blocks=80, deep=True) is False and "miner deposits cannot be read at any node" in w.alerts.open()["events:read"].text
+    assert w.view(1) == before and w.live()["block"] == online and w.svc.audit().ok and w.svc.blocked() is None
     again()
     w.step(blocks=80, deep=True)
     assert w.svc.outcome.state.wallets[1, TR.ck(1001)].miner_deposit == 0 and w.view(1)[2] is not None and w.view(1)[0] is not None
@@ -775,8 +848,7 @@ def test_deposits_in_another_form_do_not_end_the_pass(w, monkeypatch, fault):
     monkeypatch.setattr(CY, "read_deposits", lambda _r: (_ for _ in ()).throw(fault))
     keys = w.state.keys
     monkeypatch.setattr(w.state, "keys", lambda head: (_ for _ in ()).throw(ConnectionError("no answer")) if head == TR.DEPOSITS else keys(head))
-    w.step(blocks=80, deep=True)
-    assert "deposits" in w.svc.outcome.state.missing and next(r for r in w.svc.outcome.results if r.sid.netuid == 1).rug.value is None
+    assert w.step(blocks=80, deep=True) is False and "miner deposits cannot be read at any node" in w.alerts.open()["events:read"].text
 
 
 def test_the_clean_up_behind_an_audit_goes_on_between_the_scores(w, monkeypatch):

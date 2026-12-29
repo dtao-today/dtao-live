@@ -128,6 +128,12 @@ def test_the_window_starts_of_a_score_block(p):
     assert st.pool_starts[30][7].price_rao == pytest.approx(at[A + 1000].price_rao, rel=1e-4)
     assert st.pool_starts[30][8] == st.pool_starts[180][8] == first and st.pool_starts[30][9] is None and st.pool_starts[180][7] is None
     assert st.idle_starts[30] == {9: round(100 * math.exp(math.log(1.21) / 3))} and st.idle_starts[180] == {}
+    new = SubnetId(10, block - 3 * 7200)                                                # registered 3 days ago, first read half a day later: both windows start at its registration
+    p.keep_pools([PoolPoint(new, block - 5 * 3600, 0, 0, 0, 0, 0, 77)])
+    late = State(block, "0x", subnets={9: Subnet(idle, None, None, None), 10: Subnet(new, None, None, None), 11: Subnet(SubnetId(11, block - 9), None, None, None)})
+    late.starts = window_starts(late.subnets, block, (30, 180))
+    grid(p, trades).fill(late)
+    assert late.idle_starts == {30: {9: st.idle_starts[30][9], 10: 77}, 180: {10: 77}}   # SN11: nothing read yet
     assert st.missing["pool_start_30:9"] == "trading never started" and "no pool of our own" in st.missing["pool_start_180:7"] and "pool_start_30:7" not in st.missing
 
 
@@ -168,6 +174,36 @@ def test_a_subnet_registered_today_has_a_price_change_from_its_first_read_on(p):
     p.keep_pools([PoolPoint(SID, A + 200, 0, 0, 0, 0, 0, 40), PoolPoint(SID, A + 5000, 0, 0, 0, 0, 0, 44)])
     g = grid(p, [])
     assert g.idle([(SID, A), (SID, A + 200), (SID, A + 200 - G.APART - 1)]) == {(7, A): 40, (7, A + 200): 40}
+
+
+def _point(p, x, start):
+    with p.conn.transaction():
+        p.conn.execute("INSERT INTO pool_point (netuid, reg_block, block, tao_in, alpha_in, alpha_out, alpha_burned, protocol_alpha, price_rao, is_start) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                       (7, 100, x.block, x.tao_in, x.alpha_in, x.alpha_out, 0, 0, x.price_rao, start))
+
+
+def test_a_start_that_was_worked_out_is_no_read(p):
+    """the 44 rows of 0.2.9 to 0.2.15: at every start of the service, window starts of the score blocks were copied into empty hours of the grid as if they had been read"""
+    at, _trades = chain(1300)
+    p.keep_pools([at[A]])
+    _point(p, at[A + 320], True)
+    _point(p, at[A + 700], False)
+    assert p.fill_grid() == 1 and p.fill_grid() == 0 and p.grid_blocks(0) == {SID: [A, A + 700]}
+
+
+def test_a_start_is_worked_out_again_when_the_grid_has_more_reads(p):
+    """a 30-day start of today is a 180-day start in 150 days, and by then the hours around it are there. The one stored before counts only where the grid does not reach"""
+    at, trades = chain(3000)
+    b = A + 1500
+    wrong = PoolPoint(SID, b, at[b].tao_in * 2, at[b].alpha_in, at[b].alpha_out, 0, 0, at[b].price_rao * 2)
+    _point(p, wrong, True)
+    p.keep_pools([at[A]])
+    assert grid(p, trades).at([(SID, b)])[0][7, b] == wrong                           # nothing after it: no better one
+    p.keep_pools([at[b - 200], at[b + 100]])
+    got = grid(p, trades).at([(SID, b)])[0][7, b]
+    assert got.tao_in == pytest.approx(at[b].tao_in, rel=1e-4) and got.price_rao == pytest.approx(at[b].price_rao, rel=1e-4)
+    _point(p, at[b + 7], False)
+    assert grid(p, trades).at([(SID, b + 7)])[0][7, b + 7] == at[b + 7]               # a score block is a read
 
 
 def test_hours_that_an_older_release_scored_come_into_the_grid(p):

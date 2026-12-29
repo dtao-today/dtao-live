@@ -1,7 +1,8 @@
 """Finalized blocks -> Postgres, in order, complete, once.
 
 A block is taken only when: the hash comes from the node's finalized chain, the state read at that hash says the same block number, the
-decoded events are as many as System.EventCount (never 0), and its parent is the block before it. Blocks are read in parallel, oldest
+decoded events are as many as System.EventCount (never 0), and its parent is the block before it. A block whose events no node's answer can be decoded of is kept with a mark in
+their place and read again every ten minutes (`unread`): it must not stop all blocks after it. Blocks are read in parallel, oldest
 first, and written in order; events, block rows and the cursor are one transaction. So after a kill at any point the database holds a
 complete run of blocks and the next start goes on behind it.
 
@@ -25,11 +26,12 @@ from .redact import clean, safe_output
 from .db.codec import ARCHIVE_NAMES, EXTRA_IDX, LAYOUTS, Row, encode, from_chain, unhandled, wanted
 from .db.store import Block
 from .detect import archive_index
-from .nodes import Fork, Node, Nodes, Stop
+from .nodes import Node, Nodes, Stop
 from .reads import Link, Pin, PinnedReader, ReadError, plain, prefix, uint
 from .settings import Settings, load, make_nodes
 
 log = logging.getLogger("dtao.follower")
+BACK_MOST = 5_000                      # blocks replaced at most when a node with another chain gave them
 WINDOW = 200                          # blocks read together and committed together during catch-up
 EVENTS, COUNT = prefix("System", "Events"), prefix("System", "EventCount")
 PARENT, UPGRADE, NOW = prefix("System", "ParentHash"), prefix("System", "LastRuntimeUpgrade"), prefix("Timestamp", "Now")
@@ -81,6 +83,54 @@ def fetch_block(node: Node, number: int, decode: Decoder = library_decoder) -> B
     block, records = fetch_records(node, number, decode)
     block.rows = old_rules(keep(number, records))
     return block
+
+
+UNREAD = "System.Unread"                      # stands for the events of a block that came whole from every node, and could not be decoded
+MARKED_NEAR, MARKED_WINDOW = 600, 4           # so many blocks behind a marked one only few are read together
+META_LEAST = 10_000                           # characters: the metadata of the chain has about a million
+UNREAD_S = 300                                # so long the first such block of a chain version is tried; those behind it are marked at once
+
+
+def why_undecoded(link: Link, block_hash: str, spec: int, raw: bytes, count: int) -> str | None:
+    """why these bytes cannot be decoded although the node gave the metadata of the runtime that wrote them; None = they can. Raises ReadError when the node did not give it"""
+    def call(sub: Any) -> tuple[str | None]:
+        try:
+            runtime = sub.init_runtime(block_hash=block_hash)
+        except (ConnectionError, TimeoutError, OSError):
+            raise
+        except Exception as e:  # noqa: BLE001 - the metadata itself can have a form the library does not know; when it did come, that is no fault of the node
+            version = sub.rpc_request("state_getRuntimeVersion", [block_hash])["result"]["specVersion"]
+            if version != spec or len(sub.rpc_request("state_getMetadata", [block_hash])["result"] or "") < META_LEAST:
+                raise
+            return (f"the metadata cannot be read: {type(e).__name__}: {clean(str(e))[:140]}",)
+        if int(runtime.runtime_version) != spec:
+            raise ReadError(f"metadata of runtime {runtime.runtime_version}, the block was made by {spec}")
+        from scalecodec.base import ScaleBytes
+        try:
+            kind = runtime.metadata.get_metadata_pallet("System").get_storage_function("Events").get_value_type_string()
+            n = len(plain(sub.decode_scale(kind, ScaleBytes("0x" + raw.hex()))))
+        except (ConnectionError, TimeoutError, OSError):
+            raise
+        except Exception as e:  # noqa: BLE001 - whatever the decoder says: the bytes and the metadata are there
+            return (f"{type(e).__name__}: {clean(str(e))[:160]}",)
+        return (None if n == count else f"{n} events decoded, the chain counts {count}",)
+    return link.do(f"metadata ({spec})", call)[0]
+
+
+def unread_block(node: Node, number: int, why: Callable[[Link, str, int, bytes, int], str | None] = why_undecoded) -> tuple[Block, str] | None:
+    """(the block without its events and a mark in their place, why they cannot be decoded); None = they can. Raises ReadError when the node's answer is not whole"""
+    link = node.link()
+    pin = Pin(number, node.hash_of(number))
+    got = PinnedReader(link, pin).storage([EVENTS, COUNT, PARENT, UPGRADE, NOW])
+    raw, parent, upgrade, count = got[EVENTS], got[PARENT], got[UPGRADE], uint(got[COUNT], 4, "System.EventCount")
+    if not raw or parent is None or len(parent) != 32 or not upgrade or not count or compact(raw) != count:
+        raise ReadError(f"block {number}: the answer is not whole")
+    spec = compact(upgrade)
+    text = why(link, pin.hash, spec, raw, count)
+    if text is None:
+        return None
+    row = Row(number, EXTRA_IDX, None, UNREAD, extra={"raw": {"events": count}}, raw="the events could not be decoded")
+    return Block(number, pin.hash, "0x" + parent.hex(), uint(got[NOW], 8, "Timestamp.Now"), spec, count, [row], node.name), text
 
 
 NEW_FORM_IDX = 2 * EXTRA_IDX
@@ -200,23 +250,41 @@ class Follower:
     cross_check_every: int = 20
     decode: Decoder = library_decoder
     window: int = WINDOW
+    note: Callable[[str, str], None] = lambda _k, _t: None                         # for the summary of the day: it is over, and somebody should know
+    on_back: Callable[[], None] = lambda: None                                     # stored blocks were replaced
+    why_undecoded: Callable[[Link, str, int, bytes, int], str | None] = why_undecoded
+    clock: Callable[[], float] = time.time
     spec: int | None = field(default=None, init=False)
+    holes: list[int] = field(default_factory=list, init=False)                     # missing blocks that no node had at the start: the service goes on asking (Service.mend_some)
+    _stuck: tuple[int, float] | None = field(default=None, init=False)             # (block, since when its events cannot be decoded)
+    _marked: tuple[int, int] | None = field(default=None, init=False)              # (chain version, block) whose events could not be decoded last
 
     def start(self) -> int:
-        """checks what is stored and returns the contiguous cursor; a hole below it moves the cursor back in front of the hole"""
+        """Checks what is stored and returns the cursor. Missing blocks behind it go to `holes` and are filled one by one (fill): the cursor never goes back, because the blocks behind the
+        hole are stored already, and the events of a lost block can be there without it"""
         cur = self.store.cursor()
         if cur is None:
             raise Stop("no cursor: load the archive first (dtao_live.db.load_archive), or restore the backup")
-        gap = self.store.first_gap(cur[0])
-        if gap is not None:
-            head = self.store.heads(gap - 1, gap - 1).get(gap - 1)
-            log.warning("hole at block %s: cursor %s -> %s", gap, cur[0], gap - 1)
-            self.alert("events:gap", f"blocks missing from {gap}; reading them again")
-            self.store.set_cursor(gap - 1, head.hash if head else None)
-            cur = (gap - 1, None)
+        self.holes = self.store.gaps(cur[0])
+        if self.holes:
+            log.warning("%s blocks from %s on are missing; reading them now", len(self.holes), self.holes[0])
+            self.alert("events:hole", f"{len(self.holes)} blocks from {self.holes[0]} on are missing in the database; the service reads them now")
         known = self.store.heads(cur[0], cur[0]).get(cur[0])
         self.spec = known.spec if known else None
         return cur[0]
+
+    def fill(self, n: int) -> str | None:
+        """a missing block behind the cursor, when a node has it now, it fits its stored neighbours, and a second node that has it as well says the same. Returns why not"""
+        batch = self.fetch([n])
+        if batch.error or not batch.blocks:
+            return batch.error or "no answer"
+        b, near = batch.blocks[0], self.store.heads(n - 1, n + 1)
+        if (n - 1 in near and near[n - 1].hash != b.parent) or (n + 1 in near and near[n + 1].parent != b.hash):
+            return f"block {n} of {b.source} does not fit between the stored ones"
+        if (two := _second_opinion(self.nodes, b, self.decode)) is not None and not _same_block(b, two):
+            return f"block {n}: {b.source} and {two.source} differ"
+        self.store.replace_range(n, n, [b], reason="a missing block", source_b=None)
+        return None
 
     def missing(self, head: int) -> list[int]:
         cur = self.store.cursor()[0]
@@ -230,8 +298,16 @@ class Follower:
         """Reads up to `limit` missing blocks (default one window) and commits the complete run. Returns how many blocks the cursor moved."""
         before = self.store.cursor()[0]
         todo = self.missing(self.nodes.head)[:limit or self.window]
+        if todo and self._marked is not None and todo[0] - self._marked[1] < MARKED_NEAR:          # more of them are likely: what comes behind one in a window is read for nothing
+            todo = todo[:MARKED_WINDOW]
         batch = self.fetch(todo) if todo else Batch([])
-        self._commit(batch.blocks)
+        if not batch.blocks and batch.error and (one := self._unread(todo[0])) is not None:
+            batch = Batch([one])
+            for n in todo[1:]:                                                 # the next ones of the same kind at once
+                if (one := self._unread(n)) is None:
+                    break
+                batch.blocks.append(one)
+        batch.error = self._commit(batch.blocks) or batch.error
         if batch.error:
             self.alert("events:read", batch.error)
             log.warning("batch ended early: %s", batch.error)
@@ -241,6 +317,30 @@ class Follower:
         if not self.behind():
             self.alert("events:gap", None)
         return moved
+
+    def _unread(self, n: int) -> Block | None:
+        """the first missing block with a mark in place of its events, when every node that answers gave them whole, with the metadata, and they cannot be decoded. None = not so, or not yet"""
+        found: list[tuple[Block, str]] = []
+        for node in self.nodes.order(n):
+            try:
+                got = unread_block(node, n, self.why_undecoded)
+            except ReadError as e:
+                log.warning("block %s from %s: %s", n, node.name, clean(str(e))[:200])
+                continue
+            if got is None:
+                self._stuck = None
+                return None
+            found.append(got)
+        if not found:
+            return None
+        now, (block, why) = self.clock(), found[0]
+        if self._stuck is None or self._stuck[0] != n:
+            self._stuck = n, now
+        if (self._marked is None or self._marked[0] != block.spec) and now - self._stuck[1] < UNREAD_S:
+            return None
+        self._stuck, self._marked = None, (block.spec, n)
+        log.error("block %s: its %s events cannot be decoded and are missing: %s", n, block.event_count, why)
+        return block
 
     def catch_up(self, stop: Callable[[], bool] = lambda: False, head: Callable[[], int] | None = None) -> bool:
         """until the head is reached; the head is asked for again after each window. False = stopped or no progress."""
@@ -252,8 +352,9 @@ class Follower:
                 return False
         return False
 
-    def _commit(self, blocks: list[Block]) -> None:
-        """links the new blocks to each other and to what is stored, then writes them with the cursor behind the last complete block"""
+    def _commit(self, blocks: list[Block]) -> str | None:
+        """links the new blocks to each other and to what is stored, then writes them with the cursor behind the last complete block. Returns why some of them are not written"""
+        blocks, why = self._cross_check(blocks), None
         cur, cur_hash = self.store.cursor()
         stored = self.store.heads(cur, self.nodes.head)
         links = {n: (h.hash, h.parent) for n, h in stored.items()} | {b.number: (b.hash, b.parent) for b in blocks}
@@ -261,30 +362,88 @@ class Follower:
         while end + 1 in links:
             h, parent = links[end + 1]
             if prev is not None and parent != prev:
-                raise Fork(f"block {end + 1} does not follow block {end}: parent {parent[:14]}, have {prev[:14]}")
+                why = f"block {end + 1} does not follow block {end}: parent {parent[:14]}, have {prev[:14]}"
+                blocks = [b for b in blocks if b.number <= end]
+                break
             prev, end = h, end + 1
+        if why is not None and end == cur:
+            return self._back(cur, prev or "", why)
         if end == cur or prev is None:
-            return
+            return why
         before = self.spec
-        self._cross_check(blocks)
-        self.store.commit_blocks(blocks, (end, prev), lambda new: self.on_commit(new, before))
+        self.store.commit_blocks(blocks, (end, prev), lambda new: self.on_commit(new, before), lambda text: self.note("events:two", text))
         self.spec = max(blocks, key=lambda b: b.number).spec if blocks else self.spec
+        return why
 
-    def _cross_check(self, blocks: list[Block]) -> None:
-        """with a second node of ours: hash and events of every n-th block from there too"""
+    def _back(self, cur: int, have: str, why: str) -> str:
+        """The next block does not follow the last stored one. When the nodes (they agree: Nodes.poll) name another hash for the stored one, ours came from a node with another chain: the
+        stored blocks are replaced from the first one that differs. Otherwise the new one was wrong and is read again"""
+        log.warning("%s", why)
+        try:
+            said = {cur: self.nodes.try_each(cur, f"hash of {cur}", lambda node: node.hash_of(cur))}
+            if said[cur] == have:
+                return why
+            stored, lo = self.store.heads(cur - BACK_MOST, cur), cur
+            while lo - 1 in stored and lo > cur - BACK_MOST:
+                said[lo - 1] = self.nodes.try_each(lo - 1, f"hash of {lo - 1}", lambda node, n=lo - 1: node.hash_of(n))
+                if said[lo - 1] == stored[lo - 1].hash:
+                    break
+                lo -= 1
+            batch = Batch([])
+            for x in range(lo, cur + 1, WINDOW):
+                part = self.fetch(range(x, min(cur, x + WINDOW - 1) + 1))
+                batch = Batch([*batch.blocks, *part.blocks], part.error)
+                if part.error:
+                    break
+        except ReadError as e:
+            return f"{why}; {clean(str(e))[:200]}"
+        chain = [stored[lo - 1].hash if lo - 1 in stored else batch.blocks[0].parent if batch.blocks else "", *(b.hash for b in batch.blocks)]
+        if batch.error or chain[-1] != said[cur] or [b.parent for b in batch.blocks] != chain[:-1]:
+            return f"{why}; blocks {lo} to {cur} could not be read again: {batch.error or 'they do not follow each other'}"
+        self.store.replace_range(lo, cur, batch.blocks, reason=f"another chain was stored: {why}"[:300], source_b=None)
+        self.store.set_cursor(cur, chain[-1])
+        self.on_back()
+        self.note("events:two", f"blocks {lo} to {cur} came from a node with another chain and were replaced")
+        return f"{why}; blocks {lo} to {cur} are replaced"
+
+    def _cross_check(self, blocks: list[Block]) -> list[Block]:
+        """with a second node of ours: hash and events of every n-th block from there too. When they differ, a third node decides. Without one the block of the node in use counts when the hashes
+        differ, and the one with more events when they do not: an answer that lacks something is the usual fault"""
+        out = []
         for b in blocks:
-            if b.number % self.cross_check_every:
-                continue
-            other = self.nodes.own_backup(b.number, b.source)
+            other = None if b.number % self.cross_check_every else self.nodes.own_backup(b.number, b.source)
             if other is None:
+                out.append(b)
                 continue
             try:
                 x = fetch_block(other, b.number, self.decode)
             except ReadError as e:
                 log.warning("no comparison for block %s: %s", b.number, e)
+                out.append(b)
                 continue
-            if (x.hash, x.event_count, x.digest) != (b.hash, b.event_count, b.digest):
-                raise Fork(f"block {b.number}: {b.source} and {other.name} differ ({b.event_count} / {x.event_count} events)")
+            out.append(b if _same_block(b, x) else self._third(b, x))
+        return out
+
+    def _third(self, b: Block, x: Block) -> Block:
+        what = f"block {b.number}: {b.source} and {x.source} differ ({b.event_count} / {x.event_count} events)"
+        for node in self.nodes.order(b.number):
+            if node.name in (b.source, x.source):
+                continue
+            try:
+                y = fetch_block(node, b.number, self.decode)
+            except ReadError as e:
+                log.warning("no third answer for block %s: %s", b.number, e)
+                continue
+            if (right := next((z for z in (b, x) if _same_block(y, z)), None)) is not None:
+                self.note("events:two", f"{what}; {y.source} says the same as {right.source}, which is stored")
+                return right
+        right = b if b.hash != x.hash else max((b, x), key=lambda z: z.event_count)
+        self.note("events:two", f"{what}; no third node could decide, {right.source} is stored")
+        return right
+
+
+def _same_block(a: Block, b: Block) -> bool:
+    return (a.hash, a.event_count, a.digest) == (b.hash, b.event_count, b.digest)
 
 
 # ---- repair --------------------------------------------------------------------------------------------------------------------------------
@@ -292,18 +451,18 @@ STORED = "stored hash and event count"
 
 
 def repair_range(store: Any, nodes: Nodes, lo: int, hi: int, reason: str, *, netuid: int | None = None, decode: Decoder = library_decoder, both: bool = False,
-                 on_replace: Callable[[list[Block]], None] = lambda _b: None) -> str:
+                 on_replace: Callable[[list[Block]], None] = lambda _b: None, aside: bool = False) -> str:
     """Reads lo..hi from two different nodes. Both equal: the range is stored anew when it differs ('replaced') or left alone ('same').
     When only one node still has the state (ours keeps about 256 blocks), its answer counts if the block hash and the number of events are the stored ones:
     the hash was linked block by block when it was stored, and every node has it. Not equal, or an archive block (no stored hash) from one source only:
-    nothing is changed ('no agreement'). `both`: one node is never enough (nobody looks at an automatic repair). Always logged in `repair` with both checksums."""
+    nothing is changed ('no agreement'). `both`: one node is never enough (nobody looks at an automatic repair). `aside`: a failure says nothing about the node. Always logged in `repair` with both checksums."""
     if hi - lo >= 5000:
         raise ValueError("repair at most 5,000 blocks at a time")
     a: list[Block] = []
     b_name = None
     have = store.heads(lo, hi)
     for n in range(lo, hi + 1):
-        one = nodes.try_each(n, f"block {n}", lambda node, n=n: fetch_block(node, n, decode))
+        one = (nodes.aside if aside else nodes.try_each)(n, f"block {n}", lambda node, n=n: fetch_block(node, n, decode))
         two = _second_opinion(nodes, one, decode)
         if two is None and not both and (h := have.get(n)) is not None and (h.hash, h.event_count) == (one.hash, one.event_count):
             a.append(one)

@@ -106,7 +106,7 @@ def test_a_public_file_has_a_fixed_reason_and_no_wallet_under_suspicion():
     rows = [Member(A, x, Cls.PENDING, 1, None, "undecided_control"), Member(A, y, Cls.PENDING, 1, None, "s"), Member(A, y, Cls.PAID, 1)]
     hide = P.unnamed(rows)
     assert hide == {x}                                                # y is paid, whatever else is open about it
-    c = CheckValue(None, None, f"wallet {x} not read at block 5: ConnectionError", rows=[{"coldkey": x, "tao": 1}, {"coldkey": y, "tao": 2, "note": f"like {x}"}])
+    c = CheckValue(None, None, f"wallet {x} not read at block 5: ConnectionError", rows=[{"coldkey": x, "group": "controlled", "tao": 1}, {"coldkey": y, "group": "owner_key", "tao": 2, "note": f"like {x}"}])
     views = {v: dataclasses.replace(r, why_unrated=f"a possible link is not settled: {x}", grade=None, cut=c) for v, r in subnets()[A].items()}
     text = P.encode(P.detail_doc(100, AT, A, views, hide)).decode()
     assert x not in text and y in text and "a wallet is still being checked" in text and "not available at this block" in text and "ConnectionError" not in text

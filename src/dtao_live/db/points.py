@@ -18,7 +18,7 @@ from ..model import CheckValue, Cls, DayPart, Hour, LockMove, LockPoint, Member,
 from ..owner_links import Seen
 from ..reads import State, Subnet, ss58
 from .codec import pubkey
-from .store import READ_GAP, Conflict, EventStore, hex32, raw32
+from .store import LINKS_AGAIN, NEVER, READ_GAP, EventStore, hex32, raw32
 
 DAYS = (30, 180)
 PATH_MARK = "pool_path"                                      # the file of the release whose points are in (pool_path.py)
@@ -38,12 +38,18 @@ def _sid(netuid: int, reg_block: int) -> SubnetId:
     return SubnetId(netuid, reg_block)
 
 
+GONE_GROUPS = ("paid", "passed_on")                    # wallets of the rules before 7.4, in the rows of an hourly value that is older than the update: no page knows them any more
 NEEDS_ARCHIVE = ("are not read yet", "do not cover", "not read for blocks")       # reasons of Owner cut lock that end only when an archive node has given the old days
+
+
+def _kept(x: Mapping[str, Any], block: int) -> CheckValue:
+    return CheckValue(**{**x, "as_of": block, "rows": [r for r in x.get("rows") or () if r.get("group") not in GONE_GROUPS]})
 
 
 class Points:
     def __init__(self, store: EventStore):
         self.store, self.conn = store, store.conn
+        self.note: Callable[[str, str], Any] = lambda _key, _text: None                    # for the summary of the day (Alerts.note)
         self._puts: dict[str, tuple[float, int]] = {}            # mode -> (when counted, uploads of this month)
         self._last: dict[str, dict[str, tuple[str, float, int]]] = {}  # mode -> path -> (sha256, when, block)
 
@@ -89,8 +95,11 @@ class Points:
             new = self._many(
                 "INSERT INTO pool_point (netuid, reg_block, block, tao_in, alpha_in, alpha_out, alpha_burned, protocol_alpha, price_rao, lent_alpha, repay_alpha, is_start) "
                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (netuid, reg_block, block) DO NOTHING", [(*k, *v) for k, v in rows.items()])
-            if new != len(rows) and (odd := self._other_pools(rows)):                  # some were there: the start of a window that a block before had read
-                raise Conflict(f"block {st.block}: {odd} pools were read before with other values")
+            odd = self._other_pools(rows) if new != len(rows) else {}                   # some were there: the start of a window that a block before had
+            self._many("UPDATE pool_point SET tao_in = %s, alpha_in = %s, alpha_out = %s, alpha_burned = %s, protocol_alpha = %s, price_rao = %s, lent_alpha = %s, repay_alpha = %s, is_start = %s "
+                       "WHERE netuid = %s AND reg_block = %s AND block = %s", [(*rows[k], *k) for k, start in odd.items() if start])
+            if read := sorted(k for k, start in odd.items() if not start):              # nothing stops for it: the read of before stays
+                self.note("pools:other", f"block {st.block}: {len(read)} pools were read before with other values, the first one is SN{read[0][0]} at block {read[0][2]}")
             self.keep_pools([*(p for p in st.pools.values() if p), *(PoolPoint(st.subnets[n].sid, st.block, 0, 0, 0, 0, 0, p) for n, p in st.idle_prices.items()
                                                                           if st.subnets[n].activation is None)], hourly=True)
             self._many("INSERT INTO wallet_point (netuid, reg_block, block, ck, alpha, collateral, borrowed_tao, lent_alpha, miner_deposit) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
@@ -99,14 +108,14 @@ class Points:
                        [(n, st.subnets[n].sid.reg_block, st.block, a[c], a[h], x.locked, x.releasing, x.pledged) for (n, c, h), x in locks.items()])
 
     # ---- the pool along the way (pool_path.py)
-    def _other_pools(self, rows: Mapping[tuple[int, int, int], tuple[Any, ...]]) -> int:
-        """how many of these pools are stored with another value; not known (NULL) and not known are the same"""
+    def _other_pools(self, rows: Mapping[tuple[int, int, int], tuple[Any, ...]]) -> dict[tuple[int, int, int], bool]:
+        """the pools stored with another value -> was the stored one worked out (a window start), not read? Not known (NULL) and not known are the same"""
         keys = list(rows)
         have = self.conn.execute(
-            "SELECT p.netuid, p.reg_block, p.block, p.tao_in, p.alpha_in, p.alpha_out, p.alpha_burned, p.protocol_alpha, p.price_rao, p.lent_alpha, p.repay_alpha FROM pool_point p JOIN "
+            "SELECT p.netuid, p.reg_block, p.block, p.tao_in, p.alpha_in, p.alpha_out, p.alpha_burned, p.protocol_alpha, p.price_rao, p.lent_alpha, p.repay_alpha, p.is_start FROM pool_point p JOIN "
             "(SELECT unnest(%s::integer[]) AS n, unnest(%s::integer[]) AS r, unnest(%s::integer[]) AS b) k ON k.n = p.netuid AND k.r = p.reg_block AND k.b = p.block",
             ([k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys])).fetchall()
-        return len(rows) - sum(tuple(None if v is None else int(v) for v in r[3:]) == tuple(rows[r[0], r[1], r[2]][:8]) for r in have)
+        return {(n, reg, b): start for n, reg, b, *v, start in have if tuple(None if x is None else int(x) for x in v) != tuple(rows[n, reg, b][:8])}
 
     def pool_tao(self, sid: SubnetId, after: int = -1) -> list[tuple[int, float]]:
         """(block, TAO) of the hourly reads behind block `after`"""
@@ -246,8 +255,8 @@ class Points:
                               "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING", rows)
 
     def pools_around(self, wanted: Iterable[tuple[SubnetId, int]], reach: int, idle: bool = False) -> dict[tuple[SubnetId, int], tuple[PoolPoint | None, PoolPoint | None]]:
-        """for each subnet and block: the last read of the grid up to it and the first one from it on, at most `reach` blocks away. A score block or an exact start
-        of before counts when it is that very block. idle: the prices of before the start of trading"""
+        """for each subnet and block: the last read of the grid up to it and the first one from it on, at most `reach` blocks away. A score block counts when it is
+        that very block; a start stored before (worked out from the reads of its time) only where the grid does not reach to both sides. idle: the prices of before the start of trading"""
         out: dict[tuple[SubnetId, int], tuple[PoolPoint | None, PoolPoint | None]] = {}
         by: dict[int, list[SubnetId]] = {}
         for sid, b in wanted:
@@ -257,21 +266,24 @@ class Points:
             return {_sid(n, reg): PoolPoint(_sid(n, reg), x, *(None if v is None else int(v) for v in vs)) for n, reg, x, *vs in self.conn.execute(sql, params).fetchall()}
         for b, sids in by.items():
             nets = [s.netuid for s in sids]
-            this = {} if idle else got("SELECT netuid, reg_block, block, tao_in, alpha_in, alpha_out, alpha_burned, protocol_alpha, price_rao, lent_alpha, repay_alpha FROM pool_point "
-                                       "WHERE block = %s AND netuid = ANY(%s)", b, nets)
+            this, start = ({} if idle else got("SELECT netuid, reg_block, block, tao_in, alpha_in, alpha_out, alpha_burned, protocol_alpha, price_rao, lent_alpha, repay_alpha FROM pool_point "
+                                               "WHERE block = %s AND netuid = ANY(%s) AND is_start = %s", b, nets, was) for was in (False, True))
             low = got("SELECT DISTINCT ON (netuid, reg_block) netuid, reg_block, block, tao_in, alpha_in, alpha_out, alpha_burned, protocol_alpha, price_rao FROM pool_grid "
                       "WHERE block <= %s AND block >= %s AND netuid = ANY(%s) AND (tao_in = 0) = %s ORDER BY netuid, reg_block, block DESC", b, b - reach, nets, idle)
             high = got("SELECT DISTINCT ON (netuid, reg_block) netuid, reg_block, block, tao_in, alpha_in, alpha_out, alpha_burned, protocol_alpha, price_rao FROM pool_grid "
                        "WHERE block >= %s AND block <= %s AND netuid = ANY(%s) AND (tao_in = 0) = %s ORDER BY netuid, reg_block, block", b, b + reach, nets, idle)
-            out |= {(s, b): (this.get(s) or low.get(s), this.get(s) or high.get(s)) for s in sids}
+            for s in sids:
+                x = this.get(s) or (None if s in low and s in high else start.get(s))
+                out[s, b] = (x or low.get(s), x or high.get(s))
         return out
 
     def fill_grid(self) -> int:
-        """one pool of every hour that only the score blocks have: a release from before the grid ran in between (a way back and forward again)"""
+        """one pool of every hour that only the score blocks have: a release from before the grid ran in between (a way back and forward again).
+        Not the window starts stored with them (is_start): those are worked out from the grid, no reads"""
         with self.conn.transaction():
             rows = self.conn.execute(
                 "SELECT DISTINCT ON (netuid, reg_block, block - block % 300) netuid, reg_block, block, tao_in, alpha_in, alpha_out, alpha_burned, protocol_alpha, price_rao FROM pool_point p "
-                "WHERE NOT EXISTS (SELECT 1 FROM pool_grid g WHERE g.netuid = p.netuid AND g.reg_block = p.reg_block AND g.tao_in > 0 AND g.block >= p.block - p.block % 300 "
+                "WHERE NOT p.is_start AND NOT EXISTS (SELECT 1 FROM pool_grid g WHERE g.netuid = p.netuid AND g.reg_block = p.reg_block AND g.tao_in > 0 AND g.block >= p.block - p.block % 300 "
                 "AND g.block < p.block - p.block % 300 + 300) ORDER BY netuid, reg_block, block - block % 300, block").fetchall()
         return self.keep_pools(PoolPoint(_sid(n, reg), b, *(int(v) for v in vs)) for n, reg, b, *vs in rows)
 
@@ -341,7 +353,7 @@ class Points:
         yield
         while old := [r[0] for r in self.conn.execute("SELECT block FROM score_read WHERE block < %s AND NOT keep ORDER BY block LIMIT %s", (before, CLEAN_BLOCKS)).fetchall()]:
             with self._part():
-                for t in ("subnet_read", "wallet_point", "lock_point", "score"):
+                for t in ("subnet_read", "wallet_point", "lock_point", "score", "score_aside"):
                     self.conn.execute(f"DELETE FROM {t} WHERE block = ANY(%s)", (old,))  # noqa: S608
                 self.conn.execute("DELETE FROM score_read WHERE block = ANY(%s)", (old,))
             yield
@@ -457,6 +469,19 @@ class Points:
         self._many("INSERT INTO miner_read (netuid, ck, block, miner) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                    [(n, a[ck], b, m) for (n, ck, b), m in got.items()])
 
+    def ledger_reads(self) -> dict[tuple[str, int, str, int], tuple[Any | None, int, bool]]:
+        """(kind, netuid, wallet or "", block) -> (what was read there or None, asked since, is the owner told) (ledger_reads.py)"""
+        rows = self.conn.execute("SELECT kind, netuid, ck, block, value, asked, told FROM ledger_read").fetchall()
+        who = self.names(r[2] for r in rows if r[2])
+        return {(k, n, who[c] if c else "", b): (json.loads(v) if isinstance(v, str) else v, since, told) for k, n, c, b, v, since, told in rows}
+
+    def keep_ledger_reads(self, got: Mapping[tuple[str, int, str, int], tuple[Any | None, int, bool]]) -> None:
+        """an answer that is there stays"""
+        a = self.ids(ck for _k, _n, ck, _b in got if ck)
+        self._many("INSERT INTO ledger_read (kind, netuid, ck, block, value, asked, told) VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (kind, netuid, ck, block) "
+                   "DO UPDATE SET value = EXCLUDED.value, told = EXCLUDED.told WHERE ledger_read.value IS NULL",
+                   [(k, n, a[ck] if ck else 0, b, None if v is None else json.dumps(v), since, told) for (k, n, ck, b), (v, since, told) in got.items()])
+
     def contracts(self) -> frozenset[str] | None:
         """every contract ever seen; None = the list was never read"""
         rows = self.conn.execute("SELECT ck FROM contract").fetchall()
@@ -510,6 +535,16 @@ class Points:
         r = self.conn.execute("SELECT block FROM sync_cursor WHERE name = 'detect'").fetchone()
         return None if r is None else r[0]
 
+    def links_again(self) -> dict[int, int]:
+        """netuid -> the block behind which events of the subnet were replaced: its links are worked out again from there (EventStore.replace_range)"""
+        rows = self.conn.execute("SELECT name, block FROM sync_cursor WHERE starts_with(name, %s) AND block < %s", (LINKS_AGAIN, NEVER)).fetchall()
+        return {int(name.removeprefix(LINKS_AGAIN)): b for name, b in rows}
+
+    def links_done(self, done: Mapping[int, int]) -> None:
+        """a mark that went further back since then stays"""
+        for n, b in done.items():
+            self.conn.execute("UPDATE sync_cursor SET block = %s WHERE name = %s AND block = %s", (NEVER, f"{LINKS_AGAIN}{n}", b))
+
     def _set_detect_cursor(self, block: int) -> None:
         self.conn.execute("INSERT INTO sync_cursor (name, block) VALUES ('detect', %s) ON CONFLICT (name) DO UPDATE SET block = EXCLUDED.block", (block,))
 
@@ -528,10 +563,17 @@ class Points:
         who = self.names(r[0] for r in rows)
         return [who[r[0]] for r in rows]
 
+    def estimates(self, sids: Sequence[SubnetId], coldkeys: Iterable[str]) -> dict[tuple[int, str], int]:
+        """(netuid, wallet) -> rao, about, of these wallets: the numbers behind `candidates`"""
+        ids = self.store.account_ids([pubkey(ck) for ck in coldkeys], add=False)
+        rows = self.conn.execute("SELECT netuid, reg_block, ck, alpha FROM holder_estimate WHERE netuid = ANY(%s) AND ck = ANY(%s)", ([s.netuid for s in sids], list(ids.values()))).fetchall()
+        here, who = {(s.netuid, s.reg_block) for s in sids}, self.names(r[2] for r in rows)
+        return {(n, who[ck]): int(a) for n, reg, ck, a in rows if (n, reg) in here}
+
     def refresh_estimates(self, sids: Sequence[SubnetId], hi: int, least: int = 10**9) -> None:
         """alpha in - out of every wallet from the stake legs, orders added; wallets read exactly keep the larger number. Daily. The first time one pass over
         the whole history for all subnets together, then only the blocks since; never a pass per subnet."""
-        n = self.store.names(("SubtensorModule.StakeAdded", "SubtensorModule.StakeAndHotkeyTransferred", "SubtensorModule.ColdkeySwapped"))
+        n = self.store.names(("SubtensorModule.StakeAdded", "SubtensorModule.ColdkeySwapped"))
         with self.conn.transaction():
             to = {(a, b): c for a, b, c in self.conn.execute("SELECT netuid, reg_block, block FROM holder_to").fetchall()}
             for a, b in to.keys() - {(s.netuid, s.reg_block) for s in sids}:                    # deregistered
@@ -544,12 +586,11 @@ class Points:
                     """INSERT INTO holder_sum (netuid, reg_block, ck, alpha)
                        SELECT r.netuid, r.reg_block, x.ck, sum(x.a) FROM
                          (SELECT unnest(%(n)s::integer[]) AS netuid, unnest(%(reg)s::integer[]) AS reg_block, unnest(%(since)s::integer[]) AS since) r
-                       JOIN (SELECT netuid, ck, block, CASE WHEN name = %(add)s THEN alpha ELSE -alpha END AS a FROM stake_leg WHERE block > %(lo)s AND block <= %(hi)s
-                             UNION ALL SELECT netuid2, ck2, block, amount FROM chain_event WHERE name = %(sht)s AND block > %(lo)s AND block <= %(hi)s) x
+                       JOIN (SELECT netuid, ck, block, CASE WHEN name = %(add)s THEN alpha ELSE -alpha END AS a FROM stake_leg WHERE block > %(lo)s AND block <= %(hi)s) x
                          ON x.netuid = r.netuid AND x.block > r.since
                        WHERE x.ck IS NOT NULL GROUP BY r.netuid, r.reg_block, x.ck
                        ON CONFLICT (netuid, reg_block, ck) DO UPDATE SET alpha = holder_sum.alpha + EXCLUDED.alpha WHERE EXCLUDED.alpha <> 0""",
-                    nets | {"since": since, "lo": min(since), "hi": hi, "add": n["SubtensorModule.StakeAdded"], "sht": n["SubtensorModule.StakeAndHotkeyTransferred"]})
+                    nets | {"since": since, "lo": min(since), "hi": hi, "add": n["SubtensorModule.StakeAdded"]})
                 self.conn.execute("DELETE FROM holder_sum WHERE alpha = 0")
                 self._many("INSERT INTO holder_to (netuid, reg_block, block) VALUES (%s,%s,%s) ON CONFLICT (netuid, reg_block) DO UPDATE SET block = EXCLUDED.block",
                            [(s.netuid, s.reg_block, hi) for s in sids])
@@ -594,7 +635,7 @@ class Points:
         """view -> (block, value, wallet list it was made with) of the last one"""
         rows = self.conn.execute("SELECT DISTINCT ON (view) view, block, value, covers FROM kept_check WHERE netuid = %s AND reg_block = %s AND name = %s AND block <= %s "
                                  "ORDER BY view, block DESC", (sid.netuid, sid.reg_block, name, at_most)).fetchall()
-        return {View(v): (b, CheckValue(**{**x, "as_of": b}), c) for v, b, x, c in rows}
+        return {View(v): (b, _kept(x, b), c) for v, b, x, c in rows}
 
     def cut_reasons(self) -> dict[int, str]:
         """netuid -> why the last day point has no Owner cut lock"""
@@ -668,7 +709,7 @@ class Points:
         rows = self.conn.execute("SELECT DISTINCT ON (view) view, block, value, covers FROM epoch_check e WHERE netuid = %s AND reg_block = %s AND name = %s AND block <= %s "
                                  "AND NOT EXISTS (SELECT 1 FROM epoch_diff d WHERE d.netuid = e.netuid AND d.reg_block = e.reg_block) ORDER BY view, block DESC",
                                  (sid.netuid, sid.reg_block, name, at_most)).fetchall()
-        return {View(v): (b, CheckValue(**{**x, "as_of": b}), c) for v, b, x, c in rows}
+        return {View(v): (b, _kept(x, b), c) for v, b, x, c in rows}
 
     def epoch_part(self, sid: SubnetId, block: int, exact: bool = True) -> DayPart | None:
         """the open day that ends at this block, or (exact = False) the last one up to it"""
@@ -742,6 +783,10 @@ class Points:
                 self.store.drop_lock_moves(lo, hi)
             self.conn.execute("INSERT INTO sync_cursor (name, block) VALUES ('lock_repairs', %s) ON CONFLICT (name) DO UPDATE SET block = EXCLUDED.block", (last,))
 
+    def drop_findings(self, rows: Iterable[LockMove]) -> None:
+        """findings that turned out to be explained"""
+        self._many("DELETE FROM lock_move WHERE block = %s AND idx = %s AND netuid = %s AND kind >= 2", [(m.block, m.idx, m.netuid) for m in rows])
+
     def locks_proven(self) -> set[int]:
         """the last hour block and the last day point at which every lock was compared with its acts (LockMoves.compare)"""
         return {int(r[0]) for r in self.conn.execute("SELECT block FROM sync_cursor WHERE name IN ('locks_proven', 'locks_proven_day')").fetchall()}
@@ -786,6 +831,35 @@ class Points:
     def keep_lock_map(self, block: int, body: bytes) -> None:
         self.conn.execute("INSERT INTO lock_map (block, body) VALUES (%s,%s) ON CONFLICT (block) DO UPDATE SET body = EXCLUDED.body", (block, zlib.compress(body, 9)))
 
+    # ---- the lists of miners (miner_lists.py)
+    def registrations(self, after: int) -> list[tuple[SubnetId, str, int]]:
+        """(subnet, wallet, block of its first registration soon after its first TAO) behind block `after`"""
+        rows = self.conn.execute("SELECT netuid, reg_block, ck, block FROM registration WHERE block > %s ORDER BY block, netuid, ck", (after,)).fetchall()
+        who = self.names(r[2] for r in rows)
+        return [(_sid(n, reg), who[ck], b) for n, reg, ck, b in rows]
+
+    def add_registrations(self, rows: Sequence[tuple[SubnetId, str, int]]) -> None:
+        """the first one of a wallet stays, whatever the order they are found in"""
+        a = self.ids(ck for _s, ck, _b in rows)
+        self._many("DELETE FROM registration WHERE netuid = %s AND reg_block = %s AND ck = %s AND block > %s", [(s.netuid, s.reg_block, a[ck], b) for s, ck, b in rows])
+        self._many("INSERT INTO registration (netuid, reg_block, ck, block) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING", [(s.netuid, s.reg_block, a[ck], b) for s, ck, b in rows])
+
+    def miner_day_blocks(self) -> set[int]:
+        return {r[0] for r in self.conn.execute("SELECT from_block FROM miner_day").fetchall()}
+
+    def miner_days(self, since: int) -> Iterator[tuple[int, dict[int, tuple[int, dict[str, float]]]]]:
+        """(first block, netuid -> (registration block, wallet -> alpha)), one day after the other: all of them at once are half a million numbers"""
+        for a in sorted(b for b in self.miner_day_blocks() if b >= since):
+            body = self.conn.execute("SELECT body FROM miner_day WHERE from_block = %s", (a,)).fetchone()[0]
+            yield a, {int(n): (int(reg), x) for n, (reg, x) in json.loads(zlib.decompress(bytes(body))).items()}
+
+    def keep_miner_day(self, a: int, per: Mapping[int, tuple[int, Mapping[str, float]]]) -> None:
+        body = zlib.compress(json.dumps({str(n): x for n, x in sorted(per.items())}, separators=(",", ":")).encode(), 9)
+        self.conn.execute("INSERT INTO miner_day (from_block, body) VALUES (%s,%s) ON CONFLICT DO NOTHING", (a, body))
+
+    def drop_miner_days(self, before: int) -> None:
+        self.conn.execute("DELETE FROM miner_day WHERE from_block < %s", (before,))
+
     def drop_cut_values(self, before: int) -> None:
         """the day is done: its last point stays for the next day. Days no window reaches any more go too."""
         self.conn.execute("DELETE FROM cut_read WHERE block < %s", (before,))
@@ -808,6 +882,11 @@ class Points:
         num = lambda v: None if v is None else int(v)  # noqa: E731
         return [Result(_sid(n, reg), View(v), block, g, why, *(CheckValue(**d[k]) for k in ("lock", "rug", "cut", "flow", "core_flow")), num(p), num(m), rules)
                 for n, reg, v, rules, g, why, p, m, d in rows]
+
+    def keep_scores(self, blocks: Collection[int]) -> None:
+        """the clean-up leaves these score blocks"""
+        if blocks:
+            self.conn.execute("UPDATE score_read SET keep = true WHERE NOT keep AND block = ANY(%s)", (sorted(blocks),))
 
     def last_with(self, sid: SubnetId, view: View, before: int, need: str, young: bool = False) -> Result | None:
         """the last stored result of the view that has a settled grade, and also this check (lock, rug, cut, flow) when `need` names one. young: one that has no
@@ -856,6 +935,10 @@ class Points:
     # ---- holds, audits, publish log
     def open_holds(self) -> dict[str, str]:
         return dict(self.conn.execute("SELECT kind, reason FROM hold WHERE released_at IS NULL").fetchall())
+
+    def old_holds(self, hours: int) -> list[str]:
+        """the kinds of the holds that are open for longer"""
+        return [r[0] for r in self.conn.execute("SELECT kind FROM hold WHERE released_at IS NULL AND extract(epoch FROM now() - opened_at) > %s", (hours * 3600,)).fetchall()]
 
     def hold(self, kind: str, reason: str, block: int) -> None:
         self.conn.execute("INSERT INTO hold (kind, reason, block) SELECT %s::text, %s::text, %s::integer WHERE NOT EXISTS (SELECT 1 FROM hold WHERE kind = %s AND released_at IS NULL)",

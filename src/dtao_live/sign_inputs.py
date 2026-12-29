@@ -38,6 +38,10 @@ def exchanges() -> frozenset[str]:
     return frozenset(e["coldkey"] for e in json.loads(EXCHANGES.read_text())["wallets"])
 
 
+def exchange_names() -> dict[str, str]:
+    return {e["coldkey"]: e["label"] for e in json.loads(EXCHANGES.read_text())["wallets"]}
+
+
 def account(x: str) -> str:
     return ss58(bytes.fromhex(x.removeprefix("0x")))
 

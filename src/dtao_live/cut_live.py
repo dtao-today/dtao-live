@@ -23,33 +23,41 @@ from .swapped_keys import Idle
 from . import cut as C, day_ship, new_links
 from .checks import REKEYED
 from .class_change import WAS, WAS_LOCK, as_before, class_before, lacking
-from .cut_days import AGAIN, NEW, Day, Events, Who, World, edges, extend_day, make_day, outdated, uncovered, unpriced
+from .cut_days import AGAIN, NEW, Day, Events, Who, World, divided, edges, extend_day, make_day, outdated, piece_starts, uncovered, unpriced
 from .cut_gone import MARK, WAIT_S, Gone, StandIns, gone
-from .cut_reads import DAY, G0, LOCKS, MID, STAKE, NotRead, Plan, Values, day_point, parent_labels, read_plan, subnet_labels, take_labels
+from .cut_reads import DAY, G0, LOCKS, STAKE, NotRead, Plan, Values, day_point, mids, parent_labels, read_plan, share_labels, subnet_labels, take_labels
+from .ledger_feed import NOT_READ
 from .bundles import pairs_needed
 from .cut_values import read_stake_rows, read_wallet_locks
 from .db.codec import Row, pubkey
+from .db.store import BASKET, EVENTS_AGAIN
 from .model import Bundle, CheckValue, Cls, DayPart, Member, Move, SubnetId, View
 from .nodes import Node, Nodes
 from .pgsource import PgSource, S, address
 from .pool_grid import PoolGrid
 from .reads import Link, Pin, ReadError, pin_older, read_state
-from .score import RULES, Missing, _options, _settled, flow_check, paid_ledger, sets_of
+from .former_days import joined
+from .score import _options, _settled, flow_check, sets_of
 from .uids import was_miner
 
 log = logging.getLogger("dtao.cut")
 WINDOWS = (30, 180)
 ROUNDS = 4                                # miner and lock reads that the days ask for
 MANY_PENDING = 4                          # up to this many unsettled links every combination is tried
+TRADED = (S + "StakeAdded", S + "StakeRemoved")
+SWAPPED = (S + "HotkeySwapped", S + "HotkeySwappedOnSubnet")
 BURNS = (S + "AlphaBurned", S + "AlphaRecycled")
-BASKET = tuple(S + n for n in ("BasketSwapped", "BasketStakedIn", "BasketClaimed", "BasketRedeemed", "BasketHoldingConverted", "BasketAlphaWrittenOff"))
 LOCK_KIND = {S + "StakeLocked": "add", S + "StakeUnlocked": "unlock", S + "PerpetualLockUpdated": "mode", S + "LockMoved": "move",
              S + "LendingBuyLongLockReduced": "unlock"}        # the chain took a part of a pledged lock: the lock ended there (RULES 10.15 T9)
 
 
 MOST_RUNS = 3                                    # so often a day point may be worked out with the same wallet lists; after that it is a fault, not work
+FAR_DAYS = 3                                     # older days made again in one run because their events were replaced
+AGAIN_S, NO_MORE = 3600.0, 5                     # a day to be made again that nobody could read is left alone so long; so many subnets in a row without an answer = no node
 AGAIN_DAYS = 7                                   # a day that lacks one of these is made again at each of the next day points
+WEIGHTS_FROM = 9_319_004                         # from this block on the chain says who gets which part of the new alpha (RULES, "emission weights"). The days before came with the release and cannot be made here
 NEEDED = ("owner_slot", "mined", "take", "miner_tao", "root_sells_tao")
+TRAIL_S = 60.0                                   # for the reads the trail of a day point still lacks
 OLD_MAPS = 10                                    # lock maps of old day points read in one run: about 10 requests each
 
 
@@ -59,6 +67,8 @@ class DbEvents(Events):
     def __init__(self, source: PgSource, hi: int):
         self.source, self.hi = source, hi
         self._kept: dict[tuple[tuple[str, ...], int, int], dict[int | None, list[Row]]] = {}
+        self._traded: tuple[tuple[int, int, int], list[Row]] = (0, 0, 0), []                                    # the trades of one subnet and day: only those of the hotkeys asked for are kept
+        self._stake_moves: dict[tuple[int, str, int, int], list[tuple[int, int, str]]] = {}
 
     def _rows(self, names: tuple[str, ...], a: int, b: int) -> dict[int | None, list[Row]]:
         got = self._kept.get((names, a, b))
@@ -97,11 +107,24 @@ class DbEvents(Events):
 
     def transfer_tao(self, m: Move) -> Sequence[float]:
         a = G0 + (m.block - 1 - G0) // DAY * DAY
-        return [float(r.amount or 0) for r in self._rows((S + "StakeTransferred",), a, a + DAY).get(m.sid.netuid, ())
+        return [float(r.amount or 0) for r in self._rows((S + "StakeTransferred", S + "StakeAndHotkeyTransferred"), a, a + DAY).get(m.sid.netuid, ())
                 if r.block == m.block and r.netuid2 == r.netuid and r.ck and r.ck2 and (address(r.ck), address(r.ck2)) == (m.coldkey, m.peer)]
 
     def locked_once(self, netuid: int) -> frozenset[str]:
         return frozenset(address(r.ck) for r in self._rows(tuple(LOCK_KIND), 0, self.hi).get(netuid, ()) if r.ck)
+
+    def stake_moves(self, netuid: int, hotkey: str, a: int, b: int) -> Sequence[tuple[int, int, str]]:
+        got = self._stake_moves.get(key := (netuid, hotkey, a, b))
+        if got is None:
+            if self._traded[0] != (netuid, a, b):
+                self._traded = (netuid, a, b), [r for r in self.source.store.subnet_rows(netuid, a, b) if r.name in TRADED and r.netuid == netuid]
+            hk = pubkey(hotkey)
+            got = self._stake_moves[key] = [(r.block, r.amount2 or 0, address(r.ck or b"")) for r in self._traded[1] if r.hk == hk]
+        return got
+
+    def swapped_from(self, netuid: int, hotkey: str, a: int, b: int) -> str | None:
+        hk, rows = pubkey(hotkey), self._rows(SWAPPED, day_point(a), day_point(a) + DAY)
+        return next((address(r.hk) for n in (None, netuid) for r in rows.get(n, ()) if r.hk and r.hk2 == hk and a < r.block <= b), None)
 
     def weights_set(self, netuid: int, a: int, b: int) -> Sequence[tuple[int, list[int]]]:
         rows = sorted(self._rows((S + "SubnetEmissionWeightsSet",), a, b).get(netuid, ()), key=lambda r: (r.block, r.idx))
@@ -116,12 +139,18 @@ class DbEvents(Events):
         return sorted({r.block for rows in self._rows(BASKET, a, b).values() for r in rows})
 
 
+def a_day_we_can_make(p: DayPart) -> bool:
+    return p.from_block >= WEIGHTS_FROM
+
+
 class DailyChecks:
     def __init__(self, source: PgSource, nodes: Nodes, hubs: frozenset[str], clock: Callable[[], float] = time.time):
         self.source, self.points, self.nodes, self.hubs, self.clock = source, source.points, nodes, hubs, clock
-        source.locks.hubs = hubs
         self.cheap_links = False                       # settings.cheap_links, set by service.build
         self.gaps: dict[int, str] = {}                 # netuid -> why its last run has no value
+        self.not_before: dict[tuple[SubnetId, int], float] = {}        # (subnet, first block) of a day to be made again that nobody could read -> when it is asked for again
+        self.older: tuple[int, list[int]] = (0, [])                    # day point, first blocks of the older days that its run makes again
+        self.no_read: dict[int, int] = {}                              # first block of such an older day -> how often
         self.note = "no day parts loaded"
         self.loops: dict[tuple[int, str], int] = {}    # (day point, what is open after a run) -> how often it stayed so
         self.stuck: str | None = None                  # for the owner: a day point that never gets done
@@ -132,6 +161,7 @@ class DailyChecks:
         self.unmade: dict[int, frozenset[str]] = {}    # netuid -> wallets whose old days could be read and not made: the days stay as they were, without them
         self.stand = StandIns(nodes, clock)
         self.idle = Idle(source)
+        self.told: set[tuple[SubnetId, int]] = set()  # the days whose missing blocks for the validator take are in the log
         self.looked: dict[SubnetId, Who] = {}          # the wallet list for which the days of the release were looked up last
         self.late_at = 0, 0                            # (step, blocks left in it) when the time was over while old days were read
         self.lost: dict[SubnetId, str] = {}            # subnets the open day in work cannot be read for: no node has what they need, and nothing stands in for it
@@ -171,9 +201,21 @@ class DailyChecks:
         return made is None or any(made.get(k) != v for k, v in now.items()) or "contracts" in made and "contracts" not in now
 
     def _who(self, sid: SubnetId, block: int) -> Who:
-        swaps = [(s.block, s.old, s.new) for s in self.source.swaps(block)]
+        return self._who_of(sid, block, block)
+
+    def _who_of(self, sid: SubnetId, block: int, known: int) -> Who:
+        """the wallets of `block`, as the links of now say, with the coldkey swaps up to `known`"""
+        swaps = [(s.block, s.old, s.new) for s in self.source.swaps(known) if s.block <= block]
         who = Who.at(self.source.members(sid, 2**31 - 1), block, swaps)
         return replace(who, idle=self.idle.of(sid, who.keys, swaps))
+
+    def _before(self, sids: Iterable[SubnetId], block: int) -> dict[int, list[tuple[int, Who]]]:
+        """World.before: the days up to an owner change are the former owner's and stay as they were made with his wallets (RULES 10.17)"""
+        return {s.netuid: [(c, self._who_of(s, c - 1, block)) for c in changes] for s in sids if (changes := self.source.owner_changes_kept(s, block))}
+
+    def _days_for(self, w: World, b: Bundle, days: Iterable[DayPart]) -> list[DayPart]:
+        """the days as the checks need them: cut at an owner change, with the former owner's wallets that the release brings along"""
+        return joined(days, b.changes, self.source.former_days(b.sid), lambda d, change: divided(w, d, change))
 
     # ---- one run
     def step(self, cursor: int, budget_s: float) -> bool:
@@ -202,7 +244,7 @@ class DailyChecks:
         sids = self.source.subnets(d)
         start = {s: self._start(s, d) for s in sids}
         sids = [s for s in sids if start[s] is not None]
-        w = World(self.points.cut_values(), DbEvents(self.source, d), {s.netuid: self._who(s, d) for s in sids}, {}, hubs=self.hubs, keep_rates=self.cheap_links)
+        w = World(self.points.cut_values(), DbEvents(self.source, d), {s.netuid: self._who(s, d) for s in sids}, {}, hubs=self.hubs, before=self._before(sids, d), keep_rates=self.cheap_links)
         self.stand.begin(d - DAY)
         old = self._from_hours(w.values, d)
         self._all_counted()
@@ -211,12 +253,24 @@ class DailyChecks:
         first = d > (self.points.cut_cursor() or 0)              # the first run of D makes its day from its own reads, also when the hours have made it
         new = [(s, max(d - DAY, start[s] or 0), d) for s in sids if first or d > self._made_to(s)]
         again = [(s, p.from_block, p.to_block) for s in sids for p in self.points.day_parts(s, max(start[s] or 0, d - AGAIN_DAYS * DAY), d)
-                 if p.to_block < d and p.to_block == day_point(p.to_block) and (p.parts.get(MARK) or any(p.parts.get(k) is None for k in NEEDED))]
+                 if p.to_block < d and p.to_block == day_point(p.to_block) and (p.parts.get(MARK) or EVENTS_AGAIN in p.parts or any(p.parts.get(k) is None for k in NEEDED))]
         again += self._holes(sids, start, d)
+        far = [(s, p.from_block, p.to_block) for s in sids for p in self.points.day_parts(s, start[s] or 0, d) if EVENTS_AGAIN in p.parts and p.to_block < d and p.to_block == day_point(p.to_block)
+               and (s, p.from_block) not in {x[:2] for x in again} and a_day_we_can_make(p)]
         for s, a, b in again:                                       # the kept answer may be what was wrong
             for x in (a, b):
                 w.values.by.get(x, {}).pop(f"EW|{s.netuid}", None)
-        again = again if self._readable(w, again, go_on) else []
+        again = self._those_read(w, again, go_on)
+        if self.older[0] != d:                                      # the same ones in every call for D; those that could not be read come after the others
+            self.older = (d, sorted({x[1] for x in far}, key=lambda a: (self.no_read.get(a, 0), -a))[:FAR_DAYS])
+        for a in self.older[1]:                                     # days before that whose events were replaced: each for itself, an archive may lack one
+            these = [x for x in far if x[1] == a and self._may_ask(x)]
+            for s, *ends in these:
+                for x in ends:
+                    w.values.by.get(x, {}).pop(f"EW|{s.netuid}", None)
+            again += (got := self._those_read(w, these, go_on))
+            if len(got) < len(these) and go_on():
+                self.no_read[a] = self.no_read.get(a, 0) + 1
         new += again
         whole = {x[:2] for x in new}                                # the hours stopped inside a day: what they had of it must not come after the whole day
         late = [(s, p.from_block, p.to_block) for s in sids for p in self._late(w, s, start[s] or 0, d) if (s, p.from_block) not in whole]
@@ -230,7 +284,7 @@ class DailyChecks:
         if (read := self._read_late(w, {s: [x for x in late if x[0] == s] for s in {x[0]: 0 for x in late}}, f"day point {d}", go_on)) is None:
             return False
         late = [x for per in read.values() for x in per]
-        days = self._make_all(w, new, late)
+        days = self._no_worse(w, self._make_all(w, new, late), {x[:2] for x in again})
         by_hours = self._last_days(sids, d) if first else {}
         with self.points.conn.transaction():
             self.points.add_day_parts(days)
@@ -239,13 +293,13 @@ class DailyChecks:
         if first:                                                               # whole days: the router balances are there only after _edges
             self._differs(d, self._compare(by_hours, self._last_days(sids, d), d))
         kept = {s: self.checks(s, d, w) for s in sids}
+        if self._read_trail(waiting := [s for s, (cut, core, _c) in kept.items() if any(trail_waits(x) for per in (cut, core) for x in per.values())]):
+            kept |= {s: self.checks(s, d, w) for s in waiting}
         if first:
             self._differs(d, self._compare_checks(kept, d))
         with self.points.conn.transaction():
             for s, (cut, core, covers) in kept.items():
-                for v in View:
-                    for name, value in (("cut", cut[v]), ("core_flow", core[v])):
-                        self.points.keep_check(s, v, name, d, value, "daily", covers)
+                self._keep_checks(s, d, cut, core, "daily", covers)
             self.points.set_cut_cursor(d)
             self.points.drop_cut_values(d)
         self._old_maps(d)
@@ -306,6 +360,41 @@ class DailyChecks:
                 except (Gone, NotRead) as e:
                     log.warning("SN%s days%s: %s", s.netuid, " with its old ones" if tried else "", clean(str(e))[:200])
         return out
+
+    def _no_worse(self, w: World, days: Sequence[DayPart], again: Collection[tuple[SubnetId, int]]) -> list[DayPart]:
+        """a day that is made again because its events were replaced and now lacks a value that it had: the one of before stays, still marked, and the next day point asks again. An archive that
+        answers "nothing" for an old block would otherwise take Owner cut lock and Core flow from the subnet until that day has left the window"""
+        out = []
+        for p in days:
+            had = next((x.parts for x in self.points.day_parts(p.sid, p.from_block, p.to_block) if x.from_block == p.from_block), {}) if (p.sid, p.from_block) in again else {}
+            if lacks := [k for k in NEEDED if p.parts.get(k) is None and had.get(k) is not None]:
+                why = w.gaps.pop((p.sid.netuid, p.from_block), [])
+                self.no_read[p.from_block] = self.no_read.get(p.from_block, 0) + 1             # other days first at the next day point
+                log.warning("SN%s day from %s could not be made again and stays as it was: no %s. %s", p.sid.netuid, p.from_block, ", ".join(lacks), "; ".join(dict.fromkeys(why))[:300])
+            else:
+                out.append(p)
+        return out
+
+    def _may_ask(self, x: tuple[SubnetId, int, int]) -> bool:
+        return self.clock() >= self.not_before.get((x[0], x[1]), 0.0)
+
+    def _those_read(self, w: World, again: Sequence[tuple[SubnetId, int, int]], go_on: Callable[[], bool]) -> list[tuple[SubnetId, int, int]]:
+        """of the days that are to be made again those whose chain values are there now. When they can't all be read together, subnet by subnet: what one lacks holds up no other. A day
+        that was not read keeps its values and is left alone for AGAIN_S; after NO_MORE failures in a row nobody is there, and the rest waits as well"""
+        again = [x for x in again if self._may_ask(x)]
+        if not again or self._readable(w, again, go_on):
+            return list(again)
+        good, bad, subnets = [], 0, list(dict.fromkeys(x[0] for x in again))
+        for s in subnets:
+            these = [x for x in again if x[0] == s]
+            if not go_on():                                                          # no time left is no failure
+                break
+            if len(subnets) > 1 and bad < NO_MORE and self._readable(w, these, go_on):
+                good, bad = good + these, 0
+            elif go_on():
+                bad += 1
+                self.not_before |= {(s, a): self.clock() + AGAIN_S for _s, a, _b in these}
+        return good
 
     def _readable(self, w: World, again: Sequence[tuple[SubnetId, int, int]], go_on: Callable[[], bool]) -> bool:
         """reads what the days that are made again need. They have a value or are given up for now, so no node = they wait"""
@@ -405,12 +494,12 @@ class DailyChecks:
         return self.points.last_day_part(sid) or 0
 
     def _late(self, w: World, sid: SubnetId, start: int, d: int) -> list[DayPart]:
-        return [p for p in self._shipped(w, sid, self.points.day_parts(sid, start, d)) if outdated(p, w.who[sid.netuid])]
+        return [p for p in self._shipped(w, sid, self.points.day_parts(sid, start, d)) if outdated(p, w.who_at(sid.netuid, p.from_block, p.to_block))]
 
     def _shipped(self, w: World, sid: SubnetId, days: list[DayPart]) -> list[DayPart]:
         """the stored days, those of the release in the place of the ones that lack an owner-side wallet of now (day_ship.py); looked up once for each wallet list"""
         who = w.who[sid.netuid]
-        if self.looked.get(sid) == who or not any(uncovered(p, who)[0] for p in days):
+        if self.looked.get(sid) == who or w.before.get(sid.netuid) or not any(uncovered(p, who)[0] for p in days):            # the release knows no owner change that came after it
             return days
         ours, miners = day_ship.shipped(sid)
         if new := {p.from_block: p for p in day_ship.better(days, ours, who)}:
@@ -476,7 +565,7 @@ class DailyChecks:
                 self.stand.answered()
             except ReadError as e:
                 self.stand.failed(e)
-        if lost := w.values.missing(lost):
+        if lost := {b: need for b, labels in w.values.missing(lost).items() if (need := [lb for lb in labels if (b, lb) not in w.spare])}:
             self.stand.fill(w, lost, read)
         for b in maps:
             if raw := w.values.by.get(b, {}).get(LOCKS):
@@ -507,7 +596,7 @@ class DailyChecks:
         self.unmade.clear()
 
     def _not_made(self, w: World, s: SubnetId, late: Sequence[tuple[SubnetId, int, int]]) -> None:
-        self.unmade[s.netuid] = frozenset().union(*(x for _s, a, b in late for p in self.points.day_parts(s, a, b) for x in uncovered(p, w.who[s.netuid])))
+        self.unmade[s.netuid] = frozenset().union(*(x for _s, a, b in late for p in self.points.day_parts(s, a, b) for x in uncovered(p, w.who_at(s.netuid, p.from_block, p.to_block))))
 
     def _judged(self, w: World, b: Bundle) -> tuple[dict[View, CheckValue], dict[View, CheckValue], dict[str, Any]]:
         """both checks, and what they were made with. A view that a left-out wallet could change has no value, never a wrong grade"""
@@ -570,7 +659,7 @@ class DailyChecks:
         that was linked already and is on the owner side now stays in its last class: a payment to it stays one to a paid wallet (SN96, 25 Dec). The views this can
         change get no value (_judged). A new paid wallet needs only our own events, as a rule: it stays unless `paid_too`, so that a payment to it is none to a stranger. Returns the days that must still be made again: a link that ended needs no chain read"""
         now, parts = w.who[s.netuid], [p for _s, a, b in late for p in self.points.day_parts(s, a, b)]
-        side, linked = (frozenset().union(*(uncovered(p, now)[i] for p in parts)) for i in (0, 1))
+        side, linked = (frozenset().union(*(uncovered(p, w.who_at(s.netuid, p.from_block, p.to_block))[i] for p in parts)) for i in (0, 1))
         rows = self.points.members(s) if side - linked - now.keys else ()
         before = {ck: m for ck in sorted(side - linked - now.keys) if (m := class_before(rows, ck)) is not None}
         if not self._forget_new(w, s, (side | linked if paid_too else side) - before.keys()):
@@ -579,13 +668,13 @@ class DailyChecks:
             self.before[s.netuid], now = before, w.who[s.netuid]
             w.who = {**w.who, s.netuid: replace(now, side=now.side - before.keys(), routers=now.routers - before.keys(), contracts=now.contracts - before.keys(), linked=now.linked | before.keys(),
                                                 maybe=now.maybe - before.keys(), side_keys=now.side_keys - before.keys())}
-        return [(p.sid, p.from_block, p.to_block) for p in parts if outdated(p, w.who[s.netuid])]
+        return [(p.sid, p.from_block, p.to_block) for p in parts if outdated(p, w.who_at(s.netuid, p.from_block, p.to_block))]
 
 
     def _day_plans(self, w: World, days: Sequence[tuple[SubnetId, int, int]], locks: Iterable[int]) -> Iterator[Plan]:
         """each plan needs the answers of the one before; a day that was made already asks for nothing"""
         yield {x: [LOCKS] for x in sorted(locks)}
-        yield self._merge((x, f"OH|{ck}") for s, a, b in days for ck in w.who[s.netuid].everyone for x in (a, b))
+        yield self._merge((x, f"OH|{ck}") for s, a, b in days for ck in w.who_at(s.netuid, a, b).everyone for x in (a, b))
         yield self._merge(self._points_of(w, days))
         yield self._merge((a, f"UID|{s.netuid}|{hk}") for s, a, _b in days if (hk := w.values.account(a, f"SOH|{s.netuid}")))                    # of an owner that is not linked too
         yield from self._grid_plans(w, days)
@@ -604,7 +693,7 @@ class DailyChecks:
         for s in sids:
             for x in self._window_starts(s, d) - ends:
                 part = next((p for p in self.points.day_parts(s, x, d) if p.from_block == x), None)
-                if part is not None and unknown_start(part, w.who[s.netuid]):
+                if part is not None and unknown_start(part, w.who_at(s.netuid, x, part.to_block)):
                     out.add(x)
         return out
 
@@ -617,47 +706,53 @@ class DailyChecks:
 
     def _points_of(self, w: World, days: Iterable[tuple[SubnetId, int, int]]) -> Iterator[tuple[int, str]]:
         for s, a, b in days:
-            n, who = s.netuid, w.who[s.netuid]
+            n, who = s.netuid, w.who_at(s.netuid, a, b)
             for x in (a, b):
                 yield from ((x, lb) for lb in subnet_labels(n, True))
                 yield from ((x, f"AD|{n}|{hk}") for ck in who.read for y in (a, b) for hk in w.values.owned(y, ck))
             hks = {hk for ck in who.read for y in (a, b) for hk in w.values.owned(y, ck)}
-            yield from ((x, lb) for x in range(G0 + ((a - G0) // MID + 1) * MID, b, MID) for lb in [*subnet_labels(n, False), *(f"AD|{n}|{hk}" for hk in hks)])
+            yield from ((x, lb) for x in mids(a, b) for lb in subnet_labels(n, False))
+            yield from ((x, f"AD|{n}|{hk}") for x in Day(w, s, a, b, ()).looked() for hk in hks)
             yield from ((a, f"UID|{n}|{hk}") for ck in who.everyone for hk in w.values.owned(a, ck))
 
     def _grid_plans(self, w: World, days: Sequence[tuple[SubnetId, int, int]], points: Callable[[int], Sequence[int]] | None = None) -> Iterator[Plan]:
         """the validator take: every epoch of the hotkeys that earn (or the points `points` gives for a subnet), then their childkey parents"""
         earn = [(s.netuid, a, b, Day(w, s, a, b, ()).earners()) for s, a, b in days]
         at = {(n, a, b): points(n) if points else w.points(n, a, b) for n, a, b, hks in earn if hks}
-        yield self._merge((x, lb) for n, a, b, hks in earn if hks for x in at[n, a, b] for lb in take_labels(n, hks, w.who[n].read))
-        yield self._merge((x, lb) for n, a, b, hks in earn for hk in hks
-                          for parents in [{p for x in at[n, a, b] if w.values.num(x, f"CK|{n}|{hk}") for p in w.values.relatives(x, f"PK|{n}|{hk}")}] if parents
-                          for x in at[n, a, b] for lb in parent_labels(n, parents))
+        yield self._merge((x, lb) for n, a, b, hks in earn if hks for x in at[n, a, b] for lb in take_labels(n, hks, w.who_at(n, a, b).read))
+        more = {(s.netuid, a, hk): w.day(s, a, b).exact(hk) for (s, a, b), (_n, _a, _b, hks) in zip(days, earn, strict=True) for hk in hks}
+        yield self._merge(w.optional((x, lb) for n, a, b, hks in earn for hk in hks for x in more[n, a, hk] for lb in take_labels(n, [hk], w.who_at(n, a, b).read)))
+        parents = {(n, a, b, hk): w.parents(n, hk, [*at[n, a, b], *more[n, a, hk]]) for n, a, b, hks in earn for hk in hks}
+        yield self._merge([*((x, lb) for (n, a, b, _hk), ps in parents.items() if ps for x in at[n, a, b] for lb in parent_labels(n, ps)),
+                           *w.optional((x, lb) for (n, a, _b, hk), ps in parents.items() if ps for x in more[n, a, hk] for lb in parent_labels(n, ps))])
 
     def _late_plans(self, w: World, late: Sequence[tuple[SubnetId, int, int]]) -> Iterator[Plan]:
         """old days again: only a new owner-side wallet needs many chain reads (its miners, its share of the validator take), and a day with a payout without a
         TAO value of the chain the prices of its pool"""
         parts = {(s, a): next(iter(self.points.day_parts(s, a, b))) for s, a, b in late}
         yield self._merge((x, f"{k}|{s.netuid}") for s, a, b in late if unpriced(Day(w, s, a, b))
-                          for x in (a, *range(G0 + ((a - G0) // MID + 1) * MID, b, MID), b) for k in ("TAO", "AIN"))
-        new = {(s, a, b): uncovered(parts[s, a], w.who[s.netuid])[0] for s, a, b in late}
+                          for x in (a, *mids(a, b), b) for k in ("TAO", "AIN"))
+        new = {(s, a, b): uncovered(parts[s, a], w.who_at(s.netuid, a, b))[0] for s, a, b in late}
         side = [x for x in late if new[x]]
         if w.keep_rates:
             brought = [x for x in side if self._brought(w, x, new[x])]                             # the full way for them: it needs what the release has
             w.other_name |= {(s, a) for s, a, _b in brought}
             yield from new_links.plans(w, [x for x in side if x not in brought], parts, new)
             side = [x for x in side if not (parts[x[0], x[1]].parts.get("take") is not None and new_links.is_plain(w, x, new[x]))]
-        yield self._merge((x, f"OH|{ck}") for s, a, b in side for ck in w.who[s.netuid].everyone for x in (a, b))
+        yield self._merge((x, f"OH|{ck}") for s, a, b in side for ck in w.who_at(s.netuid, a, b).everyone for x in (a, b))
         yield self._merge((x, lb) for s, a, b in side for x, lb in self._points_of(w, [(s, a, b)]) if x in (a, b))
-        yield self._merge((x, f"SH|{s.netuid}|{hk}|{ck}") for s, a, b in side for hk in Day(w, s, a, b, ()).earners() for ck in uncovered(parts[s, a], w.who[s.netuid])[0] for x in (a, b))
-        yield from self._grid_plans(w, [(s, a, b) for s, a, b in side if Day(w, s, a, b, ()).take_changes(uncovered(parts[s, a], w.who[s.netuid])[0])])
+        yield self._merge((x, lb) for s, a, b in side if (n := int(parts[s, a].parts.get("pieces") or 1)) > 1 and w.day(s, a, b).may_earn(new[s, a, b])
+                          for x in piece_starts(a, b, n) for lb in share_labels(s.netuid))
+        yield self._merge((x, f"AD|{s.netuid}|{hk}") for s, a, b in side for d in [Day(w, s, a, b, ())] for hk in d.may_earn(new[s, a, b]) for x in d.looked())
+        yield self._merge((x, f"SH|{s.netuid}|{hk}|{ck}") for s, a, b in side for hk in Day(w, s, a, b, ()).earners() for ck in new[s, a, b] for x in (a, b))
+        yield from self._grid_plans(w, [(s, a, b) for s, a, b in side if Day(w, s, a, b, ()).take_changes(new[s, a, b])])
 
     def _brought(self, w: World, day: tuple[SubnetId, int, int], new: Collection[str]) -> bool:
         """can the day be made again without an archive because the release has what our node has lost of it: every block, and these wallets?"""
         s, a, b = day
         if not gone(self.nodes, a) or not (at := day_ship.values(a)) or not all(f"OH|{ck}" in at for ck in new):
             return False
-        return all(day_ship.has_block(x) for x in {a, *w.points(s.netuid, a, b), *range(G0 + ((a - G0) // MID + 1) * MID, b, MID), b} if gone(self.nodes, x))
+        return all(day_ship.has_block(x) for x in {a, *w.points(s.netuid, a, b), *mids(a, b), b} if gone(self.nodes, x))
 
     def _keep(self, block: int, values: Mapping[str, bytes | None]) -> None:
         self.points.keep_cut_values(block, values)
@@ -684,6 +779,10 @@ class DailyChecks:
                 w.values.by.setdefault(b, {}).update(values)
             if not got and not more and not near:
                 break
+        for s, a, b in new:
+            if a < b and b > self.nodes.head - AGAIN_DAYS * DAY and (s, day_point(a)) not in self.told and (lacks := Day(w, s, a, b, ()).not_looked()):
+                self.told.add((s, day_point(a)))                                          # an open day is made again every hour and behind each epoch
+                log.warning("SN%s day from %s: %d blocks for the validator take were not read, the first is %s", s.netuid, a, len(lacks), lacks[0])
         for (n, a), why in w.gaps.items():
             log.warning("SN%s day from %s: %s", n, a, "; ".join(dict.fromkeys(why))[:300])
         marked = {n for n in self.stand.used if self.stand.of(n)}
@@ -742,23 +841,51 @@ class DailyChecks:
                 self.points.keep_cut_values(x, got)
                 w.values.by.setdefault(x, {}).update(got)
         for p in self.points.day_parts(sid, min(starts, default=d), d):
-            more = (edges(w, sid, p.from_block, "start") if p.from_block in starts else {}) | (edges(w, sid, d, "end") if p.to_block == d else {})
+            who = w.who_at(sid.netuid, p.from_block, p.to_block)
+            more = (edges(w, sid, p.from_block, "start", who) if p.from_block in starts else {}) | (edges(w, sid, d, "end", who) if p.to_block == d else {})
             if more:
                 self.points.add_day_parts([replace(p, parts=dict(p.parts) | more)])
+
+    def _read_trail(self, sids: Sequence[SubnetId]) -> bool:
+        """a payment shortly before the day point: whose hotkeys the receiver has was not asked yet. Asked once here, for this day point comes only once; is there anything new?"""
+        trail = self.source.trail
+        if trail is None or trail.fetch is None or not (asks := [x for s in sids for x in trail.asks.get(s, ())]):
+            return False
+        try:
+            return trail.fetch(asks, time.monotonic() + TRAIL_S) > 0
+        except ReadError as e:
+            log.warning("reads for the trail of the owner's alpha: %s", clean(str(e))[:200])
+            return False
+
+    def _keep_checks(self, s: SubnetId, block: int, cut: Mapping[View, CheckValue], core: Mapping[View, CheckValue], source: str, covers: Mapping[str, Any]) -> None:
+        """a check that waits for a read of the trail never takes the place of a value: the last one stays"""
+        for name, per in (("cut", cut), ("core_flow", core)):
+            had = self.points.kept_checks(s, name, block) if any(map(trail_waits, per.values())) else {}
+            for v, value in per.items():
+                if not trail_waits(value) or v not in had or had[v][1].value is None:
+                    self.points.keep_check(s, v, name, block, value, source, covers)
 
     def checks(self, sid: SubnetId, d: int, w: World) -> tuple[dict[View, CheckValue], dict[View, CheckValue], dict[str, Any]]:
         """both checks of every view at D, and what they were made with"""
         b = self.source.bundle(sid, d, days=True)
         b.lock_life = self.source.locks.proven(b.lock_life, sid, d) if b.lock_life else None
-        b.members = self._counted(b)
+        b.members, b.day_parts = self._counted(b), self._days_for(w, b, b.day_parts)
         return self._judged(w, b)
+
+
+class TrailWaits(NotRead):
+    """the trail of the owner's alpha lacks a chain read that a check needs: the score of the block asks for it, so this is no "no value" but one to work out later"""
+
+
+def trail_waits(x: CheckValue) -> bool:
+    return x.value is None and NOT_READ in (x.why_null or "")
 
 
 def differences(a: DayPart, b: DayPart) -> list[str]:
     """names with another value in two parts of the same day; none are compared when the wallets differ (their names, and the totals, differ then). A router's
     stake at an end of the day is read when a window needs it: one part can have it and the other not"""
     covers = [{k for k in p.parts if k.startswith("covers")} for p in (a, b)]
-    if covers[0] != covers[1] or a.parts.get(MARK) or b.parts.get(MARK) or AGAIN in a.parts or AGAIN in b.parts or a.parts.get(NEW) != b.parts.get(NEW):      # values of near blocks, or older payouts
+    if covers[0] != covers[1] or a.parts.get(MARK) or b.parts.get(MARK) or {AGAIN, EVENTS_AGAIN} & (a.parts.keys() | b.parts.keys()) or a.parts.get(NEW) != b.parts.get(NEW):      # values of near blocks, or older payouts
         return []
     out = []
     for k in sorted(a.parts.keys() | b.parts.keys()):
@@ -784,11 +911,7 @@ def covers_of(who: Who) -> dict[str, list[str]]:
 
 def both_checks(b: Bundle) -> tuple[dict[View, CheckValue], dict[View, CheckValue]]:
     s = sets_of(b)
-    try:
-        ledger = paid_ledger(b, s)
-    except (Missing, RULES.MissingInput):
-        ledger = None                                      # each check that needs it reports the gap
-    return {v: C.owner_cut_lock(b, v, s, ledger) for v in View}, {v: C.core_flow(b, v, flow_check(b, v, s, ledger), s) for v in View}
+    return {v: C.owner_cut_lock(b, v, s) for v in View}, {v: C.core_flow(b, v, flow_check(b, v, s), s) for v in View}
 
 
 def settled_for(b: Bundle, cut: Mapping[View, CheckValue], miner_reads: Mapping[str, bool]) -> list[str]:

@@ -1,10 +1,11 @@
 """Events in Postgres: blocks, the contiguous cursor, reads by wallet or subnet, repair of a range. The only writer of the event tables.
 
 `conn` is a psycopg 3 connection in autocommit mode; every write below is one explicit transaction. Same key and same value: skipped.
-Same key and another value: Conflict, and the service stops (only replace_range may change stored events, and it logs what it did)."""
+A stored block never changes when it comes again with another value: that is told, and the daily audit looks at it (only replace_range may change stored events, and it logs what it did)."""
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -16,15 +17,17 @@ from ..redact import clean
 from ..nodes import Stop
 from .codec import EXTRA_IDX, INT_MAX, LAYOUTS, PRE_DTAO, Row, digest
 
+log = logging.getLogger("dtao.store")
+EVENTS_AGAIN = "events_again"                  # = 1 on a stored day whose events were replaced since (cut_live.py makes it again)
+BASKET = tuple(f"SubtensorModule.Basket{n}" for n in ("Swapped", "StakedIn", "Claimed", "Redeemed", "HoldingConverted", "AlphaWrittenOff"))        # in these blocks root sells or buys, on any subnet
+NEVER = 2_147_483_647                          # as a block: the mark is done
+LINKS_AGAIN = "links_again:"                   # + netuid, in sync_cursor: the links of the subnet are worked out again from behind this block (cycle.py)
+
 WRITER_LOCK = 7_420_001              # advisory lock: one writer (service, loader or repair) at a time
 
 
 READ_GAP = 600                       # blocks: two hourly reads of pool_grid are not further apart (pool_path.py)
 LAYER_IDX = ((0, EXTRA_IDX - 1), (EXTRA_IDX, INT_MAX))        # event idx range of each archive layer
-
-
-class Conflict(Stop):
-    """Stored and new value differ for the same key."""
 
 
 @dataclass(slots=True)
@@ -169,17 +172,30 @@ class EventStore:
         rows = self.conn.execute("SELECT number, hash, parent, digest, stored, spec, event_count FROM block WHERE number BETWEEN %s AND %s", (lo, hi))
         return {n: Head(hex32(h), hex32(p), bytes(d), s, sp, c) for n, h, p, d, s, sp, c in rows.fetchall()}
 
-    def first_gap(self, hi: int) -> int | None:
-        """first block at or below `hi` that is neither in the archive nor stored"""
+    def gaps(self, hi: int, most: int = 500) -> list[int]:
+        """the blocks below `hi` that are neither in the archive nor stored, the oldest first; empty in all but one start in a thousand"""
+        out: list[int] = []
+        lo = self.first_gap(hi)
+        while lo is not None and len(out) < most:
+            above = self.conn.execute("SELECT min(x) FROM (SELECT min(number) AS x FROM block WHERE number > %s UNION ALL SELECT min(lo) FROM archive_range WHERE layer = 0 AND lo > %s) y", (lo, lo)).fetchone()[0]
+            if above is None or above > hi:
+                break
+            out += range(lo, min(above, lo + most))
+            lo = None if len(out) >= most else self.first_gap(hi, above)
+        return out[:most]
+
+    def first_gap(self, hi: int, after: int = -1) -> int | None:
+        """first block behind `after`, at or below `hi`, that is neither in the archive nor stored"""
         r = self.conn.execute(
             """WITH cover AS (SELECT lo, hi FROM archive_range WHERE layer = 0 UNION ALL SELECT number, number FROM block WHERE number <= %(hi)s),
                     step AS (SELECT lo, max(hi) OVER (ORDER BY lo, hi ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before FROM cover)
-               SELECT min(before) + 1 FROM step WHERE lo > before + 1 AND before < %(hi)s""", {"hi": hi}).fetchone()
+               SELECT min(before) + 1 FROM step WHERE lo > before + 1 AND before < %(hi)s AND before >= %(after)s""", {"hi": hi, "after": after}).fetchone()
         return r[0] if r else None
 
     # ---- writing
-    def commit_blocks(self, blocks: Sequence[Block], cursor: tuple[int, str] | None = None, also: Callable[[list[Block]], None] = lambda _new: None) -> int:
-        """All blocks, the cursor and what `also` writes about the new blocks in one transaction. Returns how many were new."""
+    def commit_blocks(self, blocks: Sequence[Block], cursor: tuple[int, str] | None = None, also: Callable[[list[Block]], None] = lambda _new: None,
+                      other: Callable[[str], None] = lambda text: log.warning("%s", text)) -> int:
+        """All blocks, the cursor and what `also` writes about the new blocks in one transaction. Returns how many were new. other: is told about a block that is stored with another value"""
         with self.conn.transaction():
             have = self.heads(min(b.number for b in blocks), max(b.number for b in blocks)) if blocks else {}
             new = []
@@ -188,8 +204,7 @@ class EventStore:
                 if old is None:
                     new.append(b)
                 elif old.hash != b.hash or old.digest != b.digest:
-                    raise Conflict(f"block {b.number}: stored {old.hash[:12]} / {old.digest.hex()[:12]}, "
-                                   f"{b.source} has {b.hash[:12]} / {b.digest.hex()[:12]}")
+                    other(f"block {b.number}: stored {old.hash[:12]} / {old.digest.hex()[:12]}, {b.source} has {b.hash[:12]} / {b.digest.hex()[:12]}")
             self._insert(new)
             also(new)
             if cursor:
@@ -229,7 +244,12 @@ class EventStore:
                 self.conn.execute(f"DELETE FROM {t} WHERE block BETWEEN %s AND %s", (lo, hi))  # noqa: S608 - fixed names
             self.conn.execute("DELETE FROM block WHERE number BETWEEN %s AND %s", (lo, hi))
             self.drop_lock_moves(lo, hi)
+            self.conn.execute("DELETE FROM registration WHERE block BETWEEN %s AND %s", (lo, hi))                           # looked through again (miner_lists.py)
+            self.conn.execute("UPDATE sync_cursor SET block = least(block, %s), hash = %s WHERE name = 'miner_lists'", (lo - 1, b"\1" * 32))      # another sign, also when the mark is before `lo` already
             self._cut_archive(lo, hi)
+            was, now = ({(r.block, r.idx, r.content()): r for r in rows} for rows in (old, [r for b in blocks for r in b.rows]))
+            if other := [r for key, r in (was | now).items() if (key in was) != (key in now)]:
+                self._again(lo, hi, other)
             self.conn.execute("DELETE FROM flow_pool WHERE block BETWEEN %s AND %s", (lo - READ_GAP, hi + READ_GAP))         # worked out from the trades between two pool reads
             if self.conn.execute("SELECT 1 FROM holder_to WHERE block >= %s LIMIT 1", (lo,)).fetchone():      # these sums hold the old rows: made again tomorrow
                 self.conn.execute("DELETE FROM holder_sum")
@@ -238,6 +258,35 @@ class EventStore:
             new = [r for b in blocks for r in b.rows]
             self.log_repair(lo, hi, reason=reason, netuid=netuid, source_a=blocks[0].source, source_b=source_b,
                             old=(digest(old), len(old)) if old or had else None, new=(digest(new), len(new)))
+
+    def _again(self, lo: int, hi: int, other: Sequence[Row]) -> None:
+        """these events are there now and were not, or the other way round. The wallet search goes back in front of them; the subnets they belong to get all their links worked out again
+        from there, because a link whose event is gone does not end by itself (cycle.py), and their finished days that hold one of the blocks are made again by the daily check"""
+        self.conn.execute("UPDATE sync_cursor SET block = %s WHERE name = 'detect' AND block >= %s", (lo - 1, lo))
+        links, days = self._subnets_of(other)
+        for n in sorted(links):
+            self.conn.execute("INSERT INTO sync_cursor (name, block) VALUES (%s, %s) ON CONFLICT (name) DO UPDATE SET block = least(sync_cursor.block, EXCLUDED.block)", (f"{LINKS_AGAIN}{n}", lo - 1))
+        for n, reg, a, p in self.conn.execute("SELECT netuid, reg_block, from_block, parts FROM day_part WHERE from_block < %s AND to_block >= %s AND netuid = ANY(%s)",
+                                              (hi + 1, lo, sorted(days))).fetchall():
+            self.conn.execute("UPDATE day_part SET parts = %s WHERE netuid = %s AND reg_block = %s AND from_block = %s",
+                              (json.dumps({**(json.loads(p) if isinstance(p, str) else p), EVENTS_AGAIN: 1}), n, reg, a))
+
+    def _subnets_of(self, rows: Iterable[Row]) -> tuple[set[int], set[int]]:
+        """(subnets whose links, subnets whose days can hang on these events). An event without a subnet belongs to those that have one of its wallets on their list; a basket trade
+        stands for the root sells of every subnet"""
+        both, links, every, who = set[int](), set[bytes](), False, set[bytes]()
+        for r in rows:
+            every = every or r.name in BASKET
+            if r.netuid is not None or r.netuid2 is not None:
+                both |= {n % 4096 for n in (r.netuid, r.netuid2) if n is not None}
+            else:                                                  # TAO, proxies and multisigs say who belongs to whom; no day is counted from them
+                (links if r.name.startswith(("Balances.", "Proxy.", "Multisig.")) else who).update(k for k in (r.ck, r.ck2) if k)
+        days = both | self._with_member(who)
+        return days | self._with_member(links), {n for n, in self.conn.execute("SELECT DISTINCT netuid FROM day_part").fetchall()} if every else days
+
+    def _with_member(self, wallets: set[bytes]) -> set[int]:
+        ids = list(self.account_ids(wallets, add=False).values()) if wallets else []
+        return {n for n, in self.conn.execute("SELECT DISTINCT netuid FROM member WHERE ck = ANY(%s) AND void_at IS NULL", (ids,)).fetchall()} if ids else set()
 
     def drop_lock_moves(self, lo: int, hi: int) -> None:
         """other transfers in these blocks now, maybe: the locks around them are asked for again, those of the blocks behind them stay"""
@@ -290,19 +339,26 @@ class EventStore:
         """events of lo..hi (inclusive) that are stored as they came"""
         return self._fetch("chain_event", "block BETWEEN %s AND %s AND raw IS NOT NULL", (lo, hi), every=True)
 
+    def blocks_with(self, name: str) -> list[int]:
+        """the blocks that have an event of this name"""
+        ids = [i for n, i in self.names(()).items() if n == name]
+        return [r[0] for r in self.conn.execute("SELECT DISTINCT block FROM chain_event WHERE name = ANY(%s) AND raw IS NOT NULL ORDER BY block", (ids,)).fetchall()] if ids else []
+
     def rows(self, lo: int, hi: int) -> list[Row]:
         """every stored event of lo..hi (inclusive)"""
         out = [r for t in COPY_COLUMNS for r in self._fetch(t, "block BETWEEN %s AND %s", (lo, hi), every=True)]
         return sorted(out, key=lambda r: (r.block, r.idx))
 
-    def wallet_rows(self, wallets: Iterable[bytes], lo: int, hi: int) -> list[Row]:
-        """stake events (lo < block <= hi) that name one of the coldkeys. Enough for pairing: a wallet's own legs all name it."""
+    def wallet_rows(self, wallets: Iterable[bytes], lo: int, hi: int, netuid: int | None = None) -> list[Row]:
+        """stake events (lo < block <= hi) that name one of the coldkeys. Enough for pairing: a wallet's own legs all name it. netuid: only those that name this subnet"""
         ids = list(self.account_ids(wallets, add=False).values())
         if not ids:
             return []
         span = "block > %s AND block <= %s"
-        out = self._fetch("stake_leg", f"{span} AND ck = ANY(%s)", (lo, hi, ids))
-        out += self._fetch("chain_event", f"{span} AND (ck = ANY(%s) OR ck2 = ANY(%s))", (lo, hi, ids, ids))
+        one, two = ("", "") if netuid is None else (" AND netuid = %s", " AND (netuid = %s OR netuid2 = %s)")
+        n = [] if netuid is None else [netuid]
+        out = self._fetch("stake_leg", f"{span} AND ck = ANY(%s){one}", (lo, hi, ids, *n))
+        out += self._fetch("chain_event", f"{span} AND (ck = ANY(%s) OR ck2 = ANY(%s)){two}", (lo, hi, ids, ids, *n, *n))
         return sorted(out, key=lambda r: (r.block, r.idx))
 
     def subnet_rows(self, netuid: int, lo: int, hi: int) -> list[Row]:
@@ -348,11 +404,12 @@ class EventStore:
 
     def extrinsic_rows(self, spots: Iterable[tuple[int, int | None]]) -> list[Row]:
         """every stake-side row of the extrinsics (block, extrinsic); None = the block's events outside extrinsics"""
-        want = set(spots)
-        blocks, out = sorted({b for b, _xt in want}), list[Row]()
-        for i in range(0, len(blocks), 5000):
-            for t in ("stake_leg", "chain_event"):
-                out += [r for r in self._fetch(t, "block = ANY(%s)", (blocks[i:i + 5000],)) if (r.block, r.xt) in want]
+        want = sorted({(b, -1 if xt is None else xt) for b, xt in spots})
+        out = list[Row]()
+        for i in range(0, len(want), 5000):
+            blocks, xts = [b for b, _x in want[i:i + 5000]], [x for _b, x in want[i:i + 5000]]
+            for t in ("stake_leg", "chain_event"):                                      # only these rows, not their whole blocks
+                out += self._fetch(t, "block = ANY(%s) AND (block, coalesce(xt, -1)) IN (SELECT unnest(%s::int[]), unnest(%s::int[]))", (blocks, blocks, xts))
         return sorted(out, key=lambda r: (r.block, r.idx))
 
     def transfer_rows(self, wallets: Iterable[bytes], lo: int, hi: int) -> list[Row]:
@@ -360,11 +417,10 @@ class EventStore:
         return self._fetch("tao_transfer", "block > %s AND block <= %s AND (src = ANY(%s) OR dst = ANY(%s))", (lo, hi, ids, ids)) if ids else []
 
     def inflows(self, netuid: int, lo: int, hi: int, at_least: int) -> list[bytes]:
-        """coldkeys that received at least so much alpha on the subnet in (lo, hi]: possible new large holders"""
+        """coldkeys that received at least so much alpha on the subnet in (lo, hi]: possible new large holders. A transfer counts with its stake legs: the amount of its own event is TAO"""
         got = self.conn.execute(
             """SELECT ck FROM (
                  SELECT ck, alpha FROM stake_leg WHERE block > %(lo)s AND block <= %(hi)s AND netuid = %(n)s AND name = %(add)s
-                 UNION ALL SELECT ck2, amount FROM chain_event WHERE block > %(lo)s AND block <= %(hi)s AND netuid2 = %(n)s AND name = %(sht)s
                  UNION ALL SELECT ck, amount2 FROM chain_event WHERE block > %(lo)s AND block <= %(hi)s AND netuid = %(n)s AND name = %(order)s
                ) x WHERE ck IS NOT NULL GROUP BY ck HAVING sum(alpha) >= %(least)s""",
             {"lo": lo, "hi": hi, "n": netuid, "least": at_least} | self._inflow_names()).fetchall()
@@ -372,9 +428,8 @@ class EventStore:
         return [key[r[0]] for r in got]
 
     def _inflow_names(self) -> dict[str, int]:
-        n = self.names(("SubtensorModule.StakeAdded", "SubtensorModule.StakeAndHotkeyTransferred", "LimitOrders.OrderExecuted"))
-        return {"add": n["SubtensorModule.StakeAdded"], "sht": n["SubtensorModule.StakeAndHotkeyTransferred"],
-                "order": n["LimitOrders.OrderExecuted"]}
+        n = self.names(("SubtensorModule.StakeAdded", "LimitOrders.OrderExecuted"))
+        return {"add": n["SubtensorModule.StakeAdded"], "order": n["LimitOrders.OrderExecuted"]}
 
     # ---- checks
     def range_checks(self, lo: int, hi: int, layer: int | None = None) -> dict[str, Any]:

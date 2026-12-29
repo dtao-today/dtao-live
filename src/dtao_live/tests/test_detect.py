@@ -472,6 +472,45 @@ def test_alpha_an_earlier_key_bought_is_other_alpha_of_the_new_key():
     assert deep(c, seed(), swaps=(Swap(2500, 1, A, B),)).new == []
 
 
+def test_what_a_key_bought_between_two_swaps_to_the_same_wallet_counts_too():
+    c = Chain().trade(1200, A, Kind.BUY, 1000).send(3000, OWNER, B, 5).send(3000 + 31 * DAY, OWNER, B, 5)
+    assert deep(c, seed(), swaps=(Swap(1000, 1, A, B), Swap(2500, 1, A, B))).new == []
+    assert [m.coldkey for m in deep(c, seed(), swaps=(Swap(1000, 1, A, B),)).new] == [B]           # bought after its only swap: somebody else's by then
+
+
+def test_a_wallet_swapped_away_and_back_stands_under_its_first_key_again():
+    """the chain of keys ended at the second one, because the first had been there before"""
+    from dtao_live.detect import RULES
+    there, back, again, on = (1000, A, B), (1100, B, A), (1200, A, B), (1300, A, C)
+    key, tenures = RULES.swap_final_key, RULES.returns_key_windows
+    assert key([there, back], A, 0) == (A, [(B, 1000), (A, 1100)]) and key([there, back], A, 1050) == (A, [])
+    assert key([there, back, again], A, 0) == (B, [(B, 1000), (A, 1100), (B, 1200)])
+    assert key([there, back, on], A, 0) == (C, [(B, 1000), (A, 1100), (C, 1300)])
+    assert key([(1000, A, B), (1000, B, A)], A, 0)[0] == A and key([(1000, B, A), (1000, A, B)], A, 0)[0] == B       # in one block: in the order of the list, and it ends
+    assert key([(1000, A, A)], A, 0) == (A, [])
+    assert list(tenures([there, back], A, 900).items()) == [(B, (1000, 1100)), (A, (900, None))]                    # the key of today stands last
+    assert list(tenures([there, back, again], A, 900).items()) == [(A, (900, 1200)), (B, (1000, None))]
+    assert tenures([there, again], A, 900) == {A: (900, 1200), B: (1000, None)}                                     # used again, and swapped into the same wallet once more
+
+
+def test_control_goes_on_behind_a_swap_away_and_back():
+    c = Chain().send(1500, OWNER, A, 5).send(1500 + 31 * DAY, OWNER, A, 5)
+    at = 1600 + 31 * DAY
+    there, back, on = Swap(at, 1, A, B), Swap(at + 50, 1, B, A), Swap(at + 90, 1, A, C)
+    linked = lambda *swaps: {m.coldkey: m.sign for m in deep(c, seed(), swaps=swaps).new if m.cls is Cls.CONTROLLED}  # noqa: E731
+    assert linked(there, back) == {A: "repeat_owner_transfers", B: "coldkey_swap"}
+    assert linked(there, back, on) == {A: "repeat_owner_transfers", B: "coldkey_swap", C: "coldkey_swap"}            # C was missing
+    twice = deep(c, seed(), swaps=(there, back, Swap(at + 90, 1, A, B))).new
+    assert [(m.from_block, m.evidence) for m in twice if m.coldkey == B] == [(at, ((at, 1),))]                       # from its first swap, not from the second
+
+
+def test_a_paid_wallet_swapped_away_and_back_counts_under_its_key_of_today():
+    from dtao_live.bundles import carry_swaps
+    row = Member(SID, A, Cls.PAID, 900, sign="direct_payment", evidence=((900, 1),))
+    rows, keys = carry_swaps([row], [(1000, A, B), (1100, B, A)])
+    assert [m.coldkey for m in rows] == [A] and keys == {A: {A: (0, None), B: (1000, 1100)}}
+
+
 def test_control_found_after_a_swap_is_carried_to_every_later_key():
     c = Chain().send(1500, OWNER, A, 5).send(1500 + 31 * DAY, OWNER, A, 5)
     at = 1600 + 31 * DAY

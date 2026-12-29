@@ -3,7 +3,7 @@
     python -m dtao_live.bootstrap plan  --config FILE        what it needs: disk, requests, time. Changes nothing
     python -m dtao_live.bootstrap run   --config FILE        every step below; stopped at any point, the same command goes on from there
     python -m dtao_live.bootstrap STEP  --config FILE        one step again
-    python -m dtao_live.bootstrap facts --config FILE        later, once a month: the lists of the step "miners" up to the last day point; then restart the service
+    python -m dtao_live.bootstrap facts --config FILE        the lists of the step "miners" again, up to the last day point. Not needed: the service keeps them up to date (miner_lists.py)
     python -m dtao_live.bootstrap run --short 14 --config FILE        a short test: every step, for the subnets registered in the last 14 days alone (past.py)
     python -m dtao_live.bootstrap links --config FILE --out FILE.csv        the wallets the rules link, with their sign and the transactions behind it
 
@@ -41,22 +41,21 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import cut as C, cycle, disks, events_check, miner_facts, nodes as nodes_, past, payout_status, pool_grid, sign_inputs, slow_price, sqd
-from .cut_days import Day, World
+from . import cycle, disks, events_check, miner_facts, miner_lists, nodes as nodes_, past, payout_status, pool_grid, sign_inputs, slow_price, sqd
+from .cut_days import World
 from .cut_live import DAY, DailyChecks, DbEvents
 from .cut_reads import HOUR, NotRead, Values, day_point, hour_point
 from .cut_reads import key as label_key
 from .cut_trim import HOURS
 from .db import load_archive, migrate
-from .db.codec import ARCHIVE_NAMES, LAYOUTS, from_chain, pubkey
+from .db.codec import ARCHIVE_NAMES, LAYOUTS, from_chain
 from .db.points import Points
-from .detect import RULES
 from .follower import Follower, ThreadFetch, fetch_block, fetch_records, plain
 from .model import Cls, DayPart, PoolPoint, SubnetId
 from .nodes import Nodes, Stop
-from .owner_links import Change, same_party
+from .owner_links import Change
 from .pgsource import PgSource, address
-from .reads import KEYS_PER_BATCH, Link, Pin, PinnedReader, ReadError, Subnet, hashes, key_netuid, pin, pin_older, read_pools, read_subnets, ss58
+from .reads import Link, Pin, PinnedReader, ReadError, Subnet, hashes, key_netuid, pin, pin_older, read_pools, read_subnets
 from .redact import clean, safe_output
 from .settings import Settings, load, make_nodes
 from .uids import twice
@@ -72,7 +71,8 @@ LATER_SAMPLE = 10                             # blocks of the last step compared
 SEARCHES = 8                                  # until nothing changes: 2 to 4 are usual
 SAMPLE = 60                                   # blocks compared with the second source
 SHORT_DAY, SHORT_REST = 800, 4_000              # requests of a short test: each day (measured: most are for the basket trades of the whole network, however few subnets there are), everything else
-SHORT_NEEDS = ("a short test of {days} days: about {calls:,} requests to the archive node, {minutes:.0f} minutes at this pace (the free public archive node is slower: an estimated 5 to 6 hours for 14 days), "
+FREE, FREE_S = "//archive.chain.opentensor.ai", 0.7                 # the free public archive node, and the requests a second it answered for old blocks (28 Dec 2026)
+SHORT_NEEDS = ("a short test of {days} days: about {calls:,} requests to the archive node, {time} {pace}, "
                "and some minutes of SQD when it is not busy; under 1 GB of files and database, keep 10 GB free")
 LATER_LEAST = 600                             # blocks: fewer are left to the service
 DAY_CALLS, MINER_CALLS, LOCK_CALLS = 700, 85_000, 20_000          # requests, measured: chain values of one day of all subnets; "was it a miner" of the whole history
@@ -388,57 +388,6 @@ def pools(b: Boot) -> None:
 
 
 # ---------------------------------------------------------------- miners
-def uid_labels(n: int) -> list[str]:
-    return [f"INC|{n}", f"INC|{4096 + n}", f"MC|{n}", f"MS|{n}", f"SOH|{n}", f"SO|{n}"]
-
-
-def hotkey_key(netuid: int, uid: int) -> str:
-    """Keys[netuid, uid], both by identity"""
-    return key_netuid("SubtensorModule", "Keys", netuid) + uid.to_bytes(2, "little").hex()
-
-
-def _parts(items: Sequence[str]) -> Iterable[list[str]]:
-    return (list(items[i:i + KEYS_PER_BATCH - 1]) for i in range(0, len(items), KEYS_PER_BATCH - 1))
-
-
-def owners_of(r: PinnedReader, hotkeys: Iterable[str]) -> dict[str, str]:
-    """hotkey -> coldkey; one without an owner is left out"""
-    keys = {hk: label_key(f"POW|{hk}") for hk in sorted(set(hotkeys))}
-    got = {k: v for part in _parts(list(keys.values())) for k, v in r.storage(part).items()}
-    return {hk: ss58(v) for hk, k in keys.items() if (v := got[k]) and any(v)}
-
-
-def miner_day(link: Link, block: int, end: int, sids: Collection[SubnetId], emitted: Callable[[int, int, int], int | None]) -> dict[int, dict[str, float]]:
-    """netuid -> coldkey -> miner alpha of (block, end], with "?" for miners without a known owner. The owner's own hotkey is left out, as in cut.mined_parts"""
-    r = PinnedReader(link, pin_older(link, block))
-    keys = {lb: label_key(lb) for x in sids for lb in uid_labels(x.netuid)}
-    raw = twice(r, list(keys.values()))
-    v = Values({block: {lb: raw[k] for lb, k in keys.items()}})
-    earn = {(x.netuid, u) for x in sids for lb in (f"INC|{x.netuid}", f"INC|{4096 + x.netuid}") for u, i in enumerate(v.vector(block, lb)) if i}
-    at = {nu: hotkey_key(*nu) for nu in sorted(earn)}
-    hot = r.storage(list(at.values())) if at else {}
-    hotkeys = {nu: ss58(h) for nu, k in at.items() if (h := hot[k])}
-    cold = owners_of(r, hotkeys.values())
-    out: dict[int, dict[str, float]] = {}
-    for x in sids:
-        n = x.netuid
-        alpha = emitted(n, block, end)
-        if alpha is None:
-            continue
-        uids = {u: (hk, cold.get(hk)) for (m, u), hk in hotkeys.items() if m == n}
-        w = World(v, None, {}, {})                                                                                 # type: ignore[arg-type]  # its events are not asked
-        got = C.mined_parts(_Uids(w, n, block).mechanisms(uids), alpha, v.account(block, f"SOH|{n}"), v.account(block, f"SO|{n}"))
-        out[n] = {k.removeprefix("mined:"): float(y or 0) for k, y in got.items() if k.startswith("mined:") and y} | {"?": float(got["mined_unknown"] or 0)}
-    return out
-
-
-class _Uids(Day):
-    """cut_days.Day.mechanisms alone: the split between the two miner mechanisms of a subnet has one place"""
-
-    def __init__(self, w: World, netuid: int, block: int):  # noqa: D107
-        self.w, self.v, self.nu, self.a = w, w.values, netuid, block
-
-
 def miners(b: Boot) -> None:
     to, folder, subnets = b.book.to, b.miner_days, b.subnets()
     folder.mkdir(parents=True, exist_ok=True)
@@ -450,13 +399,15 @@ def miners(b: Boot) -> None:
     b.told.start("miners, days")
     todo = [x for x in sorted(spans) if not (folder / f"{x[0]}.json").exists()]
     for i, (a, end) in enumerate(todo, 1):
-        got = b.ask(a, "miners", lambda link, a=a, end=end: miner_day(link, a, end, spans[a, end], lambda n, x, y: ev.emitted(n, day_point(x), y)))
+        got = b.ask(a, "miners", lambda link, a=a, end=end: miner_lists.miner_day(link, a, end, spans[a, end], lambda n, x, y: ev.emitted(n, day_point(x), y)))
         ev._kept.clear()
         tmp = folder / f"{a}.tmp"
         tmp.write_text(json.dumps(got))
         tmp.replace(folder / f"{a}.json")
         b.told(i, len(todo))
-    write_facts(b, [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"), key=lambda p: int(p.stem)) if int(p.stem) >= to - WINDOW * DAY])
+    days = {int(p.stem): json.loads(p.read_text()) for p in sorted(folder.glob("*.json"), key=lambda p: int(p.stem)) if int(p.stem) >= to - WINDOW * DAY}
+    write_facts(b, list(days.values()))
+    miner_lists.keep(b.source.points, miner_lists.packed(days, {n: x.sid.reg_block for n, x in subnets.items()}))                      # the service goes on from there by itself
 
 
 def some_subnets(b: Boot) -> str:
@@ -483,58 +434,12 @@ def facts(b: Boot) -> None:
     miners(b)
 
 
-def big_miners(days: Iterable[Mapping[str, Mapping[str, float]]], swaps: Sequence[Any]) -> dict[int, list[str]]:
-    """netuid -> wallets with BIG or more of what reached miners in these days, with every key they were swapped from or to. A day on which more than 1% went to miners
-    without a known owner tells nothing about the others"""
-    total: dict[int, Counter[str]] = defaultdict(Counter)
-    for day in days:
-        for n, per in day.items():
-            known = {ck: x for ck, x in per.items() if ck != "?"}
-            if per.get("?", 0.0) <= 0.01 * (sum(known.values()) + per.get("?", 0.0)):
-                total[int(n)].update(known)
-    return {n: sorted({k for ck, x in per.items() if x >= miner_facts.BIG * per.total() for k in same_party([ck], swaps)}) for n, per in total.items()}
-
-
-def registered(first: Mapping[str, int], seen: Mapping[tuple[int, str], Collection[int]], subnets: Mapping[int, Subnet]) -> dict[int, dict[str, int]]:
-    """netuid -> wallet -> block of its first registration after its first TAO, when that came within WITHIN blocks"""
-    out: dict[int, dict[str, int]] = {n: {} for n in subnets}
-    for (n, ck), blocks in sorted(seen.items()):
-        if ck in first and n in subnets:
-            at = min((x for x in blocks if x >= max(first[ck], subnets[n].sid.reg_block + 1)), default=None)
-            if at is not None and at - first[ck] <= miner_facts.WITHIN:
-                out[n][ck] = at
-    return out
-
-
 def write_facts(b: Boot, days: Sequence[Mapping[str, Mapping[str, float]]]) -> None:
     """the two files miner_facts.py and sign_inputs.py read, from the events and the days above"""
     to, store, subnets, swaps = b.book.to, b.source.store, b.subnets(), b.source.swaps(b.book.to)
-    rows = [r for r in store.named_rows((S + "NeuronRegistered",), 0, to) if r.netuid in subnets and r.hk]
-    hotkeys = {address(r.hk) for r in rows}
-    owner = b.ask(to, "owners of hotkeys", lambda link: owners_of(PinnedReader(link, b.at()), hotkeys))
-    owner = {address(r.hk): address(r.ck) for r in store.named_rows((S + "HotkeySwapped",), 0, to) if r.hk and r.ck} | owner              # a hotkey that was swapped has no owner any more
-    told = [(s.block, s.old, s.new) for s in swaps]
-    before = {ck: RULES.predecessors(told, ck, 0) for ck in {s.new for s in swaps} & set(owner.values())}                                  # its earlier keys, each with the block of its swap
-    seen: dict[tuple[int, str], set[int]] = defaultdict(set)
-    unsure = []                                                       # the wallet was swapped after it registered: signs.py looks for the registration under the key it had then
-    for r in rows:
-        if (ck := owner.get(address(r.hk))) is not None:
-            if olds := {old for swapped, old in before.get(ck, ()) if swapped > r.block}:
-                unsure.append((r, ck, {ck, *olds}))
-            else:
-                seen[int(r.netuid or 0), ck].add(r.block)
-    log.info("%s registrations of %s hotkeys, %s of them without a known owner", len(rows), len(hotkeys), len(hotkeys - owner.keys()))
-    wallets = {ck for _n, ck in seen}.union(*(party for _r, _ck, party in unsure))
-    ids = store.account_ids([pubkey(ck) for ck in wallets], add=False)
-    back = {i: address(k) for k, i in ids.items()}
-    first = {back[d]: x for d, x in store.conn.execute("SELECT dst, min(block) FROM tao_transfer WHERE dst = ANY(%s) AND src <> dst AND amount > 0 AND block <= %s GROUP BY dst", (list(back), to)).fetchall()}
-    for r, ck, party in unsure:
-        if any(k in first and 0 <= r.block - first[k] <= miner_facts.WITHIN for k in party):                                              # few: every other one is no registration soon after a first TAO
-            then = b.ask(r.block, "owner of a hotkey when it registered", lambda link, r=r: owners_of(PinnedReader(link, pin_older(link, r.block)), [address(r.hk)]))
-            if not then:
-                log.warning("block %s: the node names no owner of %s, which registered there; its owner of today is taken", r.block, address(r.hk))
-            seen[int(r.netuid or 0), then.get(address(r.hk), ck)].add(r.block)
-    big, reg = big_miners(days, swaps), registered(first, seen, subnets)
+    found = miner_lists.soon_registered(store, swaps, {n: x.sid for n, x in subnets.items()}, 0, to, lambda hks: b.ask(to, "owners of hotkeys", lambda link: miner_lists.owners_of(PinnedReader(link, b.at()), hks)),
+                                        lambda at, hk: b.ask(at, "owner of a hotkey when it registered", lambda link: miner_lists.owners_of(PinnedReader(link, pin_older(link, at)), [hk])))
+    big, reg = miner_lists.big_miners(days, swaps), found.by_subnet
     miner_facts.FACTS.mkdir(parents=True, exist_ok=True)
     doc = {"from_block": past.first(), "to_block": to, "subnets": {str(n): {"reg_block": x.sid.reg_block, "registered": reg[n], "big": big.get(n, [])} for n, x in subnets.items()}}
     miner_facts.PACKED.write_bytes(gzip.compress(json.dumps(doc, separators=(",", ":"), sort_keys=True).encode(), mtime=0))
@@ -576,16 +481,47 @@ def settle(c: Any, at: Pin, subnets: Mapping[int, Subnet], everybody: Mapping[in
     return SEARCHES
 
 
+def former_owners(c: Any, at: Pin, everybody: Mapping[int, Subnet], subnets: Mapping[int, Subnet], read: Callable[[int], tuple[Pin, Mapping[int, Subnet]]]) -> None:
+    """Where the owner changed without a coldkey swap after the facts of owner_trail.json.xz, a search from today finds the wallets of the new owner alone. So those subnets are searched as of
+    the block before the change first; the search behind it then ends the former owner's links at the change, as in a service that was running then (RULES 10.16, 10.17). In the order of the
+    changes, each time with the subnets of the earlier ones: the search goes on where the last one ended, for all of them"""
+    points, found = c.points, dict[int, set[int]]()
+    for n, x in subnets.items():
+        for change in c.source.trail.changes(x.sid, at.block, everybody):
+            found.setdefault(change, set()).add(n)
+    if points.detect_cursor() is None:
+        points.seed_members([], min(found, default=at.block + 1) - 1)
+    nets = set[int]()
+    for change in sorted(found):
+        nets |= found[change]
+        if change - 1 < points.detect_cursor():                                             # done before a stop
+            continue
+        pin, then = read(change - 1)
+        print(f"  the owner of SN{', SN'.join(map(str, sorted(found[change])))} changed at block {change:,}: searching as of the block before", flush=True)
+        settle(c, pin, {n: then[n] for n in sorted(nets) if n in then and then[n].sid == subnets[n].sid}, then)
+        c.contracts_at = -math.inf                                                          # the list of contracts was that of then
+
+
 def wallets(b: Boot) -> None:
     """the first search over the whole life of every subnet. The service asks a few questions about old blocks in each search; here all are answered at once"""
     svc = service(b)
     points, at = svc.points, b.at()
-    if points.detect_cursor() is None:
-        points.seed_members([], at.block)
+
+    def read(block: int) -> tuple[Pin, Mapping[int, Subnet]]:
+        def then(link: Link) -> tuple[Pin, Mapping[int, Subnet]]:
+            missing: dict[str, str] = {}
+            pin_ = pin_older(link, block)
+            got = {n: x for n, x in read_subnets(PinnedReader(link, pin_), missing).items() if n}
+            if missing:
+                raise ReadError(f"subnets at block {block}: {next(iter(missing.items()))}")
+            return pin_, got
+        out: tuple[Pin, Mapping[int, Subnet]] = b.ask(block, "subnets", then)
+        return out
     if not points.has_state(at.block):
         cycle.ASK_MOST, cycle.NEED_ROUNDS, payout_status.SEARCHES = 20_000, 200, 20_000
         print("  searching every subnet (this takes a while and says little; every answer is kept) ...", flush=True)
         points.refresh_estimates([x.sid for x in b.subnets().values()], at.block)
+        former_owners(svc.cycle, at, b.all, b.subnets(), read)
         settle(svc.cycle, at, b.subnets(), b.all)
         if svc.cycle.contracts is None or svc.cycle.open_contracts:
             raise ReadError("which wallets are contracts was not read: the lines above say why")
@@ -687,7 +623,7 @@ def days(b: Boot) -> None:
     start = {x: c._start(x, to) for x in sids}
     who = {x.netuid: c._who(x, to) for x in sids}
     ev = OldEvents(c.source, to)
-    w = World(points.cut_values(), ev, who, {k: v for x in sids for k, v in points.miner_reads(x.netuid).items()}, c._born(to), c.hubs, keep_rates=c.cheap_links)
+    w = World(points.cut_values(), ev, who, {k: v for x in sids for k, v in points.miner_reads(x.netuid).items()}, c._born(to), c._before(sids, to), c.hubs, keep_rates=c.cheap_links)
     todo = [day for day in range(to - (WINDOW - 1) * DAY, to, DAY) if any(start[x] < day for x in sids)]                    # before that there is nothing to read
     b.told.start("days")
     for i, day in enumerate(todo, 1):
@@ -762,15 +698,7 @@ def first(b: Boot) -> None:
 
 # ---------------------------------------------------------------- is it right
 def same_events(ours: Iterable[Any], theirs: Iterable[Any], names: Collection[str]) -> bool:
-    return [_said(r) for r in ours if r.name in names] == [_said(r) for r in theirs if r.name in names]
-
-
-def _said(r: Any) -> str:
-    """what an event says. One of an old layout is kept raw, in the words of its source: SQD writes an account as hex, the node as an address, and of NetworkRemoved SQD has the bare netuid"""
-    if r.raw is not None and isinstance(n := (r.extra or {}).get("raw"), int):
-        r = dataclasses.replace(r, netuid=n, extra=None)
-    text: str = r.content()
-    return text if r.raw is None else re.sub(r'"0x([0-9a-f]{64})"', lambda m: f'"{ss58(bytes.fromhex(m[1]))}"', text)
+    return [events_check.said(r) for r in ours if r.name in names] == [events_check.said(r) for r in theirs if r.name in names]
 
 
 def compare_blocks(b: Boot, stored: Callable[[int], list[Any]], blocks: Iterable[int], lately: int) -> list[int]:
@@ -840,7 +768,11 @@ def needs(to: int, calls_s: float) -> dict[str, Any]:
 def show_plan(b: Boot, days: int | None = None) -> None:
     if days is not None:
         calls = SHORT_DAY * (days - 1) + SHORT_REST
-        return print(SHORT_NEEDS.format(days=days, calls=calls, minutes=calls / (b.s.calls_s or 20.0) / 60))
+        free = all(FREE in str(e.get("url")) for e in b.s.endpoints)
+        rate = min(b.s.calls_s or 20.0, FREE_S) if free else b.s.calls_s or 20.0
+        minutes = calls / rate / 60
+        return print(SHORT_NEEDS.format(days=days, calls=calls, time=f"{minutes / 60:.0f} hours" if minutes > 100 else f"{minutes:.0f} minutes",
+                                        pace=f"at the {rate:g} a second that the free public archive node gave us" if free and rate == FREE_S else f"at {rate:g} a second"))
     to = b.book.to if "to" in b.book.doc else day_point((b.nodes.head or 0) - events_check.SQD_LAG)
     x = needs(to, b.s.calls_s)
     print(f"up to block {to:,}")

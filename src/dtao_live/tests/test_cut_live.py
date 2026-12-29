@@ -6,8 +6,10 @@ from dataclasses import replace
 
 import pytest
 
+from dtao_live import cut_days as CD
 from dtao_live import cut_live as CL
 from dtao_live import detect_signs
+from dtao_live import follower as F
 from dtao_live import cut_reads as CR
 from dtao_live import reads
 from dtao_live import service as SV
@@ -15,6 +17,7 @@ from dtao_live.cut_days import Who
 from dtao_live.cut_live import DailyChecks, DbEvents, covers_of
 from dtao_live.cut_values import read_wallet_locks
 from dtao_live.db.codec import encode
+from dtao_live.db.store import EVENTS_AGAIN
 from dtao_live.lock_moves import FIRST
 from dtao_live.model import Cls, Member, SubnetId, View
 from dtao_live.tests import test_db_reads as TR
@@ -173,6 +176,189 @@ def test_a_day_that_could_not_be_worked_out_is_made_again(w):
     assert w.checks_at(D + 7200)["cut"]["L30"].value == 0.0 and w.svc.checks.gaps == {}
 
 
+def emissions(*alpha):
+    e = [event("IncentiveAlphaEmittedToMiners") | {"extrinsic_idx": None} for _ in (1, 2)]
+    for n, x in enumerate(e, 1):
+        x["event"]["attributes"] = {"netuid": n, "emissions": [a * RAO for a in alpha]}
+    return e
+
+
+@pytest.mark.parametrize("near_days", [7, 0])
+def test_a_finished_day_whose_events_were_wrong_is_made_again(w, monkeypatch, near_days):
+    """the block came without its events, or from a node with another chain; it was replaced later and the day kept the wrong value for 180 days"""
+    monkeypatch.setattr(CL, "AGAIN_DAYS", near_days)                             # 0: also a day that is older than those looked at anyway
+    w.to(D + 6, deep=True)
+    p, store = w.source.points, w.source.store
+    mined = lambda: p.day_parts(SID, ACTIVE, D)[0].parts["mined"]  # noqa: E731
+    assert mined() == 400 * RAO
+    w.chain.events[D - 15] = emissions(500, 300)
+    store.replace_range(D - 15, D - 15, [F.fetch_block(w.node, D - 15, w.svc.follower.decode)], reason="test", source_b=None)
+    w.source.forget()
+    w.chain.events[D + 7000] = emissions(100, 300)
+    w.to(D + 7206)
+    assert p.cut_cursor() == D + 7200 and mined() == 800 * RAO and not any(EVENTS_AGAIN in d.parts for d in p.day_parts(SID, 0, D + 7200))
+
+
+def test_an_older_day_nobody_can_read_waits_and_holds_up_nothing(w, monkeypatch):
+    monkeypatch.setattr(CL, "AGAIN_DAYS", 0)
+    w.to(D + 6, deep=True)
+    p = w.source.points
+    p.add_day_parts([replace(d, parts=dict(d.parts) | {EVENTS_AGAIN: 1}) for d in p.day_parts(SID, ACTIVE, D)])
+    monkeypatch.setattr(w.svc.checks, "_readable", lambda *_a: False)
+    w.chain.events[D + 7000] = emissions(100, 300)
+    w.to(D + 7206)
+    assert p.cut_cursor() == D + 7200 and [EVENTS_AGAIN in d.parts for d in p.day_parts(SID, ACTIVE, D + 7200)] == [True, False]
+    assert w.checks_at(D + 7200)["cut"]["L30"].value == 0.0
+
+
+@pytest.mark.parametrize("near_days", [7, 0])
+def test_a_day_that_comes_out_with_less_than_before_stays_as_it_was(w, monkeypatch, near_days, caplog):
+    """on the real copy, 28 Dec: a day of September made again found no emission weights, the chain has them since block 9,319,004 only. 13 subnets lost Owner cut lock and Core flow, for months"""
+    monkeypatch.setattr(CL, "AGAIN_DAYS", near_days)
+    w.to(D + 6, deep=True)
+    p = w.source.points
+    before = dict(p.day_parts(SID, ACTIVE, D)[0].parts)
+    p.add_day_parts([replace(d, parts=dict(d.parts) | {EVENTS_AGAIN: 1}) for d in p.day_parts(SID, ACTIVE, D)])
+    real, empty = CD.Day.slots, [True]
+
+    def slots(day):
+        if empty[0] and day.b <= D:
+            raise CD.NotRead(f"emission weights at block {day.a}: 0 numbers with a total of 0.0000")
+        return real(day)
+    monkeypatch.setattr(CD.Day, "slots", slots)
+    w.chain.events[D + 7000] = emissions(100, 300)
+    w.to(D + 7206)
+    assert p.cut_cursor() == D + 7200 and dict(p.day_parts(SID, ACTIVE, D)[0].parts) == before | {EVENTS_AGAIN: 1} and w.checks_at(D + 7200)["cut"]["L30"].value == 0.0
+    assert "could not be made again and stays as it was: no owner_slot, miner_tao" in caplog.text and w.svc.checks.no_read == {ACTIVE: 1}, "and other days first at the next day point"
+    empty[0] = False
+    w.to(D + 14_406)
+    assert p.cut_cursor() == D + 14_400 and EVENTS_AGAIN not in p.day_parts(SID, ACTIVE, D)[0].parts
+
+
+def test_a_day_before_the_chain_had_emission_weights_is_not_asked_for(w, monkeypatch):
+    monkeypatch.setattr(CL, "AGAIN_DAYS", 0)
+    monkeypatch.setattr(CL, "WEIGHTS_FROM", D)
+    w.to(D + 6, deep=True)
+    p, asked = w.source.points, []
+    p.add_day_parts([replace(d, parts=dict(d.parts) | {EVENTS_AGAIN: 1}) for d in p.day_parts(SID, ACTIVE, D)])
+    real = w.svc.checks._readable
+    monkeypatch.setattr(w.svc.checks, "_readable", lambda world, again, go_on: asked.append(again) or real(world, again, go_on))
+    w.chain.events[D + 7000] = emissions(100, 300)
+    w.to(D + 7206)
+    assert p.cut_cursor() == D + 7200 and not any(asked) and w.checks_at(D + 7200)["cut"]["L30"].value == 0.0
+
+
+@pytest.mark.parametrize("near_days", [7, 0])
+def test_one_subnet_nobody_can_read_holds_up_no_other(w, monkeypatch, near_days):
+    """one subnet's old value was missing, and the days of all others waited with it, for ever"""
+    monkeypatch.setattr(CL, "AGAIN_DAYS", near_days)
+    w.to(D + 6, deep=True)
+    p = w.source.points
+    sids = p.current_subnets()
+    p.add_day_parts([replace(d, parts=dict(d.parts) | {EVENTS_AGAIN: 1}) for s in sids for d in p.day_parts(s, 0, D)])
+    marked = lambda: {s.netuid for s in sids if any(EVENTS_AGAIN in d.parts for d in p.day_parts(s, 0, D))}  # noqa: E731
+    real, tries, gone = w.svc.checks._readable, [], [True]
+
+    def readable(world, again, go_on):
+        if gone[0] and any(s == SID for s, *_ in again):
+            tries.append(len({s for s, *_ in again}))
+            return False
+        return real(world, again, go_on)
+    monkeypatch.setattr(w.svc.checks, "_readable", readable)
+    w.chain.events[D + 7000] = emissions(100, 300)
+    w.to(D + 7206)
+    assert p.cut_cursor() == D + 7200 and marked() == {1} and len(tries) == 2 and tries[1] == 1, "once with the others, once alone"
+    gone[0] = False
+    w.now += 24 * 3600
+    w.to(D + 14_406)
+    assert p.cut_cursor() == D + 14_400 and marked() == set()
+
+
+def test_a_trade_right_before_an_epoch_is_found_in_the_store_and_the_stake_is_read_there(w, monkeypatch):
+    """D1: the owner takes 40 of his 60 out of the hotkey two blocks before an epoch. The trades lie in a table of their own (stake_leg), where the block follower puts them"""
+    w.to(D + 6, deep=True)
+    e = next(x for x in range(D + 360, D + 7200) if x % 360 == 0 and max(y for y in CR.grid(D, D + 7200) if y < x) < x - 5)
+    owner, hot, plain = TR.ck(1001), TR.ck(w.state.hot[1]), w.state.table
+    left = {CR.key(f"TS|1|{hot}"): (60).to_bytes(16, "little") + bytes(8), CR.key(f"SH|1|{hot}|{owner}"): (20).to_bytes(16, "little") + bytes(8)}
+    w.state.table = lambda block: plain(block) | (left if e - 2 <= block < e + 3 else {})                      # and he brings it back after the epoch: no point of the grid shows it
+    w.chain.events[e - 2] = [event("StakeRemoved", acc(1001), acc(w.state.hot[1]), 1, 40, 1, 0), event("StakeRemoved", acc(1001), acc(4), 1, 7, 1, 0)]
+    w.chain.events[e + 3] = [event("StakeAdded", acc(1001), acc(w.state.hot[1]), 1, 40, 1, 0)]
+    w.chain.events[D + 7000] = emissions(100, 300)
+    held, keep = CR.Values(), w.svc.checks._keep
+    monkeypatch.setattr(w.svc.checks, "_keep", lambda block, values: held.by.setdefault(block, {}).update(values) or keep(block, values))
+    w.to(D + 7206)
+    p, conn = w.source.points, w.source.store.conn
+    assert conn.execute(f"SELECT count(*) FROM stake_leg WHERE block = {e - 2}").fetchone()[0] == 2
+    assert [x[:2] for x in DbEvents(w.source, D + 7200).stake_moves(1, hot, D, D + 7200)] == [(e - 2, 40), (e + 3, 40)] and p.cut_cursor() == D + 7200
+    assert held.has(e - 1, f"TS|1|{hot}") and held.share(e - 1, f"TS|1|{hot}") == 60 and not held.has(e + 2, f"TS|1|{hot}")
+    day = CD.Day(CD.World(held, DbEvents(w.source, D + 7200), {1: Who(frozenset({owner}), frozenset({owner}), frozenset(), frozenset({owner}))}, {}), SID, D, D + 7200, ())
+    epochs = day.epochs({hot: owner}, [owner])
+    paid = {x.at: x.shares[owner] / x.pool for x in epochs}
+    assert paid[e - 1] == pytest.approx(1 / 3) and {round(v, 6) for b, v in paid.items() if b != e - 1} == {0.6}
+    assert p.day_parts(SID, D, D + 7200)[0].parts[f"take:{owner}"] == pytest.approx(CD.C.take_parts(epochs)[f"take:{owner}"])
+
+
+def test_a_hotkey_swap_is_found_in_the_store(w):
+    w.to(D + 6, deep=True)
+    old, new, other = acc(3001), acc(3055), acc(3056)
+    for at, name, to, more in ((D + 20, "HotkeySwapped", new, {}), (D + 30, "HotkeySwappedOnSubnet", other, {"netuid": 2})):
+        w.chain.events[at] = [event(name)]
+        w.chain.events[at][0]["event"]["attributes"] = {"coldkey": acc(1001), "old_hotkey": old, "new_hotkey": to} | more          # these events name their fields on the chain
+    w.to(D + 46)
+    ev, was = DbEvents(w.source, D + 46), TR.ck(3001)
+    assert (ev.swapped_from(1, TR.ck(3055), D + 19, D + 20), ev.swapped_from(2, TR.ck(3055), D, D + 40)) == (was, was), "on every subnet"
+    assert ev.swapped_from(1, TR.ck(3055), D + 20, D + 40) is None and ev.swapped_from(1, was, D, D + 40) is None
+    assert ev.swapped_from(2, TR.ck(3056), D, D + 40) == was and ev.swapped_from(1, TR.ck(3056), D, D + 40) is None, "on this one alone"
+
+
+def test_a_block_nobody_has_any_more_holds_up_no_day_when_it_is_only_nice_to_have(w, monkeypatch):
+    """the blocks right before an epoch are read to be exact. Without them the day has the point before the epoch, as until now"""
+    w.to(D + 6, deep=True)
+    checks, world = w.svc.checks, CD.World(CR.Values(), None, {}, {})
+    lost = D - 100
+    monkeypatch.setattr(CL, "gone", lambda _nodes, b: b == lost)
+    monkeypatch.setattr(checks, "_order", lambda b: [] if b == lost else [w.node])
+    checks.stand.day = None
+    with pytest.raises(CL.Gone):
+        checks._read({lost: ["CKB"]}, world, lambda: True)
+    assert checks._read({b: [lb] for b, lb in world.optional([(lost, "CKB")])}, world, lambda: True) and not world.values.has(lost, "CKB")
+    with pytest.raises(CL.Gone):
+        checks._read({lost: ["CKB", "E|1"]}, world, lambda: True)
+
+
+def test_a_new_day_tells_which_blocks_its_take_lacks(w, monkeypatch, caplog):
+    w.to(D + 6, deep=True)
+    said = "blocks for the validator take were not read"
+    assert said not in caplog.text
+    monkeypatch.setattr(CD.Day, "not_looked", lambda day: [day.a + 359])
+    w.chain.events[D + 7000] = emissions(100, 300)
+    w.to(D + 7206)
+    assert f"SN1 day from {D}: 1 {said}, the first is {D + 359}" in caplog.text
+    before, world = caplog.text.count(said), CD.World(CR.Values(), DbEvents(w.source, D + 7200), {1: Who()}, {})
+    monkeypatch.setattr(CL, "make_day", lambda _w, *day: day)
+    for end in (D + 7230, D + 7260):
+        w.svc.checks._make(world, [(SID, D + 7200, end)], [])
+    assert caplog.text.count(said) == before + 1, "the open day is made every hour and behind each epoch: said once"
+
+
+def test_older_days_take_turns_when_one_cannot_be_read(w, monkeypatch):
+    w.to(D + 6, deep=True)
+    c, asked, now = w.svc.checks, [], [1000.0]
+    monkeypatch.setattr(c, "clock", lambda: now[0])
+    monkeypatch.setattr(c, "_readable", lambda _w, again, _go: asked.append(sorted((s.netuid, a) for s, a, _b in again)) or not any(s.netuid == 1 for s, *_ in again))
+    other = replace(SID, netuid=2)
+    days = [(SID, 100, 200), (other, 100, 200)]
+    assert c._those_read(None, days, lambda: True) == days[1:] and asked == [[(1, 100), (2, 100)], [(1, 100)], [(2, 100)]]
+    asked.clear()
+    assert c._those_read(None, days, lambda: True) == days[1:] and asked == [[(2, 100)]], "the one that failed rests for an hour"
+    now[0] += 3601
+    assert c._those_read(None, days[:1], lambda: False) == [] and c._may_ask(days[0]), "no time left is no failure"
+    asked.clear()
+    many = [(replace(SID, netuid=n), 100, 200) for n in range(10, 30)]
+    monkeypatch.setattr(c, "_readable", lambda _w, again, _go: asked.append(1) and None)
+    assert c._those_read(None, many, lambda: True) == [] and len(asked) == 1 + CL.NO_MORE, "nobody is there"
+
+
 def test_weights_that_change_with_their_event_are_right(w):
     new = weights(0, 0.18, 0, 0.41, 0.41)
     e = event("SubnetEmissionWeightsSet") | {"extrinsic_idx": 1}
@@ -305,12 +491,18 @@ def test_an_unread_value_is_no_value_and_no_zero(w):
     assert w.source.points.cut_cursor() == D0 and "lock maps empty" in w.svc.checks.note and w.view(1)[3] is None
 
 
-def test_new_locks_of_the_day_and_a_payout_to_a_miner(w):
+@pytest.mark.parametrize("rewards", [True, False])
+def test_new_locks_of_the_day_and_a_payout_to_a_miner(w, rewards):
+    """both wallets have a UID; the trail decides by the miner reward whether the 200 are miner pay (RULES 10.3.6), the day keeps its own test for the way back"""
     w.to(D - 10, deep=True)
     w.state.locks[0] = (1001, 1, 2001, 50_300 * RAO, REG + 100)
     locked = {"coldkey": acc(1001), "hotkey": acc(2001), "netuid": 1, "amount": 300 * RAO}
     w.chain.events.setdefault(D - 5, []).append(event("StakeLocked") | {"event": {"module_id": SM, "event_id": "StakeLocked", "attributes": locked}})
     pay(w, 1, 1001, 777, 200, D - 4)
+    w.chain.events.setdefault(D - 9, []).append(event("NeuronRegistered") | {"event": {"module_id": SM, "event_id": "NeuronRegistered", "attributes": [1, 7, acc(778)]}})
+    if rewards:
+        w.chain.events.setdefault(D - 7, []).append(event("IncentiveAlphaEmittedToMiners") | {"extrinsic_idx": None, "event": {"module_id": SM, "event_id": "IncentiveAlphaEmittedToMiners",
+                                                    "attributes": {"netuid": 1, "emissions": [0] * 7 + [RAO]}}})
     table = w.state.table
     before = {CR.key(f"LOCK|{TR.ck(1001)}|1|{TR.ck(2001)}"): (50_000 * RAO).to_bytes(8, "little") + bytes(16) + (REG + 100).to_bytes(8, "little")}
     miner = {reads.key_account("OwnedHotkeys", TR.ck(777)): b"\4" + TR.raw(778), CR.key(f"UID|1|{TR.ck(778)}"): b"\7\0"}
@@ -319,7 +511,7 @@ def test_new_locks_of_the_day_and_a_payout_to_a_miner(w):
     p = w.source.points.day_parts(SID, ACTIVE, D)[0].parts
     assert p[f"payroll:{TR.ck(1001)}"] == 200 * RAO
     cut = w.checks_at()["cut"]["L30"]
-    assert cut.parts["new_locks"] == pytest.approx(300) and cut.value == pytest.approx(100 * 300 / cut.parts["net_kept"])
+    assert cut.parts["new_locks"] == pytest.approx(300) and cut.value == pytest.approx(100 * 300 / cut.parts["net_kept"]) and cut.parts["payroll"] == (200 if rewards else 0)
 
 
 def test_an_unsettled_wallet_takes_the_grade_out_unless_the_kept_value_does_not_depend_on_it(w, monkeypatch):
@@ -401,7 +593,7 @@ def test_a_lock_that_left_a_paid_wallet_with_a_transfer_is_known(w, late):
     p = paid_lock_leaves(w, late)
     assert {k: v for k, v in p.items() if k.startswith("lock_ev:")} == {f"lock_ev:{D - 4}:0:move:{W}": pytest.approx(reads.rules().lock_now(7_000 * RAO, False, D - 4 - D0 + 10) / 2, rel=1e-6)}
     cut = w.checks_at()["cut"]["L30"]
-    assert cut.grade == 5 and cut.parts["payroll"] == 5_000, "judged: the 5,000 alpha went to a miner, linked or not"
+    assert p[f"payroll:{TR.ck(1001)}"] == 5_000 * RAO and cut.grade == 1 and cut.parts["payroll"] == 0, "judged: the 5,000 alpha went to a wallet with a UID and no miner reward, linked or not"
 
 
 def test_a_paid_wallet_that_never_locked_asks_for_nothing(w):
@@ -413,20 +605,6 @@ def test_a_paid_wallet_that_never_locked_asks_for_nothing(w):
     w.to(D + 6)
     assert not [k for k in w.source.points.day_parts(SID, ACTIVE, D)[0].parts if k.startswith("lock_ev:")]
     assert w.source.store.conn.execute("SELECT count(*) FROM cut_read WHERE block BETWEEN %s AND %s", (D - 5, D - 4)).fetchone()[0] == 0
-
-
-def test_a_former_owner_inside_the_window_is_one_message_and_no_reminder(w):
-    from dtao_live.former_owner import HOLDS
-    w.source.points.apply_detection([Member(SID, TR.ck(888), Cls.OWNER_KEY, ACTIVE + 100, None, HOLDS)], [], w.source.points.detect_cursor())
-    w.to(D + 6, deep=True)
-    w.svc.care()
-    got = w.checks_at()
-    assert got["cut"]["L30"].value is None and got["cut"]["L30"].why_null.startswith("former owner") and got["core_flow"]["L30"].value is None
-    for _ in range(3):
-        w.now += 90_000
-        w.svc.care()
-    sent = [t for t in w.said if "former owner" in t]
-    assert len(sent) == 1 and "SN1 has no Owner cut lock" in sent[0] and not [t for t in w.sent if "former" in t or "after a change of owner" in t]
 
 
 def test_the_first_pass_on_the_host_has_every_value(w):

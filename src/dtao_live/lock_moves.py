@@ -170,7 +170,6 @@ class LockMoves:
 
     def __init__(self, source: PgSource):
         self.source, self.points = source, source.points
-        self.hubs = frozenset[str]()                                     # set by the checks (cut_live.py)
         self.open = 0                                                    # transfers that had no answer in the last run
         self.unsure = list[str]()                                        # blocks that do not say who got a lock, each once: for the summary of the day
         self.failed = set[int]()                                         # their blocks: tried again after all others
@@ -260,7 +259,9 @@ class LockMoves:
         def read(todo: Sequence[Sent], blocks: Collection[int]) -> bool:
             nonlocal silent
             try:
-                self.points.add_lock_moves(self._read([x for x in todo if x.block in blocks], ask))
+                rows, unsure = self._read([x for x in todo if x.block in blocks], ask)
+                self.points.add_lock_moves(rows)
+                self.unsure += unsure
             except ReadError as e:
                 log.warning("locks around the transfers of blocks %s to %s: %s", min(blocks), max(blocks), clean(str(e))[:200])
                 if len(blocks) == 1:
@@ -317,13 +318,14 @@ class LockMoves:
             return "Locked alpha that moved: not read yet"
         return f"Locked alpha that moved: all read up to block {at:,}" + (f"; {self.open} transfers behind it have no answer yet, their subnets have no Owner cut lock" if self.open else "")
 
-    def _read(self, sends: Sequence[Sent], ask: Ask) -> list[LockMove]:
-        """the rows of these transfers and swaps, all of a block at once"""
+    def _read(self, sends: Sequence[Sent], ask: Ask) -> tuple[list[LockMove], list[str]]:
+        """the rows of these transfers and swaps, all of a block at once, and a line for each lock of which nobody knows who got it"""
         by: dict[tuple[int, int, str], list[Sent]] = defaultdict(list)
         for x in sends:
             by[x.block, x.netuid, x.src].append(x)
         locks = self._locks({(n, ck, y) for b, n, ck in by for y in (b - 1, b)}, ask)
         acts = self._own_acts(by)
+        unsure = list[str]()
         out, came, doubt = list[LockMove](), defaultdict[tuple[int, int, str], float](float), set[tuple[int, int, str]]()          # doubt: whose locks do not say who got what
         for b in {b for b, _n, _ck in by}:                               # what an earlier round found to come in with a transfer of the same block
             for m in self.points.lock_moves(b - 1, b, carried=True):
@@ -355,10 +357,10 @@ class LockMoves:
             out += [LockMove(b, x.idx, n, x.kind, ck, x.dst, a) for x, a in zip(mine, took, strict=True)]
             if not sure:
                 doubt.add((b, n, ck))
-                self.unsure.append(f"SN{n}: the locks of block {b} do not say who got the lock of {ck}. If it was the owner's, Owner cut lock has no value there")
+                unsure.append(f"SN{n}: the locks of block {b} do not say who got the lock of {ck}. If it was the owner's, Owner cut lock has no value there")
         carried = [m for m in out if m.alpha and m.dst and (m.block, m.netuid, m.src) not in doubt]              # the others are stored without the mode: not known (LockMove.sure)
         if not carried:
-            return out
+            return out, unsure
         modes = self._locks({(m.netuid, m.dst, m.block) for m in carried if m.dst}, ask)
         want = {(m.netuid, m.dst, m.block) for m in carried if m.kind == MOVE and m.dst}
         miners = ask(min(m.block for m in carried), "was it a miner", lambda link: was_miner(link, want)) if want else {}
@@ -366,7 +368,7 @@ class LockMoves:
             raise ReadError(f"was {next(iter(gap))[1]} a miner: no answer")
         full = {(m.block, m.idx, m.netuid): LockMove(m.block, m.idx, m.netuid, m.kind, m.src, m.dst, m.alpha, bool(modes[m.netuid, m.dst, m.block]["permanent"]),
                                                       miners.get((m.netuid, m.dst, m.block))) for m in carried if m.dst}
-        return [full.get((m.block, m.idx, m.netuid), m) for m in out]
+        return [full.get((m.block, m.idx, m.netuid), m) for m in out], unsure
 
     def _pairs(self, block: int, netuid: int) -> set[tuple[str, str]]:
         """(from, to) of every alpha transfer of the block inside the subnet, and of every key swap"""
@@ -417,10 +419,10 @@ class LockMoves:
         at = max((x for x in self.points.locks_proven() if x <= block), default=None)                   # an older finding that is gone since says nothing any more
         more = {m.src: m.alpha for m in rows if m.kind == MORE and m.block == at}
         last = final_keys((s.block, s.old, s.new) for s in self.source.swaps(block))
-        if not any(m.kind in (MOVE, LESS) for m in rows) and not self.source.store.named_rows([S + "StakeUnlocked"], sid.reg_block, block, sid.netuid):
-            return LockLife(last=last if more else {}, more=more)
-        acts = [*self._events(sid, block), *(m.act() for m in rows if m.kind != MORE)]
-        return LockLife(tuple(sorted(acts, key=lambda e: (e.block, e.idx))), last, more=more, hubs=self.hubs)
+        every = tuple(sorted([*self._events(sid, block), *(m.act() for m in rows if m.kind != MORE)], key=lambda e: (e.block, e.idx)))
+        if not any(m.kind in (MOVE, LESS) for m in rows) and not self.source.named.rows((S + "StakeUnlocked",), sid.reg_block, block, sid.netuid):
+            return LockLife(last=last if more else {}, more=more, every=every)
+        return LockLife(every, last, more=more, every=every)
 
     def _lacks(self, sid: SubnetId, block: int, sids: Collection[SubnetId]) -> str | None:
         """a transfer that was not read yet, of a wallet that can hold a lock"""
@@ -444,7 +446,7 @@ class LockMoves:
     def _events(self, sid: SubnetId, block: int) -> list[Act]:
         at, acts = self._acts.get(sid, (sid.reg_block, []))
         if at < block:
-            acts = acts + [a for r in self.source.store.named_rows(list(ACTS), at, block, sid.netuid) if (a := _act(r))]
+            acts = acts + [a for r in self.source.named.stretch(tuple(ACTS), at, block, sid.netuid) if (a := _act(r))]
             self._acts[sid] = block, acts
             return acts
         return [a for a in acts if a.block <= block]
@@ -469,7 +471,7 @@ class LockMoves:
             n, ck = name.split("|")
             real[int(n)][ck] = perm + rel
         both: dict[tuple[int, str], tuple[float, float]] = {}
-        open_ = set[int]()
+        open_, explained = set[int](), list[LockMove]()
         for sid in sids:
             if sid.reg_block >= day:
                 continue
@@ -483,21 +485,54 @@ class LockMoves:
                 log.warning("SN%s: %s", sid.netuid, clean(str(e))[:200])
                 open_.add(sid.netuid)
                 continue
-            held = state_at(sorted(acts, key=lambda e: (e.block, e.idx)), day)
-            both |= {(sid.netuid, ck): (math.fsum(held.get(ck, {}).values()), real[sid.netuid].get(ck, 0.0)) for ck in held.keys() | real[sid.netuid].keys()}
-        self._found(day, {s.netuid for s in sids} - open_, both)
+            off = _apart(acts, day, real[sid.netuid])
+            if any(there > mine for mine, there in off.values()):
+                off, wrong = _without(acts, day, real[sid.netuid], off, [m for m in rows if m.kind == LESS])
+                explained += wrong
+            both |= {(sid.netuid, ck): x for ck, x in off.items()}
+        self._found(day, {s.netuid for s in sids} - open_, both, explained)
 
-    def _found(self, block: int, nets: Collection[int], both: Mapping[tuple[int, str], tuple[float, float]]) -> None:
+    def _found(self, block: int, nets: Collection[int], both: Mapping[tuple[int, str], tuple[float, float]], explained: Sequence[LockMove] = ()) -> None:
         """(by the acts, on the chain) of these wallets at a block. Smaller without an event: a row of its own, it counts as unlocked there. Larger: a lock whose origin we do not
         know: no value until that is explained, where it matters (cut.side_locks)"""
         out = [LockMove(block, FOUND + i, n, LESS if there < mine else MORE, ck, None, round(abs(there - mine)))
                for i, ((n, ck), (mine, there)) in enumerate(sorted(both.items())) if abs(there - mine) > OFF]
         with self.points.conn.transaction():
+            self.points.drop_findings(explained)
             self.points.lock_findings(block, nets, out)
             self.points.set_locks_proven(block, block == day_point(block))
+        for m in explained:
+            log.info("SN%s: the loss of %.3f locked alpha of %s found at block %s is explained since, it counts no more", m.netuid, m.alpha / RAO, m.src, m.block)
         if out:
             log.warning("block %s: %s locks differ from their acts: %s", block, len(out),
                         "; ".join(f"SN{m.netuid} {m.src} {'-' if m.kind == LESS else '+'}{m.alpha / RAO:.3f}" for m in out[:10]))
+
+
+def _apart(acts: Sequence[Act], block: int, real: Mapping[str, float]) -> dict[str, tuple[float, float]]:
+    """wallet -> (its lock by the acts, on the chain) where the two differ"""
+    held = state_at(sorted(acts, key=lambda e: (e.block, e.idx)), block)
+    both = {ck: (math.fsum(held.get(ck, {}).values()), real.get(ck, 0.0)) for ck in held.keys() | real.keys()}
+    return {ck: x for ck, x in both.items() if abs(x[1] - x[0]) > OFF}
+
+
+def _without(acts: list[Act], block: int, real: Mapping[str, float], off: dict[str, tuple[float, float]], losses: Sequence[LockMove]) -> tuple[dict[str, tuple[float, float]], list[LockMove]]:
+    """a lock is larger than its acts say. An earlier finding that a lock was smaller can be the cause: the transfer that took it along turned up later (a repaired block), or the lock map of
+    that hour was wrong. Such a finding goes when the acts without it say what the chain has, the newest first; when none explains it alone, all of one wallet together (one transfer can have been
+    found as two losses) -> what still differs, the findings that go"""
+    gone, per = list[LockMove](), defaultdict[str, list[LockMove]](list)
+    for m in sorted(losses, key=lambda m: (m.block, m.idx), reverse=True):
+        per[m.src].append(m)
+    for some in [*([m] for m in sorted(losses, key=lambda m: (m.block, m.idx), reverse=True)), *per.values()]:
+        if not any(there > mine for mine, there in off.values()):
+            break
+        some = [m for m in some if m not in gone]
+        names = {(m.block, m.idx, m.src) for m in some}
+        fewer = [a for a in acts if (a.block, a.idx, a.who) not in names]
+        now = _apart(fewer, block, real)
+        if some and some[0].src not in now and sum(abs(x - y) for x, y in now.values()) < sum(abs(x - y) for x, y in off.values()):
+            acts, off = fewer, now
+            gone += some
+    return off, gone
 
 
 def _act(r: Row) -> Act | None:

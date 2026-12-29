@@ -5,11 +5,13 @@ from dataclasses import replace
 
 import pytest
 
+from dtao_live import ledger as L
 from dtao_live.events import GAMMA_KEY, address
 from dtao_live.model import RAO, Bundle, CheckValue, Cls, Kind, LockLife, LockPoint, Member, Move, PoolPoint, SubnetId, View, WalletPoint
 from dtao_live.score import flow_check, lock_check, net_pct, rug_check, rug_parts, rug_pct, score, wallet_rows
 
-KEY, CTRL, PAID, HOP, BIG, BACK = (address("0x" + c * 64) for c in "123456")
+KEY, CTRL, OTHER, HOP, BIG, BACK, EXCHANGE = (address("0x" + c * 64) for c in "1234567")
+PAID = OTHER                                              # the name the tests of contracts and of the reviews import
 PALLET = address("0x" + b"modl".hex() + "00" * 28)
 HOT = "owner-hotkey"
 SID = SubnetId(5, 1_000_000)
@@ -40,19 +42,41 @@ def sent(src: str, dst: str, alpha: float, block: int, idx: int = 0) -> list[Mov
     return [move(src, Kind.XFER_OUT, alpha, block=block, idx=idx, peer=dst), move(dst, Kind.XFER_IN, alpha, block=block, idx=idx, peer=src)]
 
 
+def empty(_members: object = None) -> dict[bool, L.Ledger]:
+    """nobody sent alpha: a trail without wallets in both views, whoever is owner side"""
+    return {False: L.Ledger(), True: L.Ledger()}
+
+
 def bundle(members: list[Member] | None = None, wallets: list[WalletPoint] | None = None, moves: list[Move] | None = None, **over) -> Bundle:
     members = [Member(SID, KEY, Cls.OWNER_KEY, SID.reg_block)] if members is None else members
     wallets = [wallet(KEY, 0)] if wallets is None else wallets
     by: dict[str, list[Move]] = {m.coldkey: [] for m in members} | {GAMMA_KEY: []}
     for m in sorted(moves or [], key=lambda m: (m.block, m.event_idx)):
         by.setdefault(m.coldkey, []).append(m)
-    kw = {"pool": pool(), "pool_start": {d: pool(block=b) for d, b in START.items()}, "window_start": dict(START), "missing": {}, "lock_life": LockLife()} | over
+    kw = {"pool": pool(), "pool_start": {d: pool(block=b) for d, b in START.items()}, "window_start": dict(START), "missing": {}, "lock_life": LockLife(), "ledgers": empty(), "retrace": empty} | over
     return Bundle(sid=SID, block=B, block_hash="0x", owner_coldkey=KEY, owner_hotkey=HOT, members=members,
                   wallets={w.coldkey: w for w in wallets}, moves=by, **kw)
 
 
 def key(ck: str = KEY) -> Member:
     return Member(SID, ck, Cls.OWNER_KEY, SID.reg_block)
+
+
+LINES = ("own_bought", "own_sold", "sold_by_others", "miner_pay_above_earnings_sold", "sold_by_former_owner", "sent_to_exchanges", "gamma_in", "gamma_out")
+
+
+def followed(members: list[Member], moves: list[Move], wallets: list[WalletPoint] | None = None, exchanges: set[str] = frozenset(), had_uid=lambda _ck, _b: False,
+             mined=lambda _ck, _b: 0, terms: dict | None = None, routers: dict | None = None, contracts: dict | None = None, stake=lambda _ck, _b: None, **over) -> Bundle:
+    """a bundle with the ledgers of both views, walked over the same moves, and the walk again for other links. With Tracing on a controlled wallet is owner side from its row's block on"""
+    b = bundle(members, wallets if wallets is not None else [wallet(m.coldkey, 0) for m in members], moves, **over)
+
+    def walks(rows) -> dict[bool, L.Ledger]:
+        own = {m.coldkey: [L.Term(m.from_block)] for m in rows if m.cls is Cls.OWNER_KEY} if terms is None else terms
+        side = own | {m.coldkey: [L.Term(m.from_block)] for m in rows if m.cls in (Cls.CONTROLLED, Cls.ROUTER)}
+        return {on: L.walk(L.Feed(block=B, moves=lambda ck: b.moves.get(ck, []), terms=side if on else own, exchanges=exchanges, had_uid=had_uid, mined=mined, stake=stake,
+                                  routers=routers or {}, contracts=contracts or {}, linked=side, pool=lambda _b: (1000 * RAO, 10_000 * RAO))) for on in (False, True)}
+    b.ledgers, b.retrace = walks(members), walks
+    return b
 
 
 def paid(ck: str, *acts: tuple[int, int], cls: Cls = Cls.PAID, sign: str = "") -> Member:
@@ -118,58 +142,112 @@ def test_missing_input_is_none_with_a_reason_never_zero(change: dict, check: str
 
 
 # ---------------------------------------------------------------- owner flow
-def test_owner_side_buys_and_sales_net_paid_wallets_only_sell() -> None:
-    act = (B - 5000, 1)
-    ms = [move(KEY, Kind.BUY, 100, 10), move(KEY, Kind.SELL, 100, 4), *sent(KEY, PAID, 100, *act),
-          move(PAID, Kind.SELL, 400, 80, B - 50), move(PAID, Kind.BUY, 900, 500, B - 60)]
-    on = flow_check(bundle([key(), paid(PAID, act)], moves=ms), View.L30)
-    assert on.parts["own"] == pytest.approx(6)
-    assert on.parts["paid"] == pytest.approx(-20)                         # 100 of 400 alpha: a quarter of the sale; its buys never offset
-    assert on.value == pytest.approx(effect(-14))
-    assert [round(on.parts[f"tao_{k}"], 6) for k in ("own_bought", "own_sold", "paid_sold", "gamma_in", "gamma_out")] == [10, -4, -20, 0, 0]
-    assert on.parts["tao"] == pytest.approx(-14) and not [k for k in on.parts if k.startswith(("log_", "pool_paid", "pool_own"))]      # a row has TAO alone
-    assert flow_check(bundle([key(), paid(PAID, act)], moves=ms), View.K30).parts["tao"] == pytest.approx(6)
+def test_owner_side_buys_and_sales_net_and_another_wallet_only_sells_the_owners_alpha() -> None:
+    ms = [move(KEY, Kind.BUY, 100, 10), move(KEY, Kind.SELL, 100, 4), *sent(KEY, OTHER, 100, B - 5000, 1),
+          move(OTHER, Kind.SELL, 400, 80, B - 50), move(OTHER, Kind.BUY, 900, 500, B - 60)]
+    for view in (View.L30, View.K30):                                     # Tracing on or off: the owner's alpha is followed in both
+        c = flow_check(followed([key()], ms), view)
+        assert c.parts["own"] == pytest.approx(6)
+        assert c.parts["paid"] == pytest.approx(-20)                      # 100 of 400 alpha: a quarter of the sale; its buys never offset
+        assert c.value == pytest.approx(effect(-14))
+        assert [round(c.parts[f"tao_{k}"], 6) for k in LINES] == [10, -4, -20, 0, 0, 0, 0, 0]
+        assert c.parts["tao"] == pytest.approx(-14) and not [k for k in c.parts if k.startswith(("log_", "pool_paid", "pool_own"))]      # a row has TAO alone
+        assert [(r["group"], round(r["tao"], 6)) for r in c.rows if r["tao"]] == [("owner_key", 6), ("from_owner", -20)]
 
 
-def test_sales_before_the_window_use_up_the_amount_paid() -> None:
-    act = (START[30] - 5000, 1)
-    ms = [*sent(KEY, PAID, 100, *act), move(PAID, Kind.SELL, 70, 7, START[30]), move(PAID, Kind.SELL, 70, 7, START[30] + 1)]
-    assert flow_check(bundle([key(), paid(PAID, act)], moves=ms), View.L30).parts["paid"] == pytest.approx(-3)
+def test_the_trades_of_a_controlled_wallet_count_whole_with_tracing_on_and_by_its_account_without() -> None:
+    """it bought 300 for 30 and sold 400 for 80, 100 of them from the owner: +30 - 80 with Tracing on, 100/400 of the sale without"""
+    ms = [*sent(KEY, CTRL, 100, B - 5000, 1), move(CTRL, Kind.BUY, 300, 30, B - 60), move(CTRL, Kind.SELL, 400, 80, B - 50)]
+    b = followed([key(), Member(SID, CTRL, Cls.CONTROLLED, B - 6000)], ms)
+    on, off = flow_check(b, View.L30), flow_check(b, View.K30)
+    assert (on.parts["own"], on.parts["paid"]) == (pytest.approx(-50), 0) and (off.parts["own"], off.parts["paid"]) == (0, pytest.approx(-20))
 
 
-def test_returns_come_off_and_a_full_return_is_no_payment() -> None:
-    act = (B - 5000, 1)
-    sale = move(PAID, Kind.SELL, 100, 10, B - 50)
+def test_sales_before_the_window_use_up_the_account() -> None:
+    ms = [*sent(KEY, OTHER, 100, START[30] - 5000, 1), move(OTHER, Kind.SELL, 70, 7, START[30]), move(OTHER, Kind.SELL, 70, 7, START[30] + 1)]
+    b = followed([key()], ms)
+    assert flow_check(b, View.L30).parts["paid"] == pytest.approx(-3)     # 30 of the 70 are left
+    assert flow_check(b, View.L180).parts["paid"] == pytest.approx(-10)
+
+
+def test_alpha_that_came_home_is_no_longer_followed() -> None:
+    sale = move(OTHER, Kind.SELL, 100, 10, B - 50)
     for back, want in ((40, -6), (100, 0)):
-        ms = [*sent(KEY, PAID, 100, *act), *sent(PAID, KEY, back, B - 4000), sale]
-        assert flow_check(bundle([key(), paid(PAID, act)], moves=ms), View.L30).parts["paid"] == pytest.approx(want)
+        ms = [*sent(KEY, OTHER, 100, B - 5000, 1), *sent(OTHER, KEY, back, B - 4000), sale]
+        assert flow_check(followed([key()], ms), View.L30).parts["paid"] == pytest.approx(want)
 
 
-def test_pass_on_is_capped_by_what_the_payer_got_and_goes_one_step() -> None:
-    a, h, far = (B - 5000, 1), (B - 4000, 2), (B - 3000, 3)
-    ms = [*sent(KEY, PAID, 100, *a), *sent(PAID, HOP, 300, *h), *sent(HOP, BIG, 300, *far),
+def test_the_owners_alpha_is_followed_through_any_number_of_wallets_and_never_copied() -> None:
+    """100 go to OTHER, who sends 300 on, who sends 300 on: 100 of each are the owner's. HOP has none left when it sells"""
+    ms = [*sent(KEY, OTHER, 100, B - 5000, 1), *sent(OTHER, HOP, 300, B - 4000, 2), *sent(HOP, BIG, 300, B - 3000, 3),
           move(HOP, Kind.SELL, 200, 20, B - 50), move(BIG, Kind.SELL, 200, 20, B - 50)]
-    c = flow_check(bundle([key(), paid(PAID, a), paid(HOP, h, cls=Cls.PASSED_ON)], moves=ms), View.L30)
-    assert {r["coldkey"]: r["tao"] for r in c.rows if r["group"] == "passed_on"} == {HOP: pytest.approx(-10)}
+    c = flow_check(followed([key()], ms), View.L30)
+    assert {r["coldkey"]: (r["tao"], r["step"]) for r in c.rows if r["tao"]} == {BIG: (pytest.approx(-10), 3)}
 
 
-def test_alpha_from_another_paid_wallet_only_uses_up_the_payers_cap_when_the_receiver_is_paid_directly() -> None:
-    a, d, x, h = (B - 5000, 1), (B - 4900, 2), (B - 4000, 3), (B - 3000, 4)
-    ms = [*sent(KEY, PAID, 100, *a), *sent(KEY, BACK, 30, *d), *sent(PAID, BACK, 80, *x), *sent(PAID, HOP, 80, *h),
+def test_alpha_from_the_owner_and_from_another_wallet_is_one_account() -> None:
+    """BACK has 30 from the owner and 80 through OTHER, who keeps 20 and sends 80 on to HOP: 20 of them are the owner's"""
+    ms = [*sent(KEY, OTHER, 100, B - 5000, 1), *sent(KEY, BACK, 30, B - 4900, 2), *sent(OTHER, BACK, 80, B - 4000, 3), *sent(OTHER, HOP, 80, B - 3000, 4),
           move(BACK, Kind.SELL, 200, 200, B - 50), move(HOP, Kind.SELL, 200, 200, B - 50)]
-    c = flow_check(bundle([key(), paid(PAID, a), paid(BACK, d, x), paid(HOP, h, cls=Cls.PASSED_ON)], moves=ms), View.L30)
-    got = {r["coldkey"]: (r["group"], round(r["tao"], 6)) for r in c.rows if r["tao"]}
-    assert got == {BACK: ("paid", -30), HOP: ("passed_on", -20)}
+    c = flow_check(followed([key()], ms), View.L30)
+    assert {r["coldkey"]: (r["group"], round(r["tao"], 6)) for r in c.rows if r["tao"]} == {BACK: ("from_owner", -110), HOP: ("from_owner", -20)}
 
 
-def test_a_wallet_paid_in_tao_alone_counts_nothing_and_blocks_nothing() -> None:
-    b = bundle([key(), paid(PAID, (B - 5000, 1), sign="owner_tao_payment")], moves=[move(PAID, Kind.SELL, 100, 10)])
-    c = flow_check(b, View.L30)
-    assert c.value == 0 and not [r for r in c.rows if r["coldkey"] == PAID]
+def test_a_wallet_that_got_only_tao_has_no_account() -> None:
+    """a row of the wallet search is no reason to count anything: only alpha from the owner is followed"""
+    c = flow_check(followed([key(), paid(OTHER, (B - 5000, 1), sign="owner_tao_payment")], [move(OTHER, Kind.SELL, 100, 10)]), View.L30)
+    assert c.value == 0 and not [r for r in c.rows if r["coldkey"] == OTHER]
 
 
-def test_a_paid_row_whose_act_is_not_in_the_moves_is_missing() -> None:
-    assert "no payment act" in (flow_check(bundle([key(), paid(PAID, (B - 5000, 1))]), View.L30).why_null or "")
+def test_without_the_ledger_there_is_no_value_and_no_zero() -> None:
+    b = bundle([key()], [wallet(KEY, 0)], [move(KEY, Kind.SELL, 1, 10)], ledgers={}, missing={"ledger": "the pool before a deposit is not read"})
+    for view in View:
+        c = flow_check(b, view)
+        assert (c.value, c.grade) == (None, None) and "the pool before a deposit is not read" in (c.why_null or "")
+
+
+# the pool of the accounts here: 1,000 TAO and 10,000 alpha
+def test_alpha_sent_to_a_listed_exchange_counts_as_sold_at_that_block_once() -> None:
+    """1,000 alpha: 1,000 TAO x 1,000 / (10,000 + 1,000) = 90.909 TAO. What comes back undoes nothing, and what the exchange sells is not counted"""
+    ms = [*sent(KEY, EXCHANGE, 1000, B - 5000, 1), *sent(EXCHANGE, KEY, 1000, B - 4000, 2), move(EXCHANGE, Kind.SELL, 500, 50, B - 50)]
+    for view in (View.L30, View.K30):
+        c = flow_check(followed([key()], ms, exchanges={EXCHANGE}), view)
+        assert c.parts["tao_sent_to_exchanges"] == c.parts["paid"] == c.parts["tao"] == pytest.approx(-1000 / 11, abs=1e-6)
+        row = next(r for r in c.rows if r["coldkey"] == KEY)
+        assert [(x["exchange"], x["block"]) for x in row["to_exchange"]] == [(EXCHANGE, B - 5000)] and abs(row["to_exchange"][0]["tao"]) == pytest.approx(1000 / 11, abs=1e-6)
+
+
+def test_pay_to_a_miner_is_in_no_line_of_owner_flow_and_a_uid_alone_makes_no_miner() -> None:
+    """RULES 10.3.6 and 10.3.7: 100 sent and sold for 10 TAO"""
+    ms = [*sent(KEY, OTHER, 100, B - 5000, 1), move(OTHER, Kind.SELL, 100, 10, B - 50)]
+    for view in (View.L30, View.K30):
+        c = flow_check(followed([key()], ms, mined=lambda _ck, _b: 1), view)
+        assert c.value == c.parts["paid"] == 0
+        c = flow_check(followed([key()], ms, had_uid=lambda ck, _b: ck == OTHER), view)
+        assert c.parts["tao_sold_by_others"] == c.parts["paid"] == pytest.approx(-10) and c.parts["tao_miner_pay_above_earnings_sold"] == 0
+
+
+def test_the_row_of_a_wallet_says_how_it_got_miner_pay() -> None:
+    """for the page: the tag of a miner does not stand on who a payment router paid, and says when a UID alone decided. It got 100, sent 30 of its own account on and sold 10"""
+    from dtao_live.ledger import REWARDS_FROM
+    def row(at: int, **more) -> dict:
+        ms = [*sent(KEY, OTHER, 100, at, 1), *sent(HOP, OTHER, 60, at + 1, 2), *sent(KEY, OTHER, 50, B - 90, 3), move(OTHER, Kind.SELL, 10, 1, B - 50)]
+        rows = flow_check(followed([key(), Member(SID, HOP, Cls.ROUTER, 0)], ms, routers={HOP: 0}, **more), View.L30).rows
+        return next(r for r in rows if r["coldkey"] == OTHER)
+    got = row(B - 100, mined=lambda _ck, b: int(b < B - 95))                              # the last 50 are no pay: it mines no more
+    assert (got["miner"], got["miner_by_uid"]) == (True, False) and (got["went"]["pay"], got["went"]["paid"], got["went"]["ended"], got["got_alpha"]) == (160, 0, 160, 210)
+    old = row(REWARDS_FROM - 5, mined=lambda _ck, b: None if b < REWARDS_FROM else 0, had_uid=lambda _ck, _b: True)
+    assert (old["miner"], old["miner_by_uid"]) == (True, True)
+    router_only = row(B - 100)
+    assert "miner" not in router_only and router_only["went"]["pay"] == 60
+
+
+def test_the_lines_add_up() -> None:
+    ms = [move(KEY, Kind.BUY, 100, 10), move(KEY, Kind.SELL, 100, 4), *sent(KEY, OTHER, 100, B - 5000, 1), *sent(KEY, HOP, 100, B - 4900, 2), *sent(KEY, EXCHANGE, 1000, B - 4800, 3),
+          move(OTHER, Kind.SELL, 100, 9, B - 50), move(HOP, Kind.SELL, 100, 8, B - 40), move(GAMMA_KEY, Kind.GAMMA_OUT, None, 5, B - 30)]
+    q = flow_check(followed([key()], ms, exchanges={EXCHANGE}), View.L30).parts
+    assert [round(q[f"tao_{k}"], 3) for k in LINES] == [10, -4, -17, 0, 0, -90.909, 0, -5]
+    assert q["paid"] == pytest.approx(-9 - 8 - 1000 / 11) and q["tao"] == pytest.approx(q["own"] + q["paid"] - 5) and q["own"] == pytest.approx(6)
 
 
 def test_unresolved_leg_in_the_window_is_missing() -> None:
@@ -187,13 +265,12 @@ def test_window_edges_and_the_monthly_figure() -> None:
 def test_a_window_that_begins_with_trading_has_the_trades_of_the_start_call() -> None:
     """the chain opens trading in the block of the call and names the next one as the first with emission; the owner often buys in the call's own block"""
     first = START[180]                                                                              # the first block with emission, where the window begins
-    act = (first - 5_000, 7)
     ms = [move(KEY, Kind.BUY, 1, 1000, first - 2), move(KEY, Kind.BUY, 1, 200, first - 1), move(KEY, Kind.SELL, 1, 20, first), move(KEY, Kind.SELL, 1, 3, first + 1),
-          *sent(KEY, PAID, 50, *act), move(PAID, Kind.SELL, 10, 7, first - 1, 3), move(PAID, Kind.SELL, 10, 7, first - 2, 3),
+          *sent(KEY, OTHER, 50, first - 5_000, 7), move(OTHER, Kind.SELL, 10, 7, first - 1, 3), move(OTHER, Kind.SELL, 10, 7, first - 2, 3),
           move(GAMMA_KEY, Kind.GAMMA_OUT, None, 5, first - 1), move(GAMMA_KEY, Kind.GAMMA_OUT, None, 5, first - 2)]
-    young = bundle([key(), paid(PAID, act)], [wallet(KEY, 0), wallet(PAID, 0)], ms, opened=first - 1)
+    young = followed([key()], ms, opened=first - 1)
     on, off = flow_check(young, View.L180), flow_check(young, View.K180)
-    assert on.parts["tao"] == pytest.approx(200 - 20 - 3 - 7 - 5) and off.parts["tao"] == pytest.approx(200 - 20 - 3 - 5)
+    assert on.parts["tao"] == off.parts["tao"] == pytest.approx(200 - 20 - 3 - 7 - 5)
     old = flow_check(replace(young, opened=first - 9), View.L180)                                  # it traded before the window: the edge is as ever
     assert old.parts["tao"] == pytest.approx(-3) and old.parts["days"] == on.parts["days"]
     assert flow_check(replace(young, opened=None), View.L180).parts["tao"] == pytest.approx(-3)    # never started, or an old file
@@ -237,11 +314,10 @@ def test_under_30_trading_days_the_180_day_figure_is_that_of_the_window() -> Non
         assert c.value == pytest.approx(effect(net)) and c.parts["window_pct"] == pytest.approx(effect(-100))
 
 
-def test_a_paid_wallets_sales_take_the_owner_alpha_in_order() -> None:
-    act = (B - 5000, 1)
-    ms = [*sent(KEY, PAID, 100, *act), move(PAID, Kind.SELL, 60, 6, B - 80), move(PAID, Kind.SELL, 80, 16, B - 50)]
-    c = flow_check(bundle([key(), paid(PAID, act)], moves=ms), View.L30)
-    assert c.parts["paid"] == c.parts["tao_paid_sold"] == pytest.approx(-14) and c.value == pytest.approx(effect(-14))
+def test_in_another_wallet_the_owners_alpha_is_sold_first() -> None:
+    ms = [*sent(KEY, OTHER, 100, B - 5000, 1), move(OTHER, Kind.SELL, 60, 6, B - 80), move(OTHER, Kind.SELL, 80, 16, B - 50)]
+    c = flow_check(followed([key()], ms), View.L30)
+    assert c.parts["paid"] == c.parts["tao_sold_by_others"] == pytest.approx(-14) and c.value == pytest.approx(effect(-14))      # 60 of 60, then 40 of 80
 
 
 def test_a_bigger_net_sale_never_scores_better() -> None:
@@ -335,25 +411,44 @@ def test_rows_of_another_registration_or_closed_rows_do_not_count() -> None:
 
 
 def test_a_pending_link_blocks_only_the_views_it_can_change() -> None:
-    who = Member(SID, PAID, Cls.PENDING, B - 5000, sign="unsettled_miner_read", evidence=((B - 5000, 1),))
-    for sale, blocked in ((100, True), (0.001, False)):
-        ms = [*sent(KEY, PAID, 100, B - 5000, 1), move(PAID, Kind.SELL, 100, sale, B - 50)]
-        got = score(bundle([key(), who], [wallet(KEY, 20_000, 20_000)], ms), OPEN, cut_of=lambda _b, v: OPEN[v])
-        assert (got[View.L30].grade is None) is blocked
-        assert got[View.K30].grade == 5
     who = Member(SID, CTRL, Cls.PENDING, B - 5000, sign="unsettled_owner_change")
     got = score(bundle([key(), who], [wallet(KEY, 20_000, 20_000), wallet(CTRL, 9000)]), OPEN)
     assert got[View.K30].grade is None and "not settled" in (got[View.K30].why_unrated or "")
 
 
-def test_wallet_rows_add_up_to_the_checks_and_leave_out_paid_wallets_that_add_nothing() -> None:
-    a, idle = (B - 5000, 1), (B - 5000, 2)
-    ms = [*sent(KEY, PAID, 100, *a), *sent(KEY, HOP, 100, *idle), move(PAID, Kind.SELL, 50, 5, B - 50), move(KEY, Kind.SELL, 10, 1)]
-    b = bundle([key(), paid(PAID, a), paid(HOP, idle)], [wallet(KEY, 3000, 1000), wallet(BIG, 20_000)], ms,
-               locks_on_owner=[LockPoint(BACK, HOT, 700 * RAO, 0)])
+@pytest.mark.parametrize("trail", [None, lambda _members: {}])
+def test_a_pending_link_whose_trail_cannot_be_worked_out_blocks_the_grade(trail) -> None:
+    """what the link would change is then not known, which is not the same as nothing"""
+    who = Member(SID, CTRL, Cls.PENDING, B - 5000)
+    b = bundle([key(), who], [wallet(KEY, 20_000, 20_000), wallet(CTRL, 0)], retrace=trail)
+    got = score(b, OPEN, cut_of=lambda _b, v: OPEN[v])
+    assert got[View.L30].grade is None and "not settled" in (got[View.L30].why_unrated or "")
+    assert got[View.K30].grade == 5                                      # Tracing off: a possible controlled wallet is in no set
+
+
+def test_a_pending_wallet_that_got_alpha_from_the_owner_is_scored_both_ways() -> None:
+    """100 alpha from the owner, sold for 100 TAO in a pool of 1,000: counted through his account or as the owner side's own sale, the same -17.4%. Bought alpha sold for
+    100 TAO: counts only as the owner side's own sale, so the link decides between 5 and 0"""
+    who = Member(SID, CTRL, Cls.PENDING, B - 5000)
+    for ms, grade in (([*sent(KEY, CTRL, 100, B - 5000, 1), move(CTRL, Kind.SELL, 100, 100, B - 50)], 0), ([move(CTRL, Kind.SELL, 100, 100, B - 50)], None)):
+        assert score(followed([key(), who], ms, [wallet(KEY, 20_000, 20_000), wallet(CTRL, 0)]), OPEN, cut_of=lambda _b, v: OPEN[v])[View.L30].grade == grade
+
+
+@pytest.mark.parametrize(("sale", "grade"), [(100, 0), (0.001, 5)])
+def test_an_open_question_about_a_payment_blocks_no_view(sale: float, grade: int) -> None:
+    """whether the receiver had a UID decides no link any more: its account says what counts. 100 TAO sold in a pool of 1,000 are -17.4%, grade 0"""
+    who = Member(SID, OTHER, Cls.PENDING, B - 5000, sign="unsettled_miner_read", evidence=((B - 5000, 1),))
+    ms = [*sent(KEY, OTHER, 100, B - 5000, 1), move(OTHER, Kind.SELL, 100, sale, B - 50)]
+    got = score(followed([key(), who], ms, [wallet(KEY, 20_000, 20_000)]), OPEN, cut_of=lambda _b, v: OPEN[v])
+    assert [got[v].grade for v in (View.L30, View.K30)] == [grade, grade]
+
+
+def test_wallet_rows_add_up_to_the_checks_and_leave_out_wallets_that_add_nothing() -> None:
+    ms = [*sent(KEY, OTHER, 100, B - 5000, 1), *sent(KEY, HOP, 100, B - 5000, 2), move(OTHER, Kind.SELL, 50, 5, B - 50), move(KEY, Kind.SELL, 10, 1)]
+    b = followed([key()], ms, [wallet(KEY, 3000, 1000), wallet(BIG, 20_000)], locks_on_owner=[LockPoint(BACK, HOT, 700 * RAO, 0)])
     r = score(b, OPEN)[View.L30]
     rows = wallet_rows(r)
-    assert [w["coldkey"] for w in rows] == [KEY, PAID, BIG, BACK]
+    assert [w["coldkey"] for w in rows] == [KEY, OTHER, BIG, BACK]        # HOP still holds its 100: nothing of it is in a check
     assert sum(w["locked_alpha"] for w in rows) == pytest.approx(r.lock.parts["locked"] / RAO)
     assert sum(w["unlocked_alpha"] for w in rows) == pytest.approx(r.rug.parts["unlocked"])
-    assert sum(w["traded_tau"] for w in rows) == pytest.approx(r.flow.parts["tao"])
+    assert sum(w["traded_tau"] for w in rows) == pytest.approx(r.flow.parts["tao"]) == pytest.approx(-6)

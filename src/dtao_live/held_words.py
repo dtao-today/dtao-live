@@ -11,6 +11,7 @@ NAMES = {"lock": "Owner alpha lock", "rug": "Rug risk", "cut": "Owner cut lock",
 UNKNOWN = "a value could not be read or worked out"
 # the first part that is found in the reason decides; what waits for the hour first, then single wallets, then whole reads
 REASONS: tuple[tuple[str, str], ...] = (
+    ("trail of the owner's alpha", "what became of the owner's alpha is not known yet: an old value of the chain is still being read"),
     ("not settled", "it is still being checked whether a wallet belongs to the owner"),
     ("made while a hold was open", "the scores are paused"),
     ("former owner", "the owner of the subnet changed"),
@@ -29,7 +30,7 @@ REASONS: tuple[tuple[str, str], ...] = (
     ("pledged", "the locks of a wallet do not add up"), ("locks do not add up", "the locks of a wallet do not add up"), ("larger than its events say", "the locks of a wallet do not add up"), ("left without a known transfer", "the locks of a wallet do not add up"),
     ("two modes", "the locks of a wallet do not add up"), ("is more than", "the numbers of a wallet do not add up"),
     ("lock", "a lock could not be read"), ("gamma", "TAO that went into the pool past the trades could not be read"),
-    ("TAO value of the transfer", "what the owner put into a contract could not be valued"),
+    ("TAO value of the transfer", "a payment of the owner could not be valued"),
     ("without an amount", "the amount of a trade or transfer is not known"), ("moves", "the trades of a wallet could not be read"), ("sell to pay back", "the loan of a wallet could not be read"),
     ("holding of", "the holding of a wallet could not be read"), ("stake", "the holding of a wallet could not be read"), ("collateral", "the holding of a wallet could not be read"),
     ("window", "the start of the 30 or 180 days could not be read"),

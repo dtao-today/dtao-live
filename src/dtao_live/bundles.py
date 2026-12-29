@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .redact import clean
-from .contracts import final_keys, payout_contracts
+from .contracts import final_keys
 from .events import GAMMA_KEY
 from .former_owner import HOLDS, cut_moves
 from .model import BLOCKS_PER_DAY, Bundle, CheckValue, Cls, DayPart, Kind, LockPoint, Member, Move, PoolPath, PoolPoint, Result, SubnetId, View, WalletPoint
@@ -70,13 +70,24 @@ def carry_swaps(members: Sequence[Member], swaps: Swaps) -> tuple[list[Member], 
             chains[final[m.coldkey]][root] = windows
     keys: dict[str, Windows] = {}
     for f, by_root in chains.items():
-        later = {k for windows in by_root.values() for k in list(windows)[1:]}
+        later = {k for root, windows in by_root.items() for k in windows if k != root}
         keys[f] = {}
         for root, windows in by_root.items():
             for k, (lo, hi) in windows.items():
                 # the first key of all has no start: score.py finds its first receipt itself (a miner payout can come before the payment)
                 keys[f][k] = _join(keys[f].get(k), (0 if k == root and k not in later else lo, hi))
     return [dataclasses.replace(m, coldkey=final[m.coldkey]) if m in linked and final[m.coldkey] != m.coldkey else m for m in members], keys
+
+
+def joined_keys(rows: Iterable[Member], keys: Mapping[str, Windows], swaps: Swaps) -> dict[str, Windows]:
+    """the same with the wallets that swapped their key into one of the owner side: they are one wallet since, and all its trades are the owner side's own (RULES 10.17, 10.18 T-a)"""
+    out, side, names, into = dict(keys), {m.coldkey for m in rows if m.cls in SIDE}, {m.coldkey for m in rows}, dict[str, str]()
+    for _block, old, new in sorted(swaps, reverse=True):
+        if (new in side or new in into) and old not in names:
+            into[old] = into.get(new, new)
+    for old, ck in into.items():
+        out[ck] = {**out.get(ck, {ck: (0, None)}), old: (0, None)}
+    return out
 
 
 def rekey(moves: Iterable[Move], keys: Mapping[str, Windows]) -> dict[str, list[Move]]:
@@ -195,7 +206,7 @@ class Reads:
         return None
 
     def bundle(self, sid: SubnetId, members: Sequence[Member], swaps: Swaps, moves: MovesFn, day_parts: Sequence[DayPart] = (),
-               path: PoolPath | None = None, worth: Callable[[SubnetId, list[Move]], dict[tuple[int, int], int]] | None = None) -> Bundle:
+               path: PoolPath | None = None) -> Bundle:
         """`members` = every row of the subnet number; rows of an earlier registration, not yet valid or closed are left out"""
         nu, info = str(sid.netuid), self.doc["subnets"][str(sid.netuid)]
         if self.sids[sid.netuid] != sid:
@@ -208,18 +219,15 @@ class Reads:
             missing["owner"] = why
         if not day_parts:
             missing["day_parts"] = "day parts not given"
-        got, side = moves_of(sid, self.block, rows, keys, moves), {m.coldkey for m in rows if m.cls in (Cls.OWNER_KEY, Cls.CONTROLLED, Cls.ROUTER, Cls.PENDING)}
-        contracts = payout_contracts(rows)
-        last = final_keys(s for s in swaps if s[0] <= self.block) if contracts else {}
-        ours, no_put = {last.get(ck, ck) for ck in side}, {x.coldkey for x in rows if x.cls is Cls.ROUTER} | contracts
-        puts = [m for c in sorted(contracts) for m in got.get(c, ()) if m.kind is Kind.XFER_IN and m.peer and m.peer not in no_put and last.get(m.peer, m.peer) in ours]
+        done = [s for s in swaps if s[0] <= self.block]
+        got = moves_of(sid, self.block, rows, joined_keys(rows, keys, done), moves)
         return Bundle(
             sid=sid, block=self.block, block_hash=self.block_hash,
             window_start={d: sid.reg_block if b is None else b for d, b in starts.items()},          # never started: since the registration
             owner_coldkey=info["owner_coldkey"], owner_hotkey=info["owner_hotkey"], pool=_pool(self.doc["pools"].get(nu)),
             pool_start={d: _pool(self.doc["pool_starts"][str(d)].get(nu)) for d in WINDOWS}, members=rows,
             wallets=dict(self._wallets.get(sid.netuid, {})), locks_on_owner=[LockPoint(**x) for x in self.doc["locks_on_owner"].get(nu) or ()],
-            moves=got, transfer_tao=worth(sid, puts) if worth and puts else {}, last_key=last, day_parts=list(day_parts), missing=missing, path=path,
+            moves=got, last_key=final_keys(done), swaps=done, day_parts=list(day_parts), missing=missing, path=path,
             opened=None if info.get("activation") is None else info["activation"] - 1)
 
 

@@ -10,7 +10,9 @@ Not held:
                                      certain already makes the score 0 in score.py.) For a subnet that is out its new checks are in doubt: all "pending"
   the pool was not read              there is no price either; the next cycle reads it again
   a new subnet's check               it has no score, but its last values of the last two hours stay in place of a check that could not be read
-  too old                            48 hours without a new settled score, or a held Owner cut lock that was worked out more than 36 hours ago. One message"""
+
+There is no time limit: the last settled score stays, with the date it is from, until there is a new one. Only one that was made with other rules than
+those of today ends after OTHER_RULES blocks: right after an update nothing goes blank because a read is still open, but it does not stand beside the new rules for ever."""
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -19,14 +21,13 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from . import held_words, past
-from .cycle import KEEP_DAILY, TOO_OLD
 from .model import CheckValue, PoolPoint, Result, SubnetId, View
 from .score import RULES, null_results
 
 CHECKS = ("lock", "rug", "cut", "flow")
-HOLD_MAX = 14_400                    # blocks (48 h)
 COLUMN = {View.L30: "L", View.K30: "K", View.L180: "L180", View.K180: "K180"}          # the views as live.json calls them
-BY_RULE = (past.WHY, "former owner", "-day window start", "window has no blocks yet", "never started", "no new alpha in the window", TOO_OLD)
+BY_RULE = (past.WHY, "former owner", "-day window start", "window has no blocks yet", "never started", "no new alpha in the window")
+OTHER_RULES = 14_400                 # blocks (48 h) a score of older rules is held
 YOUNG_MAX = 600                      # blocks (2 h) a check of a subnet without a score is held
 NAMES = {View.L30: "30 days", View.L180: "180 days", View.K30: "30 days, Tracing off", View.K180: "180 days, Tracing off"}
 
@@ -47,7 +48,8 @@ class Shown:
     results: list[Result]
     withheld: dict[SubnetId, str]                                  # those that stay "pending"
     held: dict[tuple[SubnetId, View], Held] = field(default_factory=dict)
-    expired: dict[tuple[SubnetId, View], int] = field(default_factory=dict)              # held too long: "pending" now; the block of the last settled score
+    expired: dict[tuple[SubnetId, View], int] = field(default_factory=dict)              # made with older rules and held for too long: "pending" now; its block
+    used: set[int] = field(default_factory=set)                                          # every score block something held comes from: the clean-up leaves it
     fell: dict[tuple[SubnetId, View], str] = field(default_factory=dict)                 # a check got worse: "pending" now; why there is no new score
     raw: dict[tuple[SubnetId, View], str] = field(default_factory=dict)                  # the code's own reason of a held or fallen view: for the owner's message, never public
 
@@ -55,7 +57,7 @@ class Shown:
         """for the owner: alert key -> (what is missing in plain words, the block of the last settled score). One key for each subnet; the worst one when its views differ"""
         out: dict[str, tuple[str, int | None]] = {}
         for sid in {s for s, _v in self.expired}:
-            out[f"expired:{sid.netuid}"] = "there was no settled score for more than 36 hours", min(b for (s, _v), b in self.expired.items() if s == sid)
+            out[f"expired:{sid.netuid}"] = "its last score was made with the rules before this version, and there was no new one for 48 hours", min(b for (s, _v), b in self.expired.items() if s == sid)
         for sid in {s for s, _v in self.fell} - {s for s, _v in self.expired} - set(skip):
             views = [v for s, v in self.fell if s == sid]
             raw = self.raw.get((sid, views[0]))
@@ -116,11 +118,6 @@ def worse(new: Result, old: Result) -> bool:
     return any(g is not None and g < old.grade for g in (getattr(new, k).grade for k in CHECKS))
 
 
-def too_old(old: Result, block: int, checks: Iterable[str]) -> bool:
-    cut = (old.cut.as_of or old.block) if "cut" in checks and old.cut.value is not None else None          # the snapshot's own results name no daily block
-    return block - old.block > HOLD_MAX or (cut is not None and block - cut > KEEP_DAILY)
-
-
 def shown(block: int, results: Iterable[Result], withheld: Mapping[SubnetId, str], pools: Mapping[int, PoolPoint | None], store: Store, unread: Collection[SubnetId] = ()) -> Shown:
     """`unread`: subnets whose pool was not read at the block"""
     out, results = Shown([], dict(withheld)), list(results)
@@ -138,10 +135,16 @@ def shown(block: int, results: Iterable[Result], withheld: Mapping[SubnetId, str
     return out
 
 
+def outlived(old: Result, new: Result, block: int) -> bool:
+    return old.rules != new.rules and block - old.block > OTHER_RULES
+
+
 def _whole(out: Shown, block: int, r: Result, withheld: Mapping[SubnetId, str], store: Store) -> Result:
     old = None if by_rule(r.why_unrated) else store.last_with(r.sid, r.view, r.block, "grade")
-    if old is not None and too_old(old, block, CHECKS):
-        out.expired[r.sid, r.view], old = old.block, None
+    if old is not None:
+        out.used.add(old.block)
+        if outlived(old, r, block):
+            out.expired[r.sid, r.view], old = old.block, None
     if old is not None and not worse(r, old):
         out.held[r.sid, r.view] = Held(("score",), old.block, public(r.why_unrated))
         out.raw[r.sid, r.view] = r.why_unrated or ""
@@ -166,7 +169,8 @@ def _checks(out: Shown, block: int, r: Result, store: Store, unrated: bool = Fal
     for k in CHECKS:
         c: CheckValue = getattr(r, k)
         if c.value is None and not by_rule(c.why_null) and (old := store.last_with(r.sid, r.view, r.block, k, unrated)) is not None \
-                and not too_old(old, block, (k,)) and not (unrated and block - old.block > YOUNG_MAX):
+                and not outlived(old, r, block) and not (unrated and block - old.block > YOUNG_MAX):
+            out.used.add(old.block)
             had = out.held.get((r.sid, r.view))
             out.held[r.sid, r.view] = Held((*(had.what if had else ()), k), min(old.block, had.block if had else old.block), had.why if had else public(c.why_null))
             out.raw.setdefault((r.sid, r.view), c.why_null or "")

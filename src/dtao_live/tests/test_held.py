@@ -73,7 +73,7 @@ def test_a_check_that_is_missing_next_to_a_zero_is_filled(scored):
 
 @pytest.mark.parametrize(("why", "rule"), [
     ("new", True), ("cut: former owner X is an owner key from block 5 on, inside the window", True), ("cut: no 30-day window start", True),
-    ("cut: the daily value of block 5 is older than 36 hours", True), ("a possible link is not settled: X", False), ("rug: the list has a new gap", False),
+    ("cut: the daily value of block 5 is older than 36 hours", False), ("a possible link is not settled: X", False), ("rug: the list has a new gap", False),
     ("withheld: X holds less", False), (None, False)])
 def test_what_the_rules_decide_is_not_held(why, rule):
     assert by_rule(why) is rule
@@ -136,20 +136,45 @@ def test_how_long_the_proof_of_the_large_holders_is_carried():
     assert CY.still_proven(circ, 7200, circ) and not CY.still_proven(circ, 7200, int(0.95 * circ))       # alpha was burned: the line came down
 
 
-def test_a_held_score_ends_after_two_days(scored, monkeypatch):
+def test_a_held_score_stays_with_its_date_until_there_is_a_new_one(scored):
+    """no end after 48 hours"""
     w = scored
     good = w.chain.head
     w.state.stake[1002][2] -= 30_000 * RAO
     w.step(seconds=700)
     assert {v: (h["what"], h["block"]) for v, h in w.live()["subnets"]["2"]["held"].items()} == dict.fromkeys(("L", "K", "L180", "K180"), ("score", good))
     assert "held" not in w.live()["subnets"]["1"]
-    monkeypatch.setattr(H, "HOLD_MAX", 25)
-    w.step(seconds=700)                                                         # 20 blocks old: still held
-    assert w.show(2)["v"] is not None and w.svc.shown.expired == {}
-    w.step(seconds=700)
-    assert w.show(2)["v"] is None and "held" not in w.live()["subnets"]["2"] and w.live()["subnets"]["2"]["price"] == 0.05 and w.svc.shown.held == {}
-    w.step(seconds=700)
-    assert len([t for t in w.said if t.startswith("expired:2: ")]) == 1 and w.svc.shown.problems()["expired:2"][1] == good and "held:2" not in w.alerts.open()
+    w.now += 5 * 86_400
+    w.step(blocks=600, seconds=700)
+    x = w.live()["subnets"]["2"]
+    assert w.show(2)["v"] is not None and x["show"]["s"] is not None and x["price"] == 0.05 and x["held"]["L"]["block"] == good and "held:2" in w.alerts.open()
+
+
+def test_many_old_scores_at_once_are_a_message_with_a_sound(scored):
+    """one subnet that waits is silent; when a fifth of them stand still, something is broken"""
+    from dtao_live import alert_texts as T
+    w = scored
+    held = H.Held(("score",), 5, "x")
+    w.svc.shown.held = {(SubnetId(1, REG), View.L30): held}
+    w.svc.blocked()
+    assert "mass:held" not in w.alerts.open()
+    w.svc.shown.held = {(SubnetId(n, REG), View.L30): held for n in (1, 2)}
+    w.svc.blocked()
+    assert w.alerts.open()["mass:held"].text == "2 of 6 subnets: SN1, SN2"
+    assert T.rule("mass:held").wait == 3 * 3600 and T.asks(T.Fact("mass:held", "", 0.0)) and not T.asks(T.Fact("held:1", "", 0.0))
+
+
+def test_the_clean_up_leaves_the_last_settled_score(scored):
+    w = scored
+    good = w.chain.head
+    w.state.stake[1002][2] -= 30_000 * RAO
+    for _ in range(4):
+        w.step(seconds=700)
+    assert {h.block for h in w.svc.shown.held.values()} == {good}
+    w.svc.clean_to = iter(())
+    w.svc.clean()
+    kept = {b for b, in w.source.store.conn.execute("SELECT block FROM score_read WHERE keep").fetchall()}
+    assert good in kept
 
 
 def result(old, block, grades, **k):
@@ -179,7 +204,7 @@ def test_a_check_that_got_worse_ends_the_hold(old, grades, held):
     """an owner who sells everything next to one undecided wallet must not keep the old score"""
     new = result(old, 100_300, grades)
     got = SV.shown(new.block, [new], {}, {}, Past(old))
-    assert bool(got.held) is held and got.results[0].grade == (3 if held else None) and got.expired == {}
+    assert bool(got.held) is held and got.results[0].grade == (3 if held else None)
     assert bool(got.fell) is not held and ("fell:1" in got.problems()) is not held and got.problems({SID}) == {}
     if not held:
         assert got.results == [new]                                              # what we know is shown, the score says "pending"
@@ -196,12 +221,23 @@ def test_an_unread_pool_is_not_held(old):
     assert SV.shown(new.block, [new], {SID: "the pool could not be read"}, {}, Past(old), [SID]).held == {}
 
 
-def test_the_hold_ends_with_the_age_of_its_daily_value(old):
-    last_day = 99_000 + CY.KEEP_DAILY
-    for block, held in ((last_day, True), (last_day + 1, False)):
-        new = result(old, block, (5, 5, None, 5))
-        got = SV.shown(block, [new], {}, {}, Past(old))
-        assert bool(got.held) is held and bool(got.expired) is not held
+def test_the_age_of_its_daily_value_ends_no_hold(old):
+    for block in (99_000 + CY.KEEP_DAILY, 99_000 + 40 * CY.KEEP_DAILY):
+        got = SV.shown(block, [result(old, block, (5, 5, None, 5))], {}, {}, Past(old))
+        assert got.held[SID, View.L30].block == old.block and got.results[0].grade == 3
+
+
+@pytest.mark.parametrize(("rules", "age", "held"), [("7.2", H.OTHER_RULES, True), ("7.2", H.OTHER_RULES + 1, False), (None, 100 * H.OTHER_RULES, True)])
+def test_a_score_of_older_rules_ends_after_two_days_one_of_the_same_rules_never(old, rules, age, held):
+    """right after an update nothing goes blank, and nothing of the rules before stands beside the new ones for ever"""
+    seeded = replace(old, rules=rules or old.rules, cut=CheckValue(9.0, 4))
+    new = replace(result(old, old.block + age, (5, 5, None, 5)), rules="new" if rules else old.rules)
+    got = SV.shown(new.block, [new], {}, {}, Past(seeded))
+    assert bool(got.held) is held and bool(got.expired) is not held and got.used == {old.block}
+    assert ("expired:1" in got.problems()) is not held and got.results[0].grade == (3 if held else None)
+    check = replace(new, grade=1, why_unrated=None)                               # one check that is missing in a score that is there
+    got = SV.shown(new.block, [check], {}, {}, Past(seeded))
+    assert (got.results[0].cut.value is not None) is held
 
 
 def test_several_older_checks_name_the_lowest_block(old):
@@ -210,6 +246,7 @@ def test_several_older_checks_name_the_lowest_block(old):
     new = replace(result(old, 100_300, (0, None, 4, None)), grade=0, why_unrated=None)
     got = SV.shown(new.block, [new], {}, {}, Past(older, newer))
     assert got.held[SID, View.L30] == H.Held(("rug", "flow"), 99_500, "not available at this block") and got.results[0].rug.value == 7.0
+    assert got.used == {99_500, 99_900}, "the clean-up leaves both"
 
 
 @pytest.mark.parametrize(("sign", "text", "rule"), [("fresh_start", "former owner", True), ("owner_key_read", "an owner key was added", False)])
@@ -317,12 +354,6 @@ def test_the_audit_shows_life(scored, monkeypatch):
     n = len(beats)
     w.svc.wait(5)
     assert len(beats) == n + 1
-
-
-def test_a_held_cut_lock_of_the_snapshot_ages_from_its_own_block(old):
-    seeded = replace(old, cut=CheckValue(9.0, 4))                                # no daily block in it
-    for block, held in ((old.block + CY.KEEP_DAILY, True), (old.block + CY.KEEP_DAILY + 1, False)):
-        assert bool(SV.shown(block, [result(old, block, (5, 5, None, 5))], {}, {}, Past(seeded)).held) is held
 
 
 def test_accounts_of_an_undecoded_event_in_both_spellings():

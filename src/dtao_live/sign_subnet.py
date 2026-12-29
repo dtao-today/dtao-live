@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from .detect import RULES, Act, Life, Links, MovesFn, Need, Swap, TaoFn, is_keyless
 from .model import Kind, Member, Move, SubnetId, TaoTransfer
-from .owner_links import Era, Owners, same_party
+from .owner_links import Era, Owners, earlier_keys, same_party
 from .payout_status import Judged, Span
 
 _SIGNS_DIR = str(Path(__file__).resolve().parents[2] / "rules")
@@ -38,7 +38,7 @@ class SignInputs:
     contract_reads: Mapping[str, bool] = field(default_factory=dict)          # "coldkey|block" -> was it one at the block
     key_spans: Mapping[str, Sequence[Span]] = field(default_factory=dict)     # wallet -> when it was an owner key (PgSource.key_spans)
     judged: Judged | None = None                                   # kept between two searches
-    no_keys: frozenset[str] = frozenset()                          # never were owner keys (old_proxies.py): what rests on their transfers ends
+    no_keys: frozenset[str] = frozenset()                          # count as no owner keys from the start (PgSource.no_keys): what rests on their transfers ends
 
 
 OWN_ACTS = (Kind.SELL, Kind.XFER_OUT, Kind.UNRESOLVED)
@@ -68,6 +68,7 @@ class Subnet:
         self.was_router: Mapping[str, Member] = {}              # the open ROUTER rows
         self.shown: set[str] = set()                            # those among them whose row was made or tested under this rule
         self.acts: Mapping[str, tuple[Act, ...]] = {}           # their recorded transactions
+        self.began: Mapping[str, int] = {}                      # from which block they, and the routers, are linked by their row
         self.lost: set[str] = set()                             # wallets that were controlled here once and are not now
         self.kept: dict[str, str] = {}                          # held, and it stays without a sign shown now -> why
         self.asked: set[Need] = set()                           # the reads that would decide those
@@ -79,6 +80,7 @@ class Subnet:
         self.barred = same_party(x.exchanges or (), self.swaps)      # they carry no sign at all
         self.swap_rows = [(x.block, x.old, x.new) for x in self.swaps]
         self.swapped = {k for _, a, b in self.swap_rows for k in (a, b)}
+        self.known_to: dict[str, int] = {}                      # wallet -> it is looked at as if no later swap had happened (detect_signs._sign)
         self.grow(())
 
     def add_routers(self, more: Iterable[str]) -> None:
@@ -116,11 +118,12 @@ class Subnet:
         return active(w for w in got if not is_keyless(w))
 
     def windows(self, w: str) -> dict[str, int | None]:
-        """the keys whose history is this wallet's (10.18) -> the block it ends: the keys it was swapped from, up to their swap, and itself. A swap
+        """the keys whose history is this wallet's (10.18) -> the block it ends: the keys it was swapped from, up to their last swap, and itself. A swap
         moves the whole holding without a transfer event, so alpha an earlier key bought came in too."""
         if w not in self.swapped:
             return {w: None}
-        return {old: block for block, old in RULES.predecessors(self.swap_rows, w, 0)} | {w: None}
+        to = self.known_to.get(w, self.hi)
+        return {old: block for block, old in earlier_keys([x for x in self.swap_rows if x[0] <= to], w)} | {w: None}
 
     def moves_of(self, w: str) -> list[Move]:
         win = self.windows(w)

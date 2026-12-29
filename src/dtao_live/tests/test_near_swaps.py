@@ -154,6 +154,69 @@ def test_a_chain_of_coldkey_swaps_is_followed_to_its_end_and_after_a_restart(w):
     assert ck(Z) in swapped(w, "ColdkeySwapped", old_coldkey=acc(Y), new_coldkey=acc(Z)).near[1] and ck(Z) in large(w)
 
 
+@pytest.mark.parametrize("paid", [True, False])
+def test_alpha_that_comes_to_an_old_address_behind_its_swap_counts_with_the_new_key(w, paid):
+    """6% at the new key and 5% that came to the old address afterwards are one wallet of 11% (RULES 10.3.2). Neither address is near the line by itself, so nothing else asks for them"""
+    m = begin(w, 60_000, wallets=1)
+    m.swap_coldkey(X, Z)
+    assert ck(Z) not in swapped(w, "ColdkeySwapped", old_coldkey=acc(X), new_coldkey=acc(Z)).near[1] and ck(Z) not in large(w)
+    m.stake[X], m.place[X], m.owns[100_000 + X] = {1: (50_000 if paid else 20_000) * RAO}, 100_000 + X, X
+    m.owns[NEW_HK], m.place[Z] = Z, NEW_HK
+    m.wallets = [*m.wallets, X]
+    w.chain.events[w.chain.head + 3] = [event("StakeAdded", acc(X), acc(100_000 + X), 5, (50_000 if paid else 20_000) * RAO, 1, 0)]
+    w.step()
+    assert (ck(Z) in large(w)) is paid and ck(X) not in large(w)
+    w.svc.cycle.hotkeys.on = whole(m).on
+    for deep in (True, False):                                           # a new proof, in which both are under the line of 8%, and a cycle that carries it: nobody watches them any more
+        w.step(deep=deep)
+        st = w.svc.outcome.state
+        assert bool(st.near_proof[1].get("carried")) is not deep and not {ck(X), ck(Z)} & {*st.near[1]} and w.states.not_ok() == {}
+        assert (ck(Z) in large(w)) is paid and ck(X) not in large(w)
+
+
+@pytest.mark.parametrize("deep", [True, False])
+def test_an_unread_address_of_a_wallet_near_the_line_gives_no_value(w, deep, monkeypatch):
+    """6% and 5% of one wallet, and the old address does not answer once: no value and a reason, never a value without the wallet, and it is asked for again"""
+    m = begin(w, 60_000, wallets=1)
+    m.swap_coldkey(X, Z)
+    swapped(w, "ColdkeySwapped", old_coldkey=acc(X), new_coldkey=acc(Z))
+    m.stake[X], m.place[X], m.owns[100_000 + X] = {1: 50_000 * RAO}, 100_000 + X, X
+    m.owns[NEW_HK], m.place[Z], m.wallets = Z, NEW_HK, [*m.wallets, X]
+    w.chain.events[w.chain.head + 3] = [event("StakeAdded", acc(X), acc(100_000 + X), 5, 50_000 * RAO, 1, 0)]
+    w.step()
+    w.svc.cycle.hotkeys.on = whole(m).on
+    w.step(deep=True)
+    assert ck(Z) in large(w)
+    real = cycle.read_state
+
+    def torn(*a, **k):
+        st = real(*a, **k)
+        st.wallets[1, ck(X)], st.missing[f"wallet:1:{ck(X)}"] = None, "stake not read"
+        return st
+    monkeypatch.setattr(cycle, "read_state", torn)
+    w.step(deep=deep)
+    st = w.svc.outcome.state
+    assert st.near[1] is None and ck(X) in st.missing["near:1"]
+    monkeypatch.setattr(cycle, "read_state", real)
+    w.step(deep=True)
+    assert w.svc.outcome.state.near[1] is not None and ck(Z) in large(w)
+
+
+def test_after_a_restart_the_addresses_of_a_wallet_near_the_line_are_still_asked_for(w):
+    m = begin(w, 60_000, wallets=1)
+    m.swap_coldkey(X, Z)
+    swapped(w, "ColdkeySwapped", old_coldkey=acc(X), new_coldkey=acc(Z))
+    m.stake[X], m.place[X], m.owns[100_000 + X] = {1: 50_000 * RAO}, 100_000 + X, X
+    m.owns[NEW_HK], m.place[Z], m.wallets = Z, NEW_HK, [*m.wallets, X]
+    w.chain.events[w.chain.head + 3] = [event("StakeAdded", acc(X), acc(100_000 + X), 5, 50_000 * RAO, 1, 0)]
+    w.step()
+    w.svc.cycle.hotkeys.on = whole(m).on
+    w.step(deep=True)
+    w.svc.cycle.held.clear()
+    w.step()
+    assert w.svc.outcome.state.near_proof[1].get("carried") and ck(Z) in large(w)
+
+
 @pytest.mark.parametrize("name", ["HotkeySwapped", "HotkeySwappedOnSubnet"])
 def test_a_hotkey_swap_changes_no_holding_while_the_proof_is_carried(w, name, monkeypatch):
     m = begin(w, 75_000)

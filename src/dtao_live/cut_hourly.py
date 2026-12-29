@@ -19,16 +19,17 @@ from dataclasses import replace
 from typing import Any
 
 from . import cut as C
-from .cut_days import Day, Who, World, edges, first_day, outdated, uncovered
+from .cut_days import AGAIN, Day, Who, World, edges, first_day, outdated, uncovered
 from .cut_gone import Gone
-from .cut_live import WINDOWS, DailyChecks, DbEvents, covers_of, settled_for, unknown_start
+from .cut_live import WINDOWS, DailyChecks, DbEvents, TrailWaits, covers_of, settled_for, trail_waits, unknown_start
 from .cut_reads import DAY, GRID, HOUR, LOCKS, STAKE, NotRead, Values, day_point, grid, hour_point
 from .cut_values import read_stake_rows, read_wallet_locks
+from .ledger_feed import NOT_READ
 from .model import Bundle, CheckValue, DayPart, Kind, Member, SubnetId, View
 from .nodes import Node
 from .reads import ReadError
 from .redact import clean
-from .score import RULES, Missing, flow_check, paid_ledger, sets_of
+from .score import RULES, Missing, flow_check, sets_of
 from .uids import was_miner
 
 log = logging.getLogger("dtao.hourly")
@@ -113,7 +114,7 @@ class HourlyChecks(DailyChecks):
 
     def _world(self, block: int, sids: Iterable[SubnetId]) -> World:
         sids = list(sids)
-        w = World(self._held(), DbEvents(self.source, block), {s.netuid: self._who(s, block) for s in sids}, {}, hubs=self.hubs, keep_rates=self.cheap_links)
+        w = World(self._held(), DbEvents(self.source, block), {s.netuid: self._who(s, block) for s in sids}, {}, hubs=self.hubs, before=self._before(sids, block), keep_rates=self.cheap_links)
         w.miner_reads = {k: v for s in sids for k, v in self.points.miner_reads(s.netuid).items()}
         return w
 
@@ -148,7 +149,7 @@ class HourlyChecks(DailyChecks):
             last = max(a, min(self.points.hour_cursor() or 0, cursor))
             for s, x in since.items():                                  # who earned at the points read so far; the hour reads what is missing here
                 day = (s, max(a, x), max(last, x))
-                if all(w.values.has(y, f"OH|{ck}") for y in day[1:] for ck in w.who[s.netuid].read) and self._earners_known(w, day):
+                if all(w.values.has(y, f"OH|{ck}") for y in day[1:] for ck in w.who_at(s.netuid, *day[1:]).read) and self._earners_known(w, day):
                     days.append(day)
             for plan in self._grid_plans(w, days, lambda n: [x for x in w.points(n, a, cursor)[:-1] if x > self.collected]):
                 if not self._read(plan, w, go_on):
@@ -273,11 +274,11 @@ class HourlyChecks(DailyChecks):
         locks, starts = {x for s, *ends in days.values() for x in ends if x != w.born.get(s.netuid)}, set[int]()
         for s in todo:
             xs, past = self._starts(s, h), self._shipped(w, s, self._past(s, self._starts(s, h), a))
-            old = [p for p in past if outdated(p, w.who[s.netuid])]
+            old = [p for p in past if outdated(p, w.who_at(s.netuid, p.from_block, p.to_block))]
             late[s] = [(s, p.from_block, p.to_block) for p in old]
-            if any(uncovered(p, w.who[s.netuid])[0] for p in old):
+            if any(uncovered(p, w.who_at(s.netuid, p.from_block, p.to_block))[0] for p in old):
                 slow.add(s)
-            starts |= {p.from_block for p in past if any(p.from_block <= x < p.to_block for x in xs) and unknown_start(p, w.who[s.netuid])}
+            starts |= {p.from_block for p in past if any(p.from_block <= x < p.to_block for x in xs) and unknown_start(p, w.who_at(s.netuid, p.from_block, p.to_block))}
         if not self._open_days(w, {s: [day] for s, day in days.items()}, locks, go_on):
             return None
         if not self._check_locks(w, todo, h, go_on):
@@ -362,17 +363,17 @@ class HourlyChecks(DailyChecks):
         again |= filled
         b = self.source.bundle(s, h)
         b.lock_life = self.source.locks.proven(b.lock_life, s, h) if b.lock_life else None
-        b.day_parts = [*(again.get(p.from_block, p) for p in past), *firsts, *(p for p in made if p.to_block == h)]
+        b.day_parts = self._days_for(w, b, [*(again.get(p.from_block, p) for p in past), *firsts, *(p for p in made if p.to_block == h)])
         b.missing.pop("day_parts", None)
         b.members = self._counted(b)
         cut, core, covers = self._judged(w, b)
         if whole and any(x.value is None for per in (cut, core) for x in per.values()):
             return False
+        if any(trail_waits(x) for per in (cut, core) for x in per.values()) and self.tries.get((h, s), 0) + 1 < TRIES:
+            raise TrailWaits(NOT_READ)                                  # the next pass has it
         with self.points.conn.transaction():
             self.points.add_day_parts(list(again.values()))
-            for v in View:
-                for name, value in (("cut", cut[v]), ("core_flow", core[v])):
-                    self.points.keep_check(s, v, name, h, value, "hourly", covers)
+            self._keep_checks(s, h, cut, core, "hourly", covers)
         self._ends.pop(s, None)
         self.gaps.pop(s.netuid, None)
         if (null := next((c.why_null for c in cut.values() if c.grade is None), None)) is not None:
@@ -401,21 +402,23 @@ class HourlyChecks(DailyChecks):
     # ---- where the windows start
     def _first_days(self, w: World, s: SubnetId, past: Sequence[DayPart], xs: Iterable[int]) -> tuple[list[DayPart], dict[int, DayPart]]:
         """(the pieces of the days in which the windows start, those days with the states they lacked)"""
-        who, out, filled = w.who[s.netuid], [], dict[int, DayPart]()
+        out, filled = [], dict[int, DayPart]()
         for x in xs:
             p = next((p for p in past if p.from_block <= x < p.to_block), None)
             if p is None:
                 continue
             p = filled.get(p.from_block, p)
-            more = edges(w, s, p.from_block, "start") if unknown_start(p, who) and self._locks(w, p.from_block) else {}
+            who = w.who_at(s.netuid, p.from_block, p.to_block)
+            more = edges(w, s, p.from_block, "start", who) if unknown_start(p, who) and self._locks(w, p.from_block) else {}
             more |= self._router_ends(w, s, p)
             if more:
                 p = filled[p.from_block] = replace(p, parts=dict(p.parts) | more)
             if x == p.from_block:
                 continue
             t = first_day(w, p, x)
+            who = w.who_at(s.netuid, x, p.to_block)
             if unknown_start(t, who) and self._locks(w, x):                  # an event of the day without its amount: ask the chain for the locks at the start
-                t = replace(t, parts=dict(t.parts) | edges(w, s, x, "start"))
+                t = replace(t, parts=dict(t.parts) | edges(w, s, x, "start", who))
             out.append(t)
         return out, filled
 
@@ -440,7 +443,7 @@ class HourlyChecks(DailyChecks):
                             continue
                         self._keep(x, got)
                         w.values.by.setdefault(x, {}).update(got)
-                    out |= {k: v for k, v in edges(w, s, x, which).items() if k == name}
+                    out |= {k: v for k, v in edges(w, s, x, which, w.who_at(s.netuid, p.from_block, p.to_block)).items() if k == name}
         return out
 
     def cut_settings(self) -> dict[int, float]:
@@ -460,6 +463,11 @@ class HourlyChecks(DailyChecks):
             self.locks_read = b.block
         if self.locks_read == b.block:
             b.lock_life = self.source.locks.life(b.sid, b.block)
+        if {x[0] for x in cut.values()} == {x[0] for x in core.values()}:
+            return self._acts(b, cut, core)
+        return self._acts(b, cut, cut)[0], self._acts(b, core, core)[1]         # one of them was held back at the last hour (cut_live.py): each goes on from its own block
+
+    def _acts(self, b: Bundle, cut: Kept, core: Kept) -> tuple[Kept, Kept]:
         sid, blocks = b.sid, {x[0] for x in (*cut.values(), *core.values())}
         if len(blocks) != 1 or set(cut) != set(View) or set(core) != set(View):
             return _marked(cut, acts_wait=1), _marked(core, acts_wait=1)
@@ -481,6 +489,8 @@ class HourlyChecks(DailyChecks):
             return cut, core
         covers = next(iter(cut.values()))[2] or {}
         try:
+            if any(AGAIN in p.parts for p in self._days_of(b, h, who)[1]):       # payouts to be worked out again (paid_miners.py): the value of H is right, one of these days is not
+                return _marked(cut, acts_wait=1), _marked(core, acts_wait=1)
             new, flow, settled = self._with_acts(b, who, now, end, h)
         except (ReadError, NotRead, Missing, RULES.MissingInput) as e:
             log.warning("SN%s trades and locks up to %s: %s", sid.netuid, b.block, clean(str(e))[:200])
@@ -511,16 +521,17 @@ class HourlyChecks(DailyChecks):
         """the days up to H, the one that ends at H included (cut_epochs.py has another one there)"""
         return self.points.day_parts(sid, lo, h)
 
-    def _days_of(self, sid: SubnetId, h: int, who: Who) -> tuple[dict[int, int], list[DayPart]]:
+    def _days_of(self, b: Bundle, h: int, who: Who) -> tuple[dict[int, int], list[DayPart]]:
         """(window starts, the days up to H as the windows of H need them), kept until the next hour: 180 days are half a second to load"""
+        sid = b.sid
         if (had := self._days.get(sid)) is None or had[0] != (h, who):
             assert self._events is not None
-            w = World(self._held(), self._events, {sid.netuid: who}, self.points.miner_reads(sid.netuid), hubs=self.hubs)
+            w = World(self._held(), self._events, {sid.netuid: who}, self.points.miner_reads(sid.netuid), hubs=self.hubs, before=self._before([sid], b.block))
             first = self.points.first_day(sid) or h
             starts = {n: max(h - n * DAY, first) for n in WINDOWS}
             past = [p for p in self._rows(sid, min(starts.values()) - DAY, h) if p.to_block > min(starts.values())]
             firsts, filled = self._first_days(w, sid, past, sorted(set(starts.values())))
-            had = (h, who), starts, [*(filled.get(p.from_block, p) for p in past), *firsts]
+            had = (h, who), starts, self._days_for(w, b, [*(filled.get(p.from_block, p) for p in past), *firsts])
             self._days = {s: x for s, x in self._days.items() if x[0][0] >= h} | {sid: had}
         return had[1], had[2]
 
@@ -559,15 +570,14 @@ class HourlyChecks(DailyChecks):
                            side=who.read, lock_wallets=who.everyone)
         stakes = {f"router_balance:{r}": None if (x := b.wallets.get(r)) is None else float(x.alpha) for r in day._routers()}
         tail = replace(tail, parts=dict(tail.parts) | {k: v for k, v in paid.items() if not k.startswith("router_balance")} | stakes)
-        starts, days = self._days_of(b.sid, h, who)
+        starts, days = self._days_of(b, h, who)
         gone = now.everyone - who.everyone
         passed = {(ck, m.block, m.event_idx) for ck in who.everyone for m in b.moves.get(ck, ()) if m.kind is Kind.XFER_IN and m.peer in gone}       # what these sent on to a wallet of the hour waits too
         at_n = replace(b, window_start=starts, day_parts=[*days, tail], missing={k: v for k, v in b.missing.items() if k != "day_parts"},
                        members=[replace(m, evidence=tuple(e for e in m.evidence if (m.coldkey, *e) not in passed)) for m in b.members if m.coldkey not in gone])
         s, s_now = sets_of(at_n), sets_of(b)
-        ledger, ledger_now = _ledger(at_n, s), _ledger(b, s_now)
-        cut = {v: C.owner_cut_lock(at_n, v, s, ledger) for v in View}
-        core = {v: C.core_flow(at_n, v, flow_check(b, v, s_now, ledger_now), s) for v in View}
+        cut = {v: C.owner_cut_lock(at_n, v, s) for v in View}
+        core = {v: C.core_flow(at_n, v, flow_check(b, v, s_now), s) for v in View}
         return cut, core, settled_for(at_n, cut, w.miner_reads)
 
 
@@ -578,13 +588,6 @@ def _marked(kept: Kept, value: Callable[[View, CheckValue], CheckValue] = lambda
         x = value(v, was)
         out[v] = h, replace(x, as_of=h, parts=dict(x.parts) | part), c if covers is None else dict(covers)
     return out
-
-
-def _ledger(b: Bundle, s: Any) -> Any:
-    try:
-        return paid_ledger(b, s)
-    except (Missing, RULES.MissingInput):
-        return None                                                         # the views that need it say so
 
 
 def _as_before(now: Who, covers: Mapping[str, Any]) -> Who | None:

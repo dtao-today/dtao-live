@@ -1,7 +1,7 @@
 # Installing dtao-live
 
-**Not proven yet:** the scoring code is that of release 0.2.15 of the backend of https://dtao.today. The short test ran through once, with
-the code of 0.2.13 and without containers. The steps for the whole past ran one by one, partly with helper scripts
+**Not proven yet:** the scoring code is that of release 0.2.16 of the backend of https://dtao.today. The short test ran through twice, on
+26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15, both times without containers. The steps for the whole past ran one by one, partly with helper scripts
 ([below](#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet, and some times below are
 estimates. Reports are welcome, with the last lines of the log:
 https://github.com/dtao-today/dtao-live/issues
@@ -15,8 +15,8 @@ the outside.
   user namespaces are not supported.
 - **Disk:** 60 GB free, better an SSD. About 20 GB are used after the start. It grows with every block (an estimate: 1 to 2 GB a
   month).
-- **Chain, present:** nothing extra, the archive node does it. Better a node of your own. Following the chain takes about 2
-  requests a second.
+- **Chain, present:** a second node, because the free archive node refuses too many requests for this (tried on 28 December 2026: no values). The
+  settings name the free public node for the present; no account is needed. Better a node of your own. Following the chain takes about 2 requests a second.
 - **Chain, past:** an **archive node**, about 250,000 requests. The public one slows down after a while (measured: 0.4 to 1.6 a
   second for old blocks), so it takes 2 to 7 days. With an archive node of your own or a paid one: 5 to 14 hours.
 - **Chain, meanwhile:** the chain goes on while the past is fetched. The last step takes these blocks from SQD too, up to about 4
@@ -37,8 +37,12 @@ service that follows the chain, the page. It works on the subnets that were regi
   Keep 10 GB free.
 - **Time with a paid archive node or your own:** about an hour, when SQD is not busy. Measured: 80 minutes, 39 of them waiting for SQD (our own
   run below).
-- **Time with the free public archive node:** about 5 to 6 hours. This is an estimate from the first 100 minutes of a run on 28 December 2026: that
-  node answered only about 0.5 requests a second for old blocks.
+- **Time with the free public nodes:** about 5 hours. Measured on 28 December 2026 with version 0.2.15 from this repository, without containers: 4 hours
+  55 minutes for the past of 7 subnets, 23 of them for the events from SQD, with 10,267 requests. The last step stopped at
+  first, because the free archive node refused requests. With the two free nodes and the changes of 0.2.16 it read 846 missing blocks and made the first
+  values of all 7 subnets in 13 minutes, on the evening of the same day. The service followed the chain for 25 minutes, each value online 46 to 100 seconds after its block.
+- **When the archive node doesn't answer for 10 minutes,** a value of the open day that the present node no longer has is taken from the nearest block we have. The
+  log says how many and for which subnets, and the daily check reads them again. In that run it was 498 values of three subnets, for Owner cut lock and Core flow.
 - **When SQD is busy,** it takes longer. A short test never takes the events from the archive node, because that would be 200,000 requests.
 - **Our own run** (26 December 2026, version 0.2.13, before there was the step "locks"; 14 days, 6 requests a second to a paid archive node): 80 minutes to the first scores and 12,240
   requests, with one crash (`kill -9`) on the way. Then the service followed the chain for about 25 minutes, each score online about a
@@ -130,15 +134,12 @@ file has some. Differences you can expect:
 
 - wallets linked a few minutes before or after the site's file was made ("younger than the site's file", "whose file is newer"),
 - a miner that one of the two lists of miners has and the other not: both are made at different blocks,
-- Owner cut lock and Core flow by up to an hour of rewards: here both are worked out once an hour, on the site after every epoch
-  (`rewards_per_epoch` in `config/config.toml`). In our run above it was switched on and nothing differed; in an earlier one without
-  it Core flow of SN140 differed by about 2.7 TAO,
+- Owner cut lock and Core flow by up to an hour of rewards, when `rewards_per_epoch` in `config/config.toml` is off or not there: then both are
+  worked out once an hour, on the site after every epoch (Core flow of SN140 differed by about 2.7 TAO in an early test). Since 0.2.16 it is
+  on in a new installation,
 - Core flow of windows that reach back before 14 December 2026: the site read those old days at one to three points, this program
   reads every day at four. It matters where a subnet changed its payouts within such a day (SN136 in an earlier test of 20 days:
   12 TAO here, 6 there),
-- the price change of a subnet that does not trade yet: it is missing here,
-- one owner key of SN111 "only on the site": a former holder of a proxy on the owner account, which a new installation does not find
-  (README, Limits). It never had alpha there, so no value differs,
 - one controlled wallet of SN94 "only here" (5Ekb6dxT...): the earlier key of a wallet that both have (5CUo48Vu...). It was swapped
   in May 2026, before the 180 days begin, and holds nothing, so no value differs.
 
@@ -164,9 +165,8 @@ whether there is a new version. With `DTAO_SECOND_NODE` in `.env`, the first 600
 **The daily check** stops nothing either. When it finds a difference, it says so, reads the blocks again and is repeated every hour until
 it is clean. What you stop yourself with `docker/dtao.sh service hold scores "why"` stays so until `docker/dtao.sh service release scores`.
 
-**Once a month** make the lists of miners again. A wallet that became a miner since the last time is no link before that:
-
-    docker/dtao.sh facts
+**The lists of miners** that some links need are continued by the service; there is nothing to do. `docker/dtao.sh facts` makes them
+again from the chain, should you ever doubt them.
 
 **Update to a new version:** `git pull`, then `docker/dtao.sh start`. Your data stays; new tables are made at the start. If a
 version says that links must be worked out anew: `remove`, then `start`.
@@ -179,16 +179,36 @@ You need Python 3.12 and Postgres 14 or later with a local socket.
 2. Run `docker/init-db.sh` as the user postgres, with the path of `roles.sql` in it.
 3. Let your user sign in as `dtao_writer` and `dtao_migrate`. `docker/pg_hba.conf` shows the lines.
 
-Then:
+The same as commands, for a database of your own in the folder `/big/dtao`, run in the folder of this repository. Every user of the
+machine who can reach `/big/dtao/run` can then sign in, so keep that folder to yourself:
+
+    mkdir -p /big/dtao/run && chmod 700 /big/dtao/run
+    initdb --data-checksums --auth-local=trust --auth-host=reject -U postgres -D /big/dtao/db
+    printf "listen_addresses = ''\nwal_level = replica\nport = 5434\nunix_socket_directories = '/big/dtao/run'\n" >> /big/dtao/db/postgresql.conf
+    pg_ctl -D /big/dtao/db -l /big/dtao/db.log -w start
+    sed "s#< /roles.sql#< src/dtao_live/deploy/roles.sql#" docker/init-db.sh | PGHOST=/big/dtao/run PGPORT=5434 bash
+
+Then the program and its settings:
+
+    mkdir -p config && cp src/dtao_live/deploy/config.example.toml config/config.toml
+
+Edit `config/config.toml`:
+
+    dsn = "dbname=dtao user=dtao_writer host=/big/dtao/run port=5434"
+    data_dir = "/big/dtao/work"          # and publish_dir, status_dir, secrets_dir: folders of your own
+
+And run it:
 
     python3.12 -m venv .venv
     .venv/bin/pip install --require-hashes -r src/dtao_live/deploy/requirements.lock
-    mkdir -p config && cp src/dtao_live/deploy/config.example.toml config/config.toml      # set the paths and the dsn
     export PYTHONPATH=src:rules DTAO_FACTS=$PWD/facts
     .venv/bin/python -m dtao_live.bootstrap run --config config/config.toml
     .venv/bin/python -m dtao_live.service once --deep --config config/config.toml
     .venv/bin/python -m dtao_live.service run --config config/config.toml
     .venv/bin/python viewer/serve.py PUBLISH_DIR 8080 STATUS_DIR
+
+For the short test write `bootstrap run --short 14` in place of `bootstrap run`; the other lines stay as they are. `bootstrap plan --short 14`
+shows before that what it needs. When `once` ends with code 1, an answer didn't come: type it again, it goes on from there.
 
 ## Settings
 

@@ -1,6 +1,6 @@
 # Differences from the backend of dtao.today
 
-The backend of the site, release 0.2.15, has the same code for rules, scores, chain reads, events and the service as this repository,
+The backend of the site, release 0.2.16, has the same code for rules, scores, chain reads, events and the service as this repository,
 together with the parts that belong to the site alone. The differences:
 
 - **Installation:** `bootstrap.py` makes the whole past from public sources, and `docker/` runs everything in containers. The
@@ -9,6 +9,67 @@ together with the parts that belong to the site alone. The differences:
   (`past.py`, `docker/dtao.sh start --short`).
 - **Removed:** unused code for manual decisions, since all links come from the rules. Also the page builder and the design of the
   site, and the installer of its host.
+
+## Release 0.2.16, December 2026
+
+In the scoring code:
+
+- **The owner's alpha is followed** (rule book 7.4, 10.3). Alpha that leaves the owner's wallets is still the owner's alpha in any wallet, however
+  many there are in between, until it is sold or burned. Its sale counts in Owner flow, now in both views. Before, only wallets the owner paid
+  and one wallet after them counted, up to the amount paid, and only with tracing.
+  - Free alpha sent to one of the 88 listed exchange wallets counts as sold at that block.
+  - **Miner pay has one definition for every check** (10.3.6). What the owner side pays a miner counts as sold when it is sent, in Core flow, in full and
+    whatever the amount. It comes off the owner's cut and is never in Owner flow; what the miner does with it later counts nowhere. A miner is a wallet
+    the chain paid a miner reward in the 216,000 blocks before the payment. Before, a registration was enough.
+  - All that a payment router pays out to wallets outside the owner side, and all that the owner side sends into its payout contract, is miner pay,
+    whoever receives it. Only what goes to a listed exchange isn't: that counts as sold in Owner flow. A payout contract counts as one from the payout to its 10th wallet on; before, its whole past was made again.
+  - In a wallet with other alpha, the owner's leaves first.
+  - Alpha that a wallet bought in the 180 days before it became the owner's or was linked to him is followed too, because its purchase counts for the owner.
+  - A lock that another wallet makes itself no longer counts in Owner cut lock. A lock the owner made is followed as before.
+  - After an owner change without a coldkey swap, the former owner's wallets are followed too: their sales count on the line "Alpha sold by the former owner".
+  - The Owner flow card has these lines: "Owner side bought", "Owner side sold", "Owner's alpha sold by other wallets", "Alpha sold by the former owner", "Sent to exchanges, counted as sold", "Gamma in", "Gamma out".
+  - Rug risk and Owner alpha lock keep their rules.
+
+- **One wallet from a key swap on** (10.3.2). When an address is used again after its coldkey was swapped, what it does counts for the new key: its
+  sales and transfers, the test for miner pay and the line of 10% in Rug risk. Before the swap both were two wallets. It moved Owner flow on
+  three subnets, by less than 0.03 points.
+- **The validator take of a hotkey that earns only between two reads of a day** was missing in Owner cut. The hotkeys are now looked for at every epoch too.
+- **A lock that seemed lost** because its transfer was missing is put right when the transfer turns up later.
+- **Two swaps of a key,** away and back or twice in one block, are followed in the order of the chain.
+- **Values in another form.** At the start and after each upgrade of the chain, the program asks the chain for the form of every value it reads. One
+  that is gone or has changed is refused, with a message, and never taken for 0.
+- **When two nodes name different blocks,** a public node is asked which chain is the right one (`witness_url`, "" switches it off).
+- **A score that can't be worked out anew stays,** with the block it is from, until there is a new one. Before, it went after 48 hours, and Owner cut
+  lock after 36.
+
+In the installation, which the site doesn't use:
+
+- **The last step, "once",** gave up when a free node refused requests, and it ended without an error when there were no values. Now it waits and
+  goes on, and says when there is nothing to show yet. `docker/dtao.sh start` tries it again after 5 minutes.
+- **The lists of miners** are continued by the service, the registrations every five minutes and the shares with each new day. Until now you had to run `docker/dtao.sh facts` once a month; it is no longer needed.
+- **A read that has its own time limit** ended up waiting 15 minutes when a free node refused requests. It keeps its limit now. "once" ends
+  with a message when it has come no closer to the chain for an hour.
+- **The log** says once a minute that a node refuses requests, with the count, and no longer hundreds of times. `docker/dtao.sh plan --short`
+  counts with the pace the free archive node really gave.
+- **The price change of a subnet before its trading** was missing here (SN142). It is worked out from the prices the installation has read.
+- **A miner's key that was swapped away twice:** a registration between the two swaps is found now. No such key existed up to block 9,800,492.
+- **Without Docker** `docker/dtao.sh` says what to install.
+- **Owner cut lock and Core flow** are worked out with the first score after each epoch, as on the site, and no longer once an hour. It costs about 3%
+  more requests. An installation from before: write `rewards_per_epoch = true` above the first `[[endpoints]]` in `config/config.toml`, then
+  `docker/dtao.sh restart`.
+- **The settings name a second free node** for the present. The free archive node refuses too many requests for both.
+
+- **New files:** `trail/<number>-<version>.json` has the whole trail of the owner's alpha on a subnet, with every transfer, sale and account
+  (`trail_file.py`). `publish_trail = false` switches it off. `live.json` has the name of each subnet from the chain (`subnet_names`).
+- **The hint of Owner alpha lock in `live.json`** (`show.h`) lacked its last three figures here: the owner side's locked share of circulating alpha, and
+  how much of its lock and of the backers' lock is releasing. It has them now, as on the site.
+- **An owner change without a key swap, before the installation:** the first search now also looks at the block before the change. Else the former
+  owner's wallets would be missing: Owner cut lock would have no value, and some of his sales would not be shown.
+- **The settings file for an installation without containers** names the free node for the present too, as `.env.example` does.
+- **`owner_trail.json.xz`** (8 MB) comes with the repository: facts from the chain about old transfers, see Limits in the README.
+- **An installation from before** gets its new tables with `docker/dtao.sh start`. Days it already has keep the validator take as 0.2.15 read it. To
+  have them made anew: `docker/dtao.sh remove`, then `start`. The site corrects its own old days with two files, `pool_hours.zip` and
+  `old_data.json.xz`. They are not here, because a new installation reads these days itself and has nothing to correct.
 
 ## Release 0.2.15, December 2026
 

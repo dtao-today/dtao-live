@@ -17,7 +17,7 @@ from . import age as age_
 from . import cells, hint_texts, reasons, tao_lines
 from .inputs import VIEW_OF, Snap, supply
 from .patch import ctx
-from .score_rows import business_flow, lock_block, score, unlock_schedule
+from .score_rows import business_flow, got_wallets, lock_block, score, score_without_unlinked, unlock_schedule
 
 Doc = dict[str, Any]
 SCHEMA, PRICES = "dtao-live/1", "dtao-prices/1"
@@ -103,6 +103,10 @@ def doc(snap: Snap, *, scores: bool = True, withheld: Mapping[int, str] | None =
             locks = {v: (lock_block(four[v][0], frozenset(), ctx(snap, n, cells.VIEW[v])), unlock_schedule(four[v][0])) for v in ("L", "K")}
             shows[n]["h"] = hint_texts.subnet(four, locks)
             shows[n]["cut"] = hint_texts.cuts(four)
+            shows[n]["fl"] = hint_texts.lines(four)
+            for v in ("L", "L180"):                                  # only with Tracing On: with Tracing Off large holders do not count
+                if (other := score_without_unlinked(four[v][0], got_wallets(*(res for res, _ in four.values())))) is not None:
+                    shows[n]["v"][v]["wo"] = other
             if shows[n]["v"]["L"]["ch"] is None:
                 shows[n]["h"][5] = hint_texts.grades([r for _, r in four.values()])
     for n, show in shows.items():

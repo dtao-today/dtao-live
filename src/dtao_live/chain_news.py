@@ -47,10 +47,11 @@ class News:
 
 
 class ChainNews:
-    def __init__(self, source: PgSource, nodes: Nodes, send: Callable[[str], Any], tag: alert_texts.Tag, *, decode: Decoder = library_decoder, run: Callable[..., Iterable[Any]] = map,
+    def __init__(self, source: PgSource, nodes: Nodes, send: Callable[[str, bool], Any], tag: alert_texts.Tag, *, decode: Decoder = library_decoder, run: Callable[..., Iterable[Any]] = map,
                  stop: Callable[[], bool] = lambda: False, clock: Callable[[], float] = time.time):
         self.source, self.nodes, self.send, self.decode, self.run, self.stop, self.clock = source, nodes, send, decode, run, stop, clock
         self.tag = tag
+        self.matters: Callable[[], bool] = lambda: False          # has a value we read another form in this version (chain_form.py)
         self.later = float("-inf")
         self.note = "nothing new"
 
@@ -85,8 +86,9 @@ class ChainNews:
         lo, hi = at[0] + 1, min(cursor, at[0] + MOST)
         news = self.found(lo, hi)
         if news:
-            text = alert_texts.news(news.versions, news.kinds, self.tag)
-            if self.send(text) is None:                                      # not delivered: the same is found again in the next round
+            loud = self.matters() or any(form for form, _block, _nets in news.kinds.values())           # about two versions a week: a sound only when something we read is another now
+            text = alert_texts.news(news.versions, news.kinds, self.tag if loud else alert_texts.Tag())
+            if self.send(text, loud) is None:                                      # not delivered: the same is found again in the next round
                 return
             self.note = f"told at block {hi}: {alert_texts.plain(text).splitlines()[0]}"
             for name, (_form, block, _nets) in news.kinds.items():

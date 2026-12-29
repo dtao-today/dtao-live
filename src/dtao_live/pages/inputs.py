@@ -3,6 +3,7 @@
 results.json  {"block", "block_hash", "results": {"<netuid>": {"L30" | "L180" | "K30" | "K180": asdict(Result)}}}
 reads.json    reads.py to_json at the same block: subnets, pools, pool_starts, starts, wallets, locks_on_owner
 members.json  {"members": [asdict(Member)], "acts": {"<block>:<event_idx>": {"src", "dst", "alpha" | "tao", "event", ...}},
+               "acts_alpha": "legs" when the alpha of an act is that of its StakeAdded leg. Without it "alpha" is the amount the transfer event names, which is TAO: a site is never built from that (site.py),
                "uploads": {"<contract>": {"by", "from", "block"}}}  (contract_values.uploads)
 pools_not_started.json (optional)  {"<netuid>": {"SubnetTAO", "SubnetAlphaIn", "SubnetAlphaOut", "SubnetProtocolAlpha"}} rao at the block
 extra.json    {"timestamp_ms", "prices": {"<block>": {"<netuid>": price_rao}}, "block_ms": {"<block>": ms}, "names": {...}}
@@ -25,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ..model import RAO, Result, View, circulating_of
-from . import amounts
+from . import amounts, older_rule
 
 Doc = dict[str, Any]
 CHECKS = ("lock", "rug", "cut", "flow", "core_flow")
@@ -84,6 +85,30 @@ class Snap:
     results_sha256: str | None = None         # of the file; None = made in memory
     hours: dict[int, Day] | None = None       # the live service: every block such a value is of
     uploads: dict[str, Doc] = field(default_factory=dict)              # contract of an owner side -> contract_values.uploads
+    alpha_of_legs: bool = False               # members.json: "acts_alpha"
+    broken: dict[int, str] = field(default_factory=dict)               # subnets with a score that can't be used, and why: it counts as missing
+
+    def __post_init__(self) -> None:
+        out: dict[str, dict[str, Doc]] = {}
+        self.broken = dict(self.broken)
+        for n, views in self.results.items():
+            out[n] = {}
+            for v, r in views.items():
+                try:
+                    why = older_rule.damage(r)
+                    out[n][v] = older_rule.nothing(r) if why else older_rule.of_today(r)
+                except Exception as e:                    # noqa: BLE001 - whatever is wrong with one stored score, the other subnets go on
+                    why, out[n][v] = f"{type(e).__name__}: {e}", older_rule.nothing(r)
+                if why:
+                    self.broken.setdefault(int(n), f"SN{n} {v} {why}"[:200])
+        self.results = out
+        if 10 * len(self.broken) > len(out):              # not one damaged score but a fault in the code: nothing is made of it
+            raise BadInput(f"{len(self.broken)} of {len(out)} subnets have a score that can't be used: " + "; ".join(list(self.broken.values())[:5]))
+
+    def unfit(self, rules: str) -> list[str]:
+        """why no site may be made from this folder: an amount of a transfer that is not alpha, or values of other rules than the texts describe"""
+        old = {r.get("rules") for views in self.results.values() for r in views.values()} - {rules}
+        return [*([] if self.alpha_of_legs or not self.acts else ["members.json: the alpha of the transfers is not from their legs"]), *([f"results.json: made with rules {sorted(map(str, old))}, the site describes {rules}"] if old else [])]
 
     @property
     def netuids(self) -> list[int]:
@@ -221,4 +246,4 @@ def load(folder: Path | str, day: Path | str | None = None) -> Snap:
             members.setdefault(str(m["sid"]["netuid"]), []).append(m)
     hours = _hours(folder, res)
     return Snap(res["block"], res["block_hash"], res["results"], reads, members, mem.get("acts") or {}, extra,
-                None if hours is not None else _day(None if day is None else Path(day), res), hashlib.sha256((folder / "results.json").read_bytes()).hexdigest(), hours, mem.get("uploads") or {})
+                None if hours is not None else _day(None if day is None else Path(day), res), hashlib.sha256((folder / "results.json").read_bytes()).hexdigest(), hours, mem.get("uploads") or {}, mem.get("acts_alpha") == "legs")
