@@ -10,7 +10,7 @@ from collections import Counter
 
 import pytest
 
-from dtao_live import reads
+from dtao_live import reads, value_mark
 from dtao_live.db import load_archive as LA
 from dtao_live.db import migrate
 from dtao_live.db.codec import EXTRA_IDX, LAYOUTS, Row, decode, digest, encode, from_chain, trouble, wanted
@@ -430,7 +430,7 @@ def test_results_and_kept_checks_come_back(store):
     p.keep_check(A, View.L30, "cut", 900, CheckValue(40.0, 3), "snapshot")
     p.keep_check(A, View.L30, "cut", 950, CheckValue(1.0, 1), "daily")
     p.keep_check(A, View.L30, "cut", 950, CheckValue(50.0, 4), "daily", {"side": ["x"]})          # the same day point again: replaced
-    assert p.kept_checks(A, "cut", 950)[View.L30][1:] == (CheckValue(50.0, 4, as_of=950), {"side": ["x"]})
+    assert p.kept_checks(A, "cut", 950)[View.L30][1:] == (CheckValue(50.0, 4, as_of=950), value_mark.marked({"side": ["x"]}))
     got = p.kept_checks(A, "cut", 940)
     assert got == {View.L30: (900, CheckValue(40.0, 3, as_of=900), None)} and p.kept_checks(A, "cut", 1000)[View.L30][0] == 950 and p.kept_checks(A, "core_flow", 1000) == {}
 

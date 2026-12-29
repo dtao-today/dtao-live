@@ -17,9 +17,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from . import cut as C
+from . import cut as C, value_diff
 from .class_change import WAS, WAS_LOCK
 from .cut_days import Day, Who, World, outdated
+from .cut_gone import MARK
 from .cut_hourly import Kept, HourlyChecks, _ends_of, _lock_doc, _marked
 from .cut_live import DbEvents, S, both_checks, covers_of, settled_for
 from .cut_reads import DAY, LOCKS, STAKE, NotRead, Values, day_point, mids
@@ -240,7 +241,7 @@ class EpochChecks(HourlyChecks):
     def _compare(self, hours: Mapping[SubnetId, int], a: int) -> None:
         """each new value of the hourly run against the last one made here: between epochs no reward changes, so they must be the same number. After a stop the hours
         of the day before (a = start of today) are still to come, with epochs that nothing was made for here"""
-        diffs, news = self.points.epoch_diffs(), 0
+        diffs, news, self.untold = self.points.epoch_diffs(), 0, None
         behind = [h for s, h in hours.items() if h <= a and self.seen.get(s) != h]
         epochs = self._epochs_of(min(behind) - DAY, max(behind)) if behind else self._epochs
         for s, h in hours.items():
@@ -253,27 +254,36 @@ class EpochChecks(HourlyChecks):
             its = None if own is None else next((p for p in self.points.day_parts(s, own.from_block, h) if p.to_block == h and p.from_block == own.from_block), None)
             if own is None or its is None or any(own.to_block <= e <= h for e in (epochs if h <= a else self._epochs).get(s.netuid, ())) or _covers(own) != _covers(its):
                 continue
-            what = "; ".join(_unlike(own, its, every=own.to_block == h)[:3])
+            found = _unlike(own, its, every=own.to_block == h)
+            what = "; ".join(f"{k[:40]}: {x} by the epoch, {y} by the hour" for k, (x, y) in [*found.items()][:3])
             news += 1
             if what:
                 log.warning("SN%s: the epoch up to %s and the hour %s differ: %s", s.netuid, own.to_block, h, what)
                 self.points.set_epoch_diff(s, h, what)
+                self._table(lambda s=s, h=h, own=own, its=its, found=found: self._keep_epoch_diff(s, h, own, its, found))          # type: ignore[misc]
             elif s in diffs and not first:
                 self.points.set_epoch_diff(s, h, None)
+                self.points.epoch_repaired(s)
         if news:
             log.info("epochs: %s subnets compared with the hourly run", news)
         now = self.points.epoch_diffs()
         self.differs = None if not now else (f"Reward values per epoch and the hourly update differ on {len(now)} subnet(s): "
                                              + "; ".join(f"SN{s.netuid} block {b}: {w}" for s, (b, w) in [*now.items()][:3]) + ". These show the hourly value")
 
+    def _keep_epoch_diff(self, s: SubnetId, h: int, own: DayPart, its: DayPart, found: Mapping[str, value_diff.Pair]) -> None:
+        """both counted the same wallets, or they are not compared"""
+        with_ = self.points.epoch_made_with(s, own.to_block)
+        near = any(p.parts.get(MARK) for p in (own, its))
+        self.points.keep_diffs([value_diff.Diff(s, h, "epoch", found, *value_diff.input_of({}, with_, near, {}))])
+
 
 def _covers(p: DayPart) -> set[str]:
     return {k for k in p.parts if k.startswith("covers")}
 
 
-def _unlike(own: DayPart, its: DayPart, every: bool = False) -> list[str]:
+def _unlike(own: DayPart, its: DayPart, every: bool = False) -> dict[str, value_diff.Pair]:
     """the rewards, or (every: both days end at the same block) all numbers; a router's stake is read when a window needs it, so one of them can lack it"""
-    out = []
+    out: dict[str, value_diff.Pair] = {}
     for k in sorted(k for k in own.parts.keys() | its.parts.keys() if every or k.split(":")[0] in REWARDS):
         x, y = own.parts.get(k, 0), its.parts.get(k, 0)
         if k.startswith("router_balance") and None in (own.parts.get(k), its.parts.get(k)):
@@ -281,7 +291,7 @@ def _unlike(own: DayPart, its: DayPart, every: bool = False) -> list[str]:
         if k.startswith((WAS, WAS_LOCK)) or k.split(":")[0] in ("rate", "rates") and not (own.parts.get("rates") and its.parts.get("rates")):          # one of them was made before the switch cheap_links
             continue
         if x != y and (x is None or y is None or not math.isclose(x, y, rel_tol=1e-6, abs_tol=2.0)):
-            out.append(f"{k[:40]}: {x} by the epoch, {y} by the hour")
+            out[k] = x, y
     return out
 
 

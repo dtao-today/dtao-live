@@ -11,8 +11,8 @@ Not held:
   the pool was not read              there is no price either; the next cycle reads it again
   a new subnet's check               it has no score, but its last values of the last two hours stay in place of a check that could not be read
 
-There is no time limit: the last settled score stays, with the date it is from, until there is a new one. Only one that was made with other rules than
-those of today ends after OTHER_RULES blocks: right after an update nothing goes blank because a read is still open, but it does not stand beside the new rules for ever."""
+There is no time limit: the last settled score stays, with the date it is from, until there is a new one, also one made with other rules than those of today.
+Its grades follow the limits in force (regrade.py), so that a value, its grade and the hint beside it always agree. When such a score needs a check it does not have, it does not stand any more."""
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -22,12 +22,12 @@ from typing import Any, Protocol
 
 from . import held_words, past
 from .model import CheckValue, PoolPoint, Result, SubnetId, View
+from .regrade import graded_now
 from .score import RULES, null_results
 
 CHECKS = ("lock", "rug", "cut", "flow")
 COLUMN = {View.L30: "L", View.K30: "K", View.L180: "L180", View.K180: "K180"}          # the views as live.json calls them
 BY_RULE = (past.WHY, "former owner", "-day window start", "window has no blocks yet", "never started", "no new alpha in the window")
-OTHER_RULES = 14_400                 # blocks (48 h) a score of older rules is held
 YOUNG_MAX = 600                      # blocks (2 h) a check of a subnet without a score is held
 NAMES = {View.L30: "30 days", View.L180: "180 days", View.K30: "30 days, Tracing off", View.K180: "180 days, Tracing off"}
 
@@ -48,21 +48,20 @@ class Shown:
     results: list[Result]
     withheld: dict[SubnetId, str]                                  # those that stay "pending"
     held: dict[tuple[SubnetId, View], Held] = field(default_factory=dict)
-    expired: dict[tuple[SubnetId, View], int] = field(default_factory=dict)              # made with older rules and held for too long: "pending" now; its block
     used: set[int] = field(default_factory=set)                                          # every score block something held comes from: the clean-up leaves it
     fell: dict[tuple[SubnetId, View], str] = field(default_factory=dict)                 # a check got worse: "pending" now; why there is no new score
+    regraded: set[tuple[SubnetId, View]] = field(default_factory=set)                    # of those: no check got worse, but with the limits of now its last score needs one it does not have
     raw: dict[tuple[SubnetId, View], str] = field(default_factory=dict)                  # the code's own reason of a held or fallen view: for the owner's message, never public
 
     def problems(self, skip: Collection[SubnetId] = ()) -> dict[str, tuple[str, int | None]]:
         """for the owner: alert key -> (what is missing in plain words, the block of the last settled score). One key for each subnet; the worst one when its views differ"""
         out: dict[str, tuple[str, int | None]] = {}
-        for sid in {s for s, _v in self.expired}:
-            out[f"expired:{sid.netuid}"] = "its last score was made with the rules before this version, and there was no new one for 48 hours", min(b for (s, _v), b in self.expired.items() if s == sid)
-        for sid in {s for s, _v in self.fell} - {s for s, _v in self.expired} - set(skip):
+        for sid in {s for s, _v in self.fell} - set(skip):
             views = [v for s, v in self.fell if s == sid]
             raw = self.raw.get((sid, views[0]))
-            out[f"fell:{sid.netuid}"] = f"another check got worse meanwhile, and {held_words.missing(('score',), raw)}{held_words.which(views)}", None
-        for sid in {s for s, _v in self.held} - {s for s, _v in self.expired} - {s for s, _v in self.fell} - set(skip):
+            why = "its last score does not stand with the limits of now" if all((sid, v) in self.regraded for v in views) else "another check got worse meanwhile"
+            out[f"fell:{sid.netuid}"] = f"{why}, and {held_words.missing(('score',), raw)}{held_words.which(views)}", None
+        for sid in {s for s, _v in self.held} - {s for s, _v in self.fell} - set(skip):
             of = {v: h for (s, v), h in self.held.items() if s == sid}
             views = [v for v, h in of.items() if h.what == ("score",)] or list(of)
             h = of[views[0]]
@@ -135,17 +134,14 @@ def shown(block: int, results: Iterable[Result], withheld: Mapping[SubnetId, str
     return out
 
 
-def outlived(old: Result, new: Result, block: int) -> bool:
-    return old.rules != new.rules and block - old.block > OTHER_RULES
-
-
 def _whole(out: Shown, block: int, r: Result, withheld: Mapping[SubnetId, str], store: Store) -> Result:
     old = None if by_rule(r.why_unrated) else store.last_with(r.sid, r.view, r.block, "grade")
     if old is not None:
         out.used.add(old.block)
-        if outlived(old, r, block):
-            out.expired[r.sid, r.view], old = old.block, None
-    if old is not None and not worse(r, old):
+        old = graded_now(old)
+        if old.grade is None:
+            out.regraded.add((r.sid, r.view))
+    if old is not None and old.grade is not None and not worse(r, old):
         out.held[r.sid, r.view] = Held(("score",), old.block, public(r.why_unrated))
         out.raw[r.sid, r.view] = r.why_unrated or ""
         out.withheld.pop(r.sid, None)
@@ -169,12 +165,12 @@ def _checks(out: Shown, block: int, r: Result, store: Store, unrated: bool = Fal
     for k in CHECKS:
         c: CheckValue = getattr(r, k)
         if c.value is None and not by_rule(c.why_null) and (old := store.last_with(r.sid, r.view, r.block, k, unrated)) is not None \
-                and not outlived(old, r, block) and not (unrated and block - old.block > YOUNG_MAX):
+                and not (unrated and block - old.block > YOUNG_MAX):
             out.used.add(old.block)
             had = out.held.get((r.sid, r.view))
             out.held[r.sid, r.view] = Held((*(had.what if had else ()), k), min(old.block, had.block if had else old.block), had.why if had else public(c.why_null))
             out.raw.setdefault((r.sid, r.view), c.why_null or "")
-            r = replace(r, **{k: getattr(old, k)})
+            r = replace(r, **{k: getattr(graded_now(old), k)})
     return r
 
 

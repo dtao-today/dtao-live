@@ -1,9 +1,10 @@
-# The rules, version 7.4 (28 Dec 2026)
+# The rules, version 7.5 (29 Dec 2026)
 
 This file is the authority for the rules. It is valid from release 0.2.9 on.
 **New in 7.1: contracts a payment router pays into, 10.8 "Contracts".** In force from release 0.2.14 on.
 **New in 7.2: we follow a lock, not the wallet, 10.14 "Locks that move", with 10.10 and 10.15 T9.** In force from release 0.2.15 on.
 **New in 7.4: we follow the owner's alpha through any number of wallets, and miner pay has one definition for every check, 10.3, with 10.8, 10.10, 10.12 to 10.17.** In force from release 0.2.16 on. Version 7.3 was never in force.
+**New in 7.5: other limits for the grades of Owner flow, and the limits of all grades are a setting, 10.4.** In force from release 0.2.17 on. No value of a check changes.
 **Every section says only what is in force.** The code names the sections (for example "RULES 10.15 T9"), so a number whose rule is gone stays, with one line that says where the rule is now.
 The exact chain reads and formulas are in https://dtao.today/agents.md. When the two differ, that is a fault: report it, do not choose.
 **Owner means the whole team behind the subnet.** We don't tell apart who in the team holds a wallet, so the group is called "Controlled by owner".
@@ -199,11 +200,15 @@ Words: **free** = not locked. **Other wallet** = a wallet outside the owner side
 | Grade | Owner alpha lock | Rug risk | Owner cut lock | Owner flow |
 |---|---|---|---|---|
 | 5 | 15% or more | under 5% | 90% or more | −1% or better |
-| 4 | 10% or more | under 10% | 75% or more | −2% or better |
-| 3 | 5% or more | under 15% | 50% or more | −3% or better |
-| 2 | 3% or more | under 25% | 25% or more | −5% or better |
-| 1 | 1% or more | under 50% | under 25% | −10% or better |
+| 4 | 10% or more | under 10% | 75% or more | −3% or better |
+| 3 | 5% or more | under 15% | 50% or more | −5% or better |
+| 2 | 3% or more | under 25% | 25% or more | −10% or better |
+| 1 | 1% or more | under 50% | under 25% | −15% or better |
 | 0 | otherwise | otherwise | not possible | otherwise |
+
+**These are the built-in limits. The host can set others.** For each check the limits of the grades go from grade 1 to grade 5, each one stricter than the one before; Owner cut lock has none for grade 1. Everything that shows or uses a limit takes the ones in force: the grades, the colours, the gauges, the hints, the methodology. live.json names them.
+**One score, one set of limits.** Every score carries the version of the rules, and with other limits than the built-in ones a short mark of them ("7.5-3fa2"). A value does not depend on the limits. So a stored score with other limits is graded again from its stored values when it is used: the grades of the four checks first, then the score, and in the same way the score without unlinked large holders. A score graded again was tested for open links with the limits it was made with (10.24); it stands until the next scoring, which asks again with the limits in force. When a check without a value could now decide the score, there is no score until the next one is worked out (10.15 T3). A stored result without a score stays without one until the next scoring. A score of the rules 7.4 is graded again in the same way, because 7.5 changed only limits. A score of older rules keeps its values, its date and the version of its rules; only its grades follow the limits in force, the score from the grades as always.
+**A set of limits that can't be used** (a number is missing, has the wrong sign or is out of order) is not used: the last good ones stay in force.
 
 The score is the weakest check. Grades use unrounded values (10.13 L9). On the 180-day view Owner flow is graded on the net of an average month (10.25). Core flow is shown the same way and is not graded.
 Display: the lines under "Owner flow" and "Core flow" read "price impact 30d" and "price impact monthly". On the 180-day view the TAO in the table is a month of the total too (from 30 trading days on), and so are the rows of the cards.

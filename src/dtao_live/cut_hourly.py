@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from . import cut as C
+from . import cut as C, value_mark
 from .cut_days import AGAIN, Day, Who, World, edges, first_day, outdated, uncovered
 from .cut_gone import Gone
 from .cut_live import WINDOWS, DailyChecks, DbEvents, TrailWaits, covers_of, settled_for, trail_waits, unknown_start
@@ -65,6 +65,9 @@ class HourlyChecks(DailyChecks):
         self.spent: list[tuple[float, float]] = []                      # (when, seconds) of their passes
         self.wanted: dict[SubnetId, tuple[bool, dict[str, list[str]]]] = {}          # another wallet list than at H: (has it a value until then, the list of now)
         self.tried: dict[SubnetId, dict[str, list[str]]] = {}            # the wallet list that was worked out at once: one try, after that the hour does it
+        self.old: set[SubnetId] | None = None                            # subnets whose last value was made under older rules when this process began, until they are made again; None = not looked yet
+        self.old_job: tuple[int, set[SubnetId]] | None = None            # (score block, subnets) of the values that are made again after an update
+        self.first_state: int | None = None                              # the first score block of this process (service.py): the reads of one before can lack what new rules need
         self.job: tuple[SubnetId, int, dict[str, list[str]]] | None = None                         # (subnet, score block, wallet list) in work
 
     # ---- when
@@ -90,8 +93,12 @@ class HourlyChecks(DailyChecks):
                 return False
             self.collect(cursor, go_on)
             if (h := self.due(cursor)) is not None:
-                self.job = None                                          # the hour makes every subnet
+                self.job = self.old_job = None                           # the hour makes every subnet
                 return self._hour(h, go_on)
+            if self.of_older_rules():
+                if (job := self._old_job()) is not None and self._hour(job[0], go_on, job[1]):
+                    self._all_made()                                     # one try for each: who has no value now has the reason
+                return False
             self._early(go_on)
             return False
         except Exception as e:  # noqa: BLE001 - prices and the other checks go on; the next pass tries again
@@ -165,10 +172,42 @@ class HourlyChecks(DailyChecks):
             return False
         return True
 
+    # ---- after an update with other rules
+    def of_older_rules(self) -> set[SubnetId]:
+        """the subnets whose last value was made under older rules (value_mark.py): no new score may use it. Looked at once in a process: an hour whose block the release before has read gives them
+        the mark of now and does not end the wait, because its reads can lack what new rules need. A run at a block of this process does, and then it is empty for good. That the wait is on
+        stands in the database: after a restart in it all subnets are made again, for the marks alone no longer say which"""
+        if self.old is None and self.points.cut_cursor() is not None:
+            now = set(self.points.current_subnets())
+            on = self.points.rules_wait()
+            old = {s for s, covers in self.points.made_with().items() if s in now and (on or not value_mark.ours(covers))}
+            if old and not on:
+                self.points.set_rules_wait(True)                             # first: when this fails, the next look tries it again
+            self.old = old
+        return self.old or set()
+
+    def _all_made(self) -> None:
+        if self.old or self.points.rules_wait():
+            self.points.set_rules_wait(False)
+        self.old, self.old_job = set(), None
+
+    def _old_job(self) -> tuple[int, set[SubnetId]] | None:
+        """their values at a score block of this process, worked out like an hour: up to 59 minutes earlier than the next one"""
+        last = max(self.points.cut_cursor() or 0, self.points.hour_cursor() or 0)
+        if self.old_job is not None and self.old_job[0] <= last:              # the day or an hour got past it
+            self.old_job = None
+        if self.old_job is None:
+            n = self.points.last_state_block()
+            if n is None or self.first_state is None or n < self.first_state or n <= last or day_point(n - 1) > last or self.points.hash_of(n) is None:
+                return None
+            self.old_job = n, self.of_older_rules()
+            log.info("block %s: Owner cut lock and Core flow of %s subnets are worked out again: their last values are of older rules", n, len(self.old_job[1]))
+        return self.old_job
+
     # ---- one subnet at once
     def asks(self) -> list[SubnetId]:
-        """the subnets to be worked out before the hour, those without a value first"""
-        return [] if not self.at_once else [s for s, (_has, now) in sorted(self.wanted.items(), key=lambda x: (x[1][0], x[0].netuid)) if self.tried.get(s) != now]
+        """the subnets to be worked out before the hour: first those whose hours have a wrong day in them, then those without a value"""
+        return [] if not self.at_once else [*sorted(self.redo, key=lambda s: s.netuid)] + [s for s, (_has, now) in sorted(self.wanted.items(), key=lambda x: (x[1][0], x[0].netuid)) if self.tried.get(s) != now and s not in self.redo]
 
     def _early(self, go_on: Callable[[], bool]) -> None:
         """never worse than waiting: only values of all four views are stored, and what fails here is left to the hour. It has the seconds a pass gives the hour, so no score comes later than while an hour is worked out"""
@@ -187,13 +226,14 @@ class HourlyChecks(DailyChecks):
                 return
             s = todo[0]
             now = covers_of(self._who(s, n))
-            if s not in self.source.subnets(n) or self._start(s, n) is None or now != self.wanted[s][1]:           # gone, or it changed again: the next score says how
-                del self.wanted[s]
+            if s not in self.source.subnets(n) or self._start(s, n) is None or s not in self.redo and now != self.wanted[s][1]:           # gone, or it changed again: the next score says how
+                self.wanted.pop(s, None)
+                self.redo.discard(s)
                 return
             self.job = s, n, now
             self.begun.append(self.clock())
         s, n, now = self.job
-        self.early_note = f"SN{s.netuid} block {n}: another wallet list than in the last hour, being worked out"
+        self.early_note = f"SN{s.netuid} block {n}: {'one of its days came out otherwise in the daily check' if s in self.redo else 'another wallet list than in the last hour'}, being worked out"
         t0 = self.clock()
         try:
             if (done := self._alone(s, n, go_on)) is None:
@@ -204,6 +244,7 @@ class HourlyChecks(DailyChecks):
         finally:
             self.spent.append((t0, self.clock() - t0))
         self.job, self.tried[s] = None, now
+        self.redo.discard(s)                                                 # one try: the next hour does it
         self.early_note = f"SN{s.netuid} block {n}: {'worked out at once with its new wallets' if done else 'its new wallets wait for the next hour'}"
         log.info("%s (%.0f s in the last pass)", self.early_note, self.clock() - t0)
 
@@ -227,9 +268,10 @@ class HourlyChecks(DailyChecks):
         raise why
 
     # ---- one hour
-    def _hour(self, h: int, go_on: Callable[[], bool]) -> bool:
-        a, had = day_point(h - 1), self.points.kept_at(h)
-        since = {s: x for s in self.source.subnets(h) if (x := self._start(s, h)) is not None}
+    def _hour(self, h: int, go_on: Callable[[], bool], only: Collection[SubnetId] | None = None) -> bool:
+        """only: these subnets at a score block that is no hour (_old_job); the hours and what they need stay as they are"""
+        a, had = day_point(h - 1), {s for s, covers in self.points.made_at(h).items() if value_mark.ours(covers)} - self.redo          # redo: the daily check has corrected a day since
+        since = {s: x for s in self.source.subnets(h) if (only is None or s in only) and (x := self._start(s, h)) is not None}
         todo = [s for s in since if s not in had]
         early = {s for s in todo if self.untested(s, self.points.members(s))}          # right after an update: its wallet search comes with the next scores, and then its hour
         self.waited = {(h, s): self.waited.get((h, s), 0) + 1 for s in early}
@@ -251,8 +293,15 @@ class HourlyChecks(DailyChecks):
             self.note = f"hour block {h}: {', '.join(f'SN{s.netuid}' for s in sorted(wait, key=lambda s: s.netuid))} after the first wallet search of this release, the others are done"
             log.info(self.note)
             return False
-        self.points.set_hour_cursor(h)
         self.tries.clear()
+        if only is not None:
+            self.note = f"block {h}: the values of {len(since)} subnets worked out again after the update, {len(self.gaps)} without Owner cut lock{self.stand.words()}"
+            log.info(self.note)
+            return True
+        self.points.set_hour_cursor(h)
+        self.redo.clear()
+        if self.first_state is not None and h >= self.first_state:
+            self._all_made()
         self.points.prune_hours(h - KEEP_HOURS)
         if not self.waits and not self.before:                               # what was read of old days that are not whole yet stays: the next hour asks for the rest only
             self._drop(a - GRID)
@@ -374,6 +423,8 @@ class HourlyChecks(DailyChecks):
         with self.points.conn.transaction():
             self.points.add_day_parts(list(again.values()))
             self._keep_checks(s, h, cut, core, "hourly", covers)
+            self.points.repaired(s, h)
+        self.redo.discard(s)
         self._ends.pop(s, None)
         self.gaps.pop(s.netuid, None)
         if (null := next((c.why_null for c in cut.values() if c.grade is None), None)) is not None:

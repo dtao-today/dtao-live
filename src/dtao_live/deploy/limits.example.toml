@@ -1,0 +1,9 @@
+# config/limits.toml: the limits of the grades, if you want others than those of the release. A check without a line keeps the built-in ones.
+#
+#   owner_flow = [GRADE1, GRADE2, GRADE3, GRADE4, GRADE5]          in percent, with a minus; at least so much
+#   rug_risk = [GRADE1, ..., GRADE5]                               in percent; the drop has to be smaller
+#   owner_alpha_lock = [GRADE1, ..., GRADE5]                       in percent; at least so much
+#   owner_cut_lock = [GRADE2, ..., GRADE5]                         in percent; at least so much. Grade 1 is everything below
+#
+# "docker/dtao.sh check" prints the limits in force in this form, to copy a line from. After a change: docker/dtao.sh check, then docker/dtao.sh restart. The grades, also
+# of the scores that are stored, follow with the next score. With a mistake in this file the service goes on with the limits it had before and sends a message that names the line.

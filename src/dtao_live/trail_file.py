@@ -30,7 +30,8 @@ from dataclasses import dataclass, field, fields
 from typing import Any
 
 from .ledger import CONTRACT, MINER, ROUTER, ZERO, Account, Feed, Gone, Hop, Ledger, Rekeyed, Term, _Ledger, _Went
-from .model import RULES_VERSION, Bundle, Cls, Kind, Member, Move
+from .limits import RULES_VERSION
+from .model import Bundle, Cls, Kind, Member, Move
 from .score import Sets, sets_of, trades_from
 
 SCHEMA = 1

@@ -86,7 +86,8 @@ def live_doc(reads: Mapping[str, Any], results: Iterable[Result], at: datetime, 
 
 
 # what live.json says about a hold of the scores: `hold` = {"why", "since": {"block", "time"}}. The internal reason stays inside
-HOLDS = {"scores": "The scores are paused. They stay as they were at the block of this file."}
+HOLDS = {"scores": "The scores are paused. They stay as they were at the block of this file.",
+         "rules": "The service was updated. The scores stay as they were at the block of this file until every value is worked out again, about 15 minutes after the start."}
 
 
 def scored(doc: Any) -> bool:

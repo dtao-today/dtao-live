@@ -227,17 +227,27 @@ def test_the_age_of_its_daily_value_ends_no_hold(old):
         assert got.held[SID, View.L30].block == old.block and got.results[0].grade == 3
 
 
-@pytest.mark.parametrize(("rules", "age", "held"), [("7.2", H.OTHER_RULES, True), ("7.2", H.OTHER_RULES + 1, False), (None, 100 * H.OTHER_RULES, True)])
-def test_a_score_of_older_rules_ends_after_two_days_one_of_the_same_rules_never(old, rules, age, held):
-    """right after an update nothing goes blank, and nothing of the rules before stands beside the new ones for ever"""
-    seeded = replace(old, rules=rules or old.rules, cut=CheckValue(9.0, 4))
-    new = replace(result(old, old.block + age, (5, 5, None, 5)), rules="new" if rules else old.rules)
+@pytest.mark.parametrize("rules", ["7.2", "7.4", None])
+@pytest.mark.parametrize("age", [300, 1_440_000])
+def test_a_score_never_ends_by_age_also_one_of_older_rules_and_its_grades_have_the_limits_of_now(old, rules, age):
+    """The last values stay with their date. Owner flow −2.5% was a 3 in 7.4 and is a 4 now: a page draws the hint beside it with the limits of now"""
+    seeded = replace(old, rules=rules or old.rules, grade=3 if rules else 4, lock=CheckValue(20.0, 5), rug=CheckValue(1.0, 5), cut=CheckValue(95.0, 5), flow=CheckValue(-2.5, 3 if rules else 4))
+    new = result(old, old.block + age, (5, 5, None, 5))
     got = SV.shown(new.block, [new], {}, {}, Past(seeded))
-    assert bool(got.held) is held and bool(got.expired) is not held and got.used == {old.block}
-    assert ("expired:1" in got.problems()) is not held and got.results[0].grade == (3 if held else None)
+    r = got.results[0]
+    assert got.held[SID, View.L30].block == old.block and got.used == {old.block} and "held:1" in got.problems() and not got.fell
+    assert (r.grade, r.flow.grade, r.flow.value, r.rules) == (4, 4, -2.5, "7.2" if rules == "7.2" else old.rules)
     check = replace(new, grade=1, why_unrated=None)                               # one check that is missing in a score that is there
     got = SV.shown(new.block, [check], {}, {}, Past(seeded))
-    assert (got.results[0].cut.value is not None) is held
+    assert (got.results[0].cut.value, got.results[0].cut.grade) == (95.0, 5)
+
+
+def test_an_old_score_that_would_need_a_check_it_does_not_have_is_told_as_such(old):
+    """it was a 0 whatever the unread check is; with the limits of now that 0 is a 1"""
+    seeded = replace(old, rules="7.4", grade=0, lock=CheckValue(20.0, 5), rug=CheckValue(1.0, 5), cut=CheckValue(None, None, "x"), flow=CheckValue(-12.0, 0))
+    new = result(old, old.block + 300, (5, 5, None, 5))
+    got = SV.shown(new.block, [new], {}, {}, Past(seeded))
+    assert got.results[0].grade is None and not got.held and "does not stand with the limits of now" in got.problems()["fell:1"][0]
 
 
 def test_several_older_checks_name_the_lowest_block(old):
@@ -278,10 +288,15 @@ def test_what_a_former_owner_had_is_never_held(scored, sign, own):
         assert SV.shown(head + 310, [lost["graded"]], {}, {}, points).held[SID, View.L30].block == head + 300
 
 
-def test_a_score_made_under_a_hold_is_never_the_last_settled_one(scored):
+@pytest.mark.parametrize("by_hand", [True, False])
+def test_a_score_made_under_a_hold_is_never_the_last_settled_one(scored, by_hand):
+    """nor one that was made after an update with values of older rules"""
     w = scored
     good = w.chain.head
-    w.source.points.hold("scores", "a test", good)
+    if by_hand:
+        w.source.points.hold("scores", "a test", good)
+    else:
+        w.svc.cycle.older_rules = lambda: True
     w.step()
     r = [r for r in w.source.points.results(w.chain.head) if r.sid == SID]
     assert all(x.grade is None or "hold was open" in x.why_unrated for x in r) and any(x.grade is not None for x in r)

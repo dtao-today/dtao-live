@@ -9,7 +9,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from . import addon, past
+from . import addon, limits, past
 from .nodes import Alert, Node, Nodes, connector, pace
 from .redact import remember
 
@@ -71,6 +71,8 @@ class Settings:
     alert_user_id: int = 0             # whom a message with sound calls by name: his Telegram user id, a number; 0 = nobody
     alert_user_name: str = ""          # the name shown there
     alert_summary_hour: int = 7        # [0..23] UTC: the silent summary of the day, only when something is open
+    # grades
+    limits_file: str = limits.FILE     # beside the config file: the limits of the grades (limits.py). Without the file: the built-in ones
     # host
     data_dir: str = "/data/work"
     status_dir: str = "/data/status"
@@ -112,6 +114,7 @@ def load(path: str | Path, watcher: bool = False) -> Settings:
     if "host=/" not in raw["dsn"]:
         raise SystemExit("STOP: the database is reached through its local socket only (dsn needs host=/...)")
     s = Settings(**raw)
+    limits.begin(Path(path).parent / s.limits_file, s.data_dir)
     try:
         past.begin(s.data_dir)
     except SystemExit as e:

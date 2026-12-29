@@ -19,7 +19,8 @@ from typing import Any
 from urllib.parse import urljoin
 
 from . import past
-from .model import RULES_VERSION, Cls, Member, Result
+from .limits import mark
+from .model import Cls, Member, Result
 from .held import COLUMN
 from .packs import unpack
 from .recompute import VIEWS, compare, fetch, load
@@ -165,7 +166,7 @@ def some(lines: list[str]) -> list[str]:
 
 def text(mine: Mapping[str, Any], site: Mapping[str, Any], members: Mapping[int, Iterable[Member]], wallets: tuple[SITE | None, str], notes: Iterable[str] = ()) -> list[str]:
     head, *diff, last = compare(mine, site)
-    return [f"dtao-live report, rules {RULES_VERSION}", *notes, f"scores: {head}", *some(diff), last, *(links(members, *wallets, scored=int(site["block"])) if wallets[0] else [f"links: not compared, the site's wallets could not be read ({wallets[1]})"])]
+    return [f"dtao-live report, rules {mark()}", *notes, f"scores: {head}", *some(diff), last, *(links(members, *wallets, scored=int(site["block"])) if wallets[0] else [f"links: not compared, the site's wallets could not be read ({wallets[1]})"])]
 
 
 def short_test(mine: Mapping[str, Any], site: Mapping[str, Any], results: Iterable[Result]) -> tuple[dict[str, Any], dict[str, Any], set[int], list[str]]:

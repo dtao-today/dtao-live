@@ -7,7 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..model import BLOCKS_PER_DAY, RAO, RULES_VERSION, View
+from ..limits import mark
+from ..model import BLOCKS_PER_DAY, RAO, View
 from ..score import RULES, rug_pct
 from . import scaling
 from .inputs import circulating, supply
@@ -254,7 +255,7 @@ def _rug_parts(res: Doc, c: Ctx) -> Doc:
 
 
 def _v6(res: Doc, c: Ctx, got: frozenset[str]) -> Doc:
-    v6: Doc = {"block": c.block, "rule": f"v{RULES_VERSION}", "lock_null_reason": res["lock"]["why_null"], "rug_null_reason": res["rug"]["why_null"]}
+    v6: Doc = {"block": c.block, "rule": f"v{mark()}", "lock_null_reason": res["lock"]["why_null"], "rug_null_reason": res["rug"]["why_null"]}
     if res["rug"]["value"] is not None:
         v6["rug_parts"] = _rug_parts(res, c)
         v6["line_pct"] = 10.0

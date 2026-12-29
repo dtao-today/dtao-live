@@ -30,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import audit, disks, first_prices, hung, lock_maps, miner_lists, old_data, owner_positions, owner_trail, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
+from . import audit, disks, first_prices, hung, limits, lock_maps, miner_lists, old_data, owner_positions, owner_trail, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
 from .held import COLUMN, Shown, shown, stamp
 from .alert_texts import GOOD, NAME, Tag
 from .alerts import Alerts, InTable, Telegram, Teller, ping
@@ -87,6 +87,8 @@ DEAF_S = 900                                  # so long without a delivered mess
 SEARCH_LATE_S = 4 * 3600
 CUT_BUDGET_S = 30                             # seconds of one pass for the hourly update, or when that is done for the daily check; prices and scores go on in between
 CHECK_BUDGET_S = 10                           # the same with rewards_per_epoch: the hour and the day are the check then, and the score waits less for them. About 4 s of it are
+OLDER_BUDGET_S = 60                           # after an update with other rules: no new score goes up before the hour is made again, so it gets more of each pass
+OLDER_LATE_S = 3600.0                         # and so long that may take before the owner hears of it
 CHECK_LATE = 100                              # setup in every pass, so an hour or a day that is so many blocks old (20 min) and not done gets CUT_BUDGET_S: it must end before the next
 FRESH = 50                                    # blocks (10 min): an older score block is worked out but not published, the next one follows at once
 START_S = 2 * 3600                            # after a start the hourly update may be behind so long: a stop, an update from 0.2.7, old days for new links
@@ -236,7 +238,7 @@ class Service:
         time.sleep(seconds)
 
     def __post_init__(self) -> None:
-        self.cycle.alive, self.cycle.clock = self.busy, self.clock
+        self.cycle.alive, self.cycle.clock, self.cycle.older_rules = self.busy, self.clock, self.older_rules
         self.nodes.alive = self.publisher.alive = self.show_life
         if self.hourly is not None:
             self.cycle.acts_now = self.hourly.acts_now
@@ -430,6 +432,8 @@ class Service:
     def cut_checks(self, newest: int, block: int) -> None:
         """a slice of the hourly update; the daily check only while no hour waits. A day point that is the score block of this very pass is read by the
         cycle first: a block's state is stored once"""
+        if self.hourly is not None and self.hourly.first_state is None and self.outcome is not None:
+            self.hourly.first_state = self.outcome.block
         budget = self.check_budget(newest)
         until = self.clock() + budget
         if self.hourly is not None:
@@ -439,8 +443,13 @@ class Service:
                 return
         if self.checks is not None and (left := until - self.clock()) > 0:
             self.checks.step(block - 1, left)
+            if self.hourly is not None and self.checks.redo:
+                self.hourly.redo |= self.checks.redo
+                self.checks.redo.clear()
 
     def check_budget(self, newest: int) -> int:
+        if self.older_rules():
+            return OLDER_BUDGET_S
         if self.cycle.epochs is None:
             return CUT_BUDGET_S
         waits = next((b for x in (self.hourly, self.checks) if x is not None and (b := x.due(newest)) is not None), newest)
@@ -509,7 +518,11 @@ class Service:
 
     def scores_go(self) -> bool:
         """may a public file say a score"""
-        return (self.settings.publish_scores or self.publisher.sink.mode == "dry") and not (self.points.open_holds().keys() & SCORES_ONLY)
+        return (self.settings.publish_scores or self.publisher.sink.mode == "dry") and not (self.points.open_holds().keys() & SCORES_ONLY) and not self.older_rules()
+
+    def older_rules(self) -> bool:
+        """after an update: is there a subnet whose Owner cut lock and Core flow are still those of older rules? Not stored as a hold: an older release would not know it"""
+        return self.hourly is not None and bool(self.hourly.of_older_rules())
 
     def publish(self, out: Outcome) -> None:
         if not self.settings.publish_prices and self.publisher.sink.mode != "dry":
@@ -592,10 +605,10 @@ class Service:
     def score_hold(self) -> dict[str, Any] | None:
         """what live.json says about the hold that takes the scores out; None = there is none"""
         kinds = self.points.open_holds().keys() & SCORES_ONLY
-        if not kinds or not (self.settings.publish_scores or self.publisher.sink.mode == "dry"):
+        if not (kinds or self.older_rules()) or not (self.settings.publish_scores or self.publisher.sink.mode == "dry"):
             return None
-        kind = min(kinds)
-        block = self.points.hold_block(kind) or 0
+        kind = min(kinds, default="rules")
+        block = (self.points.hold_block(kind) if kinds else self.hourly and self.hourly.first_state or self.outcome and self.outcome.block) or 0
         at = self.points.block_time(block)
         return {"why": publish.HOLDS[kind], "since": {"block": block, "time": None if at is None else stamp(at)}}
 
@@ -1057,6 +1070,9 @@ class Service:
         self.alerts("slow", f"{slow_}." if (slow_ := self.latency.slow(self.clock())) else None)
         self.alerts("cut:epoch", f"{self.cycle.epochs.differs}." if self.cycle.epochs is not None and self.cycle.epochs.differs else None)
         self.alerts("cut:check", f"{self.checks.differs}." if self.checks and self.checks.differs else None)
+        self.alerts("cut:table", f"{untold}." if (untold := next((x.untold for x in (self.checks, self.cycle.epochs) if x is not None and x.untold), None)) else None)
+        self.alerts("cut:rules", f"The scores wait since the update: Owner cut lock and Core flow of {len(self.hourly.of_older_rules())} subnets are still those of the rules before it. {self.hourly.note}"
+                    if self.hourly is not None and self.older_rules() and self.clock() - self.started_at > OLDER_LATE_S else None)
         hour = max(self.points.hour_cursor() or 0, done or 0)
         self.alerts("cut:hour", f"The hourly update of Owner cut lock and Core flow was last finished for block {hour}, {cursor - hour} blocks ago. {self.hourly.note}"
                     if self.hourly is not None and done is not None and cursor - hour > HOURS_LATE and self.clock() - self.started_at > START_S else None)
@@ -1149,6 +1165,8 @@ def build(s: Settings, run: bool = False) -> Service:
     svc.hourly.at_once = s.links_at_once
     svc.hourly.untested = cycle.untested
     cycle.between = svc.finish_parts                              # else they would wait for the end of this pass, and the next pages with them: a minute each time
+    if n := svc.at_start("epochs of older rules", lambda: points.drop_older_epochs()):
+        log.info("%s values of epochs were made under older rules and are gone: the hour has them until the next epoch", n)
     svc.first_prices = first_prices.load()
     if n := svc.at_start("pools of the release", lambda: pool_grid.bring(points)):
         log.info("%s pools of the release stored", n)
@@ -1173,6 +1191,10 @@ def build(s: Settings, run: bool = False) -> Service:
         log.info("the payouts of %s days are worked out again: a paid wallet that was a miner got alpha", n)
     if n := svc.at_start("miners of the release", lambda: miner_lists.bring(points, cycle.facts, Path(s.data_dir) / "bootstrap/miners")):
         log.info("the miner rewards of %s days stored", n)
+    if run:
+        svc.at_start("limits of the grades", lambda: limits.keep(s.data_dir))
+    log.info("rules %s, limits of the grades: %s", limits.mark(), "; ".join(limits.lines()))
+    alerts("limits", limits.fault)
     svc.miners = MinerLists(cycle, alerts)
     cycle.ledger = LedgerReads(points, nodes, note=alerts.note)
     source.trail = LedgerFeed(source, exchanges(), cycle.lists.owner_changes, owner_trail.load(), cycle.ledger.answer, cycle.ledger.read)
@@ -1391,6 +1413,9 @@ def summary(svc: Service, out: Outcome) -> str:
 
 def cmd_check(s: Settings) -> int:
     print("This changes nothing and shows no key.", past.words())
+    print(f"rules {limits.mark()}, limits of the grades 1 to 5 (Owner cut lock 2 to 5):", *limits.lines(), sep="\n  ")
+    if limits.fault:
+        print(f"MISTAKE in the limits of the grades, so those above are used: {limits.fault}")
     return preflight.show(preflight.run(s, connect))
 
 

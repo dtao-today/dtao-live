@@ -124,6 +124,7 @@ class Cycle:
         self.alive: Callable[[], Any] = lambda: None           # called for every subnet: the service shows that it works
         self.between: Callable[[], Any] = lambda: None         # called once, when the block's state is stored and before its scores: the subnet pages of the block before are finished by then
         self.took: tuple[float, ...] = ()                      # seconds of the last cycle: wallets, chain reads, scores
+        self.older_rules: Callable[[], bool] = lambda: False                   # Service.older_rules: after an update the values of before are still in use
         self.epochs: Any = None                                 # cut_epochs.py: reward values of every epoch up to the score block; None = switched off
         self.trail_turn: Collection[SubnetId] = ()              # whose bundle the service wants after the scores, for the tracing page (trail_files.py)
         self.trail_bundles: dict[SubnetId, Bundle] = {}
@@ -655,7 +656,7 @@ class Cycle:
         out.unread = [s.sid for n, s in out.state.subnets.items() if n and trading(out.state, n) is None]
         for sid in out.unread:                                                  # the next cycle reads it again: no repair, no state
             out.withheld.setdefault(sid, f"the pool could not be read at block {out.block}")
-        if doubt := sorted(self.points.open_holds().keys() & SCORES_ONLY):     # somebody doubts them: such a score is never "the last settled one"
+        if doubt := sorted(self.points.open_holds().keys() & SCORES_ONLY | ({"rules"} if self.older_rules() else set())):     # somebody doubts them, or they are made with values of older rules: such a score is never "the last settled one"
             out.results = [r if r.grade is None else dataclasses.replace(r, why_unrated=f"made while a hold was open: {', '.join(doubt)}") for r in out.results]
         self.points.save_results(out.results)
 

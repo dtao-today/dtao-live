@@ -300,7 +300,7 @@ def test_a_start_that_never_gets_to_a_live_file_is_told_and_the_old_question_goe
 def test_after_a_start_the_hourly_update_has_two_hours_to_catch_up(w):
     from types import SimpleNamespace
     w.step(deep=True)
-    w.svc.hourly = SimpleNamespace(note="old days are read again", acted={}, gaps={}, failed=False)
+    w.svc.hourly = SimpleNamespace(note="old days are read again", acted={}, gaps={}, failed=False, of_older_rules=set)
     w.source.points.set_cut_cursor(w.chain.head - 5000)
     w.svc.started_at = w.now
     w.now += 7000

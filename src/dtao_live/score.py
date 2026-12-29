@@ -26,6 +26,7 @@ from .events import GAMMA_KEY
 from .ledger import MINER, REWARDS_FROM, Account, Hop, Ledger, Line, Sold, way_to
 from .model import BLOCKS_PER_DAY, LENT_CASH, LENT_UNKNOWN, RAO, Bundle, CheckValue, Cls, Kind, LockPoint, Member, Move, Result, SubnetId, View, WalletPoint
 from .one_wallet import joined_points
+from .regrade import again
 from .rule_code import RULES
 
 LINE_NUM, LINE_DEN = 10, 100           # RULES 2 / 10.1: a large holder has MORE than 10% of circulating alpha
@@ -503,6 +504,7 @@ def _why_unrated(bundle: Bundle, grade: int | None, checks: Mapping[str, CheckVa
 def _view(bundle: Bundle, view: View, s: Sets, cut: CheckValue, core: CheckValue) -> Result:
     lock, rug = lock_check(bundle, view.tracing, s), rug_check(bundle, view.tracing, s)
     flow = flow_check(bundle, view, s)
+    cut = again(cut, "cut")                                             # it can be of an hour before the limits changed
     grade = final_grade(lock, rug, cut, flow)
     why = _why_unrated(bundle, grade, {"lock": lock, "rug": rug, "cut": cut, "flow": flow})
     price = bundle.pool.price_rao if bundle.pool else None

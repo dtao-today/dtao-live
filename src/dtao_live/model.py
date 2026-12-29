@@ -10,10 +10,10 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
+from .limits import mark
+
 if TYPE_CHECKING:
     from .ledger import Ledger, Term
-
-RULES_VERSION = "7.4"
 
 RAO = 10**9
 BLOCKS_PER_DAY = 7200
@@ -313,7 +313,7 @@ class Result:
     core_flow: CheckValue
     price_rao: int | None = None
     mcap_rao: int | None = None
-    rules: str = RULES_VERSION
+    rules: str = field(default_factory=mark)     # and the limits of the grades
 
 
 class Source(ABC):

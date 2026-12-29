@@ -110,6 +110,8 @@ RULES: dict[str, Rule] = {
                       "Look at the account of this provider: the key or the plan may have ended.", wait=3600),
     "nodes:away": Rule(LOUD, "nobody would notice until the last node fails too", "A node is of no use for more than a day: {text}", FINE, "The other nodes do its work.", "Look what is wrong with it, or take it out of config.toml:", CHECK),
     "clock": Rule(LOUD, "times on the site and all delays are measured with it", "The clock of this server is wrong", FINE, "", "Set the time of the server, then look at the answer:", "timedatectl", wait=1800, detail=True),
+    "limits": Rule(LOUD, "he has just changed them and must know that they do not count", "The new limits of the grades are not used: limits.toml has a mistake", "The site is live. The message below says which limits it uses now.", "",
+                   "Correct the line named here, then restart:", RESTART, detail=True),
     # ---- publishing or scores on hold
     "audit": Rule(LOUD, "some numbers can be wrong", "The daily check found a difference", "The site is live and goes on. Some numbers can be wrong.",
                   "The service reads again from the nodes what differs, works the scores out again and repeats the check every hour. This message changes when it is clean.", FORWARD, detail=True),
@@ -118,7 +120,7 @@ RULES: dict[str, Rule] = {
     "hold": Rule(LOUD, "publishing is stopped", "Publishing is on hold: {last}", OLD, "It was stopped by hand. The service ends the hold by itself after 24 hours.", "When the reason is over earlier:", "docker/dtao.sh service release {last}", detail=True),
     # ---- single subnets: one message for all of them (subnets_fact)
     "subnets": Rule(LOUD, "the message made of the four below", "", does="The service tries again with every new score, about once a minute.", group=SUBNETS),
-    "expired": Rule(LOUD, "its score is gone from the site: somebody has to look why there is no new one", "", you=FORWARD, group=SUBNETS),
+    "expired": Rule(LOG, "of releases before 0.2.17: their open message still has to end", "", group=SUBNETS),
     "subnet": Rule(LOUD, "the repairs did not help; the subnet gets no new score until somebody looks at it", "", you=FORWARD, wait=900, group=SUBNETS, detail=True),
     "fell": Rule(LOUD, "a subnet has no score for more than 15 minutes", "", wait=900, group=SUBNETS),
     "held": Rule(LOUD, "a subnet shows an old score for more than 15 minutes", "", wait=900, group=SUBNETS),
@@ -151,6 +153,8 @@ RULES: dict[str, Rule] = {
     "cut:archive": Rule(DAILY, "the last value is shown, with its date", "Old days are missing that only an archive node has: {subnets}", wait=3600),
     "cut:epoch": Rule(DAILY, "the value of the last hour is used", "The two ways to count Owner cut lock differ, the hourly value is used: please forward", wait=0),
     "cut:check": Rule(DAILY, "the value of the daily check is used", "The hourly and the daily Owner cut lock differ, the daily value is used: please forward", wait=0),
+    "cut:table": Rule(DAILY, "all values are right, only the list of differences lacks something", "A difference between the hourly and the daily values could not be written down: please forward", wait=0),
+    "cut:rules": Rule(LOUD, "all scores stand still", "The scores wait since the update", "There are no new scores since {since}.", "The last scores of before the update are shown, with their date. Prices go on.", FORWARD),
     "cut:loop": Rule(DAILY, "the hourly values go on", "One day of Owner cut lock never gets done: please forward", wait=3600),
     "cut:lock": Rule(DAILY, "one owner has no Owner cut lock, all other subnets go on", "It is not known who got a lock, please forward: {text}", wait=0),
     "second": Rule(DAILY, "the other checks of the audit passed", "The stored events could not be compared with SQD for days", wait=0),

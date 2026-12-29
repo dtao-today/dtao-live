@@ -1,6 +1,6 @@
 # Differences from the backend of dtao.today
 
-The backend of the site, release 0.2.16, has the same code for rules, scores, chain reads, events and the service as this repository,
+The backend of the site, release 0.2.17, has the same code for rules, scores, chain reads, events and the service as this repository,
 together with the parts that belong to the site alone. The differences:
 
 - **Installation:** `bootstrap.py` makes the whole past from public sources, and `docker/` runs everything in containers. The
@@ -9,6 +9,22 @@ together with the parts that belong to the site alone. The differences:
   (`past.py`, `docker/dtao.sh start --short`).
 - **Removed:** unused code for manual decisions, since all links come from the rules. Also the page builder and the design of the
   site, and the installer of its host.
+
+## Release 0.2.17, December 2026
+
+In the scoring code:
+
+- **New limits for Owner flow** (rule book 7.5, 10.4): a 5 from −1%, a 4 from −3%, a 3 from −5%, a 2 from −10%, a 1 from −15%, else 0. Before:
+  −1, −2, −3, −5 and −10%. The other three checks keep theirs. On 29 December 2026 this made 33 of 460 scores better by one, on 17 subnets.
+- **All limits of the grades stand in one table** (`rules/dc_rules.py`, `LADDER`). You can set others in `config/limits.toml` (INSTALL.md, Settings).
+  `live.json` names those in force under `limits`.
+- **Stored scores are graded again** from their stored values when the limits change (`regrade.py`). So a value, its grade and the limits always agree.
+- **A last known score has no end any more.** Before, one made with older rules ended after 48 hours. Now it stays, with its date, until there is a new one.
+- **Every difference between two ways to work out the same value is written down** in a new table (`value_diff.py`): the hours against the daily check,
+  an epoch against the hour. Without containers, `python -m dtao_live.value_diff open --config FILE` lists those without a cause yet.
+- **Stored values of Owner cut lock and Core flow say which rules made them** (`value_mark.py`). After a change of the rules no new score uses older ones:
+  the last scores stay, with their date, until every value is made again. This release needs no such wait, because 7.5 works out the values as 7.4 did.
+- **An installation from before:** `git pull`, then `docker/dtao.sh start`. It makes the new table, and the stored scores follow the new limits at once.
 
 ## Release 0.2.16, December 2026
 

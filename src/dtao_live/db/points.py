@@ -12,11 +12,13 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
+from .. import value_mark
 from ..redact import clean
 from ..cut_reads import DAY, Values
 from ..model import CheckValue, Cls, DayPart, Hour, LockMove, LockPoint, Member, PoolPoint, Result, SubnetId, View, WalletPoint
 from ..owner_links import Seen
 from ..reads import State, Subnet, ss58
+from ..value_diff import Diff
 from .codec import pubkey
 from .store import LINKS_AGAIN, NEVER, READ_GAP, EventStore, hex32, raw32
 
@@ -629,7 +631,7 @@ class Points:
         self.conn.execute("INSERT INTO kept_check (netuid, reg_block, view, name, block, value, source, covers) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
                           "ON CONFLICT (netuid, reg_block, view, name, block) DO UPDATE SET value = EXCLUDED.value, source = EXCLUDED.source, covers = EXCLUDED.covers "
                           "WHERE (kept_check.value, kept_check.source, kept_check.covers) IS DISTINCT FROM (EXCLUDED.value, EXCLUDED.source, EXCLUDED.covers)",
-                          (sid.netuid, sid.reg_block, view.value, name, block, _json(dataclasses.asdict(value)), source, None if covers is None else _json(covers)))
+                          (sid.netuid, sid.reg_block, view.value, name, block, _json(dataclasses.asdict(value)), source, None if (x := value_mark.marked(covers)) is None else _json(x)))
 
     def kept_checks(self, sid: SubnetId, name: str, at_most: int) -> dict[View, tuple[int, CheckValue, dict[str, Any] | None]]:
         """view -> (block, value, wallet list it was made with) of the last one"""
@@ -687,10 +689,6 @@ class Points:
     def drop_hour_values(self, before: int, since: int = 0) -> None:
         self.conn.execute("DELETE FROM hour_read WHERE block >= %s AND block < %s", (since, before))
 
-    def kept_at(self, block: int) -> set[SubnetId]:
-        """subnets that have a kept Owner cut lock of exactly this block"""
-        return {_sid(n, reg) for n, reg in self.conn.execute("SELECT DISTINCT netuid, reg_block FROM kept_check WHERE name = 'cut' AND block = %s", (block,)).fetchall()}
-
     def prune_hours(self, before: int) -> None:
         self.conn.execute("DELETE FROM kept_check WHERE source = 'hourly' AND block < %s", (before,))
 
@@ -702,7 +700,7 @@ class Points:
                               "DO UPDATE SET from_block = EXCLUDED.from_block, parts = EXCLUDED.parts", (sid.netuid, sid.reg_block, block, part.from_block, _json(dict(part.parts))))
             self._many("INSERT INTO epoch_check (netuid, reg_block, view, name, block, value, covers) VALUES (%s,%s,%s,%s,%s,%s,%s) "
                        "ON CONFLICT (netuid, reg_block, view, name, block) DO UPDATE SET value = EXCLUDED.value, covers = EXCLUDED.covers",
-                       [(sid.netuid, sid.reg_block, v.value, name, block, _json(dataclasses.asdict(x)), _json(covers)) for name, per in checks.items() for v, x in per.items()])
+                       [(sid.netuid, sid.reg_block, v.value, name, block, _json(dataclasses.asdict(x)), _json(value_mark.marked(covers))) for name, per in checks.items() for v, x in per.items()])
 
     def epoch_checks(self, sid: SubnetId, name: str, at_most: int) -> dict[View, tuple[int, CheckValue, dict[str, Any] | None]]:
         """as kept_checks; {} while the last comparison with the hourly run differed"""
@@ -710,6 +708,10 @@ class Points:
                                  "AND NOT EXISTS (SELECT 1 FROM epoch_diff d WHERE d.netuid = e.netuid AND d.reg_block = e.reg_block) ORDER BY view, block DESC",
                                  (sid.netuid, sid.reg_block, name, at_most)).fetchall()
         return {View(v): (b, _kept(x, b), c) for v, b, x, c in rows}
+
+    def epoch_made_with(self, sid: SubnetId, block: int) -> dict[str, Any] | None:
+        r = self.conn.execute("SELECT covers FROM epoch_check WHERE netuid = %s AND reg_block = %s AND block = %s ORDER BY name, view LIMIT 1", (sid.netuid, sid.reg_block, block)).fetchone()
+        return None if r is None else r[0]
 
     def epoch_part(self, sid: SubnetId, block: int, exact: bool = True) -> DayPart | None:
         """the open day that ends at this block, or (exact = False) the last one up to it"""
@@ -739,6 +741,59 @@ class Points:
     def prune_epochs(self, before: int) -> None:
         self.conn.execute("DELETE FROM epoch_part WHERE block < %s", (before,))
         self.conn.execute("DELETE FROM epoch_check WHERE block < %s", (before,))
+
+    # ---- what the values were made with (value_mark.py), and the table of differences (value_diff.py)
+    def made_with(self) -> dict[SubnetId, dict[str, Any] | None]:
+        """subnet -> the wallet list, with its mark, beside the last value of the hourly or the daily run"""
+        return {_sid(n, reg): c for n, reg, c in self.conn.execute(
+            "SELECT DISTINCT ON (k.netuid, k.reg_block) k.netuid, k.reg_block, k.covers FROM (SELECT netuid, reg_block, max(block) AS block FROM kept_check WHERE name = 'cut' GROUP BY netuid, reg_block) m "
+            "JOIN kept_check k ON k.netuid = m.netuid AND k.reg_block = m.reg_block AND k.block = m.block AND k.name = 'cut' ORDER BY k.netuid, k.reg_block, k.view").fetchall()}
+
+    def made_at(self, block: int) -> dict[SubnetId, dict[str, Any] | None]:
+        """the same for the values of exactly this block; a subnet without one is not in it"""
+        return {_sid(n, reg): c for n, reg, c in self.conn.execute("SELECT DISTINCT ON (netuid, reg_block) netuid, reg_block, covers FROM kept_check WHERE name = 'cut' AND block = %s "
+                                                                   "ORDER BY netuid, reg_block, view", (block,)).fetchall()}
+
+    def drop_older_epochs(self) -> int:
+        """values of epochs made under other rules: they would stand beside new hours. The hour has the value until the next epoch"""
+        old = [m for (m,) in self.conn.execute("SELECT DISTINCT covers->>%s FROM epoch_check", (value_mark.RULES,)).fetchall() if not value_mark.ours({value_mark.RULES: m})]
+        if not old:
+            return 0
+        with self.conn.transaction():
+            n = self.conn.execute("DELETE FROM epoch_check WHERE coalesce(covers->>%s, '') = ANY(%s)", (value_mark.RULES, [m or "" for m in old])).rowcount
+            self.conn.execute("DELETE FROM epoch_part p WHERE NOT EXISTS (SELECT 1 FROM epoch_check c WHERE c.netuid = p.netuid AND c.reg_block = p.reg_block AND c.block = p.block)")
+            self.conn.execute("DELETE FROM epoch_diff")
+        return n
+
+    def keep_diffs(self, rows: Iterable[Diff]) -> None:
+        """the first look at a block is the one that counts: a second one compares a value with itself"""
+        self._many("INSERT INTO value_diff (netuid, reg_block, block, kind, numbers, input, detail) VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                   [(d.sid.netuid, d.sid.reg_block, d.block, d.kind, _json({k: list(v) for k, v in d.numbers.items()}), d.input, _json(dict(d.detail))) for d in rows])
+
+    def diffs(self, since: int) -> list[tuple[Any, ...]]:
+        return self.conn.execute("SELECT netuid, reg_block, block, kind, numbers, input, detail, cause, found, repaired FROM value_diff WHERE block >= %s ORDER BY block, netuid, kind", (since,)).fetchall()
+
+    def explain_diff(self, netuid: int, block: int, kind: str, cause: str) -> int:
+        return self.conn.execute("UPDATE value_diff SET cause = %s WHERE netuid = %s AND block = %s AND kind = %s", (cause, netuid, block, kind)).rowcount
+
+    def not_repaired(self) -> set[SubnetId]:
+        """subnets with an hour that was made with a day the daily check has corrected since"""
+        return {_sid(n, reg) for n, reg in self.conn.execute("SELECT DISTINCT netuid, reg_block FROM value_diff WHERE repaired IS NULL AND kind <> 'epoch'").fetchall()}
+
+    def repaired(self, sid: SubnetId, block: int) -> None:
+        """a value of this block was made from the stored days"""
+        self.conn.execute("UPDATE value_diff SET repaired = now() WHERE netuid = %s AND reg_block = %s AND block <= %s AND kind <> 'epoch' AND repaired IS NULL", (sid.netuid, sid.reg_block, block))
+
+    def repaired_where_nothing_came_after(self, block: int) -> None:
+        """the daily values are the last ones: nothing in use was made with the others"""
+        self.conn.execute("UPDATE value_diff d SET repaired = now() WHERE block = %s AND kind <> 'epoch' AND repaired IS NULL AND NOT EXISTS "
+                          "(SELECT 1 FROM kept_check k WHERE k.netuid = d.netuid AND k.reg_block = d.reg_block AND k.block > d.block)", (block,))
+
+    def epoch_repaired(self, sid: SubnetId) -> None:
+        self.conn.execute("UPDATE value_diff SET repaired = now() WHERE netuid = %s AND reg_block = %s AND kind = 'epoch' AND repaired IS NULL", (sid.netuid, sid.reg_block))
+
+    def prune_diffs(self, before: int) -> None:
+        self.conn.execute("DELETE FROM value_diff WHERE block < %s", (before,))
 
     def pools_at(self, sid: SubnetId, blocks: Collection[int]) -> dict[int, tuple[int, int, int]]:
         """block -> (TAO, alpha, protocol alpha) of the pool, where a score block read it"""
@@ -931,6 +986,14 @@ class Points:
     def set_mark(self, name: str, block: int, sha256: str) -> None:
         self.conn.execute("INSERT INTO sync_cursor (name, block, hash) VALUES (%s, %s, %s) ON CONFLICT (name) DO UPDATE SET block = EXCLUDED.block, hash = EXCLUDED.hash",
                           (name, block, bytes.fromhex(sha256)))
+
+    def rules_wait(self) -> bool:
+        """after an update with other rules: not every value is made again yet (cut_hourly.of_older_rules)"""
+        r = self.conn.execute("SELECT block FROM sync_cursor WHERE name = 'rules_wait'").fetchone()
+        return r is not None and r[0] == 1
+
+    def set_rules_wait(self, on: bool) -> None:
+        self.conn.execute("INSERT INTO sync_cursor (name, block) VALUES ('rules_wait', %s) ON CONFLICT (name) DO UPDATE SET block = EXCLUDED.block", (int(on),))
 
     # ---- holds, audits, publish log
     def open_holds(self) -> dict[str, str]:

@@ -12,7 +12,7 @@ BOOK = re.sub(r"\s+", " ", (Path(__file__).parents[1] / "RULES_FINAL_7_0.md").re
 
 
 def test_the_book_and_the_code_have_one_version():
-    from dtao_live.model import RULES_VERSION
+    from dtao_live.limits import RULES_VERSION
     assert BOOK.startswith(f"# The rules, version {RULES_VERSION} ")
 
 

@@ -23,6 +23,7 @@ from .nodes import Nodes
 from .pgsource import PgSource
 from .locks import pledged_now
 from .reads import PinnedReader, ReadError, pin_older, read_deposits, read_lent, read_longs, read_pools, with_lent, with_repay
+from .regrade import graded_now
 from .score import DEPOSIT_UNREAD
 from .stakes import control_in, read_stakes
 
@@ -126,7 +127,7 @@ def unread(r: Result) -> bool:
 
 def scores_again(source: PgSource, block: int, score: Callable[[SubnetId], dict[View, Result]], skip: Iterable[SubnetId]) -> tuple[str, str | None]:
     source.forget()
-    have = {(r.sid, r.view): r for r in source.points.results(block)}
+    have = {(r.sid, r.view): graded_now(r) for r in source.points.results(block)}
     skip, n, not_read = set(skip), 0, set[int]()
     for sid in source.subnets(block):
         if sid in skip:

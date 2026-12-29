@@ -1,6 +1,6 @@
 # Installing dtao-live
 
-**Not proven yet:** the scoring code is that of release 0.2.16 of the backend of https://dtao.today. The short test ran through twice, on
+**Not proven yet:** the scoring code is that of release 0.2.17 of the backend of https://dtao.today. The short test ran through twice, on
 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15, both times without containers. The steps for the whole past ran one by one, partly with helper scripts
 ([below](#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet, and some times below are
 estimates. Reports are welcome, with the last lines of the log:
@@ -218,6 +218,10 @@ shows before that what it needs. When `once` ends with code 1, an answer didn't 
 - `config/` can be read by you and your group only, and so can the files you put into `config/secrets/`.
 - `config/config.toml` is made from `.env` once. Delete it after a change in `.env`.
 - Everything else, with its range and reason: `src/dtao_live/settings.py`.
+- **Other limits of the grades:** `cp src/dtao_live/deploy/limits.example.toml config/limits.toml` and write the ones you want into it.
+  `docker/dtao.sh check` prints the limits it would use and names a mistake; then `docker/dtao.sh restart`. Stored scores are graded again from
+  their values. With a mistake in the file the last good limits stay, and the log names the line. Your scores then differ from those of
+  dtao.today: `live.json` says so with a mark behind the version of the rules (`7.5-3fa2`), and `docker/dtao.sh report` lists the grades that differ. `recompute` without a config file uses the limits of the release.
 - Off by default: the TAO price in dollars (from TaoMarketCap), and what needs an account of your own: messages by Telegram, a
   check-in address, uploading the files to a Vercel Blob store.
 

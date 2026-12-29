@@ -10,7 +10,8 @@ from dataclasses import replace
 import pytest
 
 from dtao_live import ledger as L, trail_file as T
-from dtao_live.model import RAO, RULES_VERSION, Bundle, Cls, Kind, Member, SubnetId
+from dtao_live.limits import RULES_VERSION
+from dtao_live.model import RAO, Bundle, Cls, Kind, Member, SubnetId
 from dtao_live.tests import test_ledger as TL, test_ledger_random as TR
 
 IN, OUT = ("got", "start", "bought"), ("sold", "sent", "to_exchange", "ended", "home")

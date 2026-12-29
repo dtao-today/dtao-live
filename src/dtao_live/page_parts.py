@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import owner_positions
+from . import limits, owner_positions
 from .contract_values import uploads
 from .db.codec import Row, decode
 from .events import TRANSFER_NAMES, address
@@ -257,7 +257,7 @@ class PageParts:
         for b, n in sorted(changed):
             if (on := self.locks.at(n, b)) is not None:
                 at_event.setdefault(str(b), {})[str(n)] = on
-        return {"results.json": {"block": out.block, "block_hash": reads["block_hash"], "results": results},
+        return {"results.json": {"block": out.block, "block_hash": reads["block_hash"], "limits": limits.now(), "results": results},
                 "reads.json": reads,
                 "members.json": {"members": [dataclasses.asdict(m) for m in members], "acts": self._acts_of(members), "acts_alpha": "legs", "uploads": uploads(self.source, members, out.block, self._first_tao)},
                 "hours.json": {str(b): self._windows(b) for b in sorted(older)},

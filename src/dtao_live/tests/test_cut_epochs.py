@@ -109,7 +109,7 @@ def test_the_hour_at_the_same_block_gives_the_same_numbers_and_wins(w, cheap):
     assert w.points.hour_cursor() == h
     its = next(p for p in w.points.day_parts(SID, D, h) if p.to_block == h)
     assert differences(part, its) == []
-    assert CE._unlike(part, its, every=True) == [] and [p.parts.get("rates") for p in (part, its)] == ([1, 1] if cheap else [None, None])
+    assert CE._unlike(part, its, every=True) == {} and [p.parts.get("rates") for p in (part, its)] == ([1, 1] if cheap else [None, None])
     for name, per in fast.items():
         for v, (b, x, _c) in w.points.kept_checks(SID, name, h).items():
             assert b == h and same(per[v][1], x), (name, v, per[v][1], x)

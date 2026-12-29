@@ -12,7 +12,8 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
-from ..model import BLOCKS_PER_DAY, RAO, RULES_VERSION, circulating_of
+from .. import limits
+from ..model import BLOCKS_PER_DAY, RAO, circulating_of
 from . import age as age_
 from . import cells, hint_texts, reasons, tao_lines
 from .inputs import VIEW_OF, Snap, supply
@@ -122,7 +123,7 @@ def doc(snap: Snap, *, scores: bool = True, withheld: Mapping[int, str] | None =
             show.pop("why", None)
         out[str(n)] = {"reg": snap.subnet(n)["sid"]["reg_block"], "price": price[n], "mcap": None if cap[n] is None else round(cap[n], 1), "show": show}
     at = datetime.fromtimestamp(snap.extra["timestamp_ms"] / 1000, UTC)
-    return {"schema": SCHEMA, "block": snap.block, "time": at.strftime("%Y-%m-%dT%H:%M:%SZ"), "rules": RULES_VERSION, "subnets": out}
+    return {"schema": SCHEMA, "block": snap.block, "time": at.strftime("%Y-%m-%dT%H:%M:%SZ"), "rules": limits.mark(), "limits": limits.now(), "subnets": out}
 
 
 ASK_MIN, ASK_MAX = 10, 60                                                         # a page takes no other `ask`

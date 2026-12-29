@@ -205,7 +205,7 @@ def test_near_the_limit_every_fifteen_minutes_and_at_the_limit_not_at_all(w):
 
 class Acted:
     """stands for the hourly update: subnet -> block of the last act of its owner side"""
-    failed, note, gaps = False, "", {}
+    failed, note, gaps, first_state, of_older_rules = False, "", {}, 0, set
 
     def __init__(self):
         self.acted = {}

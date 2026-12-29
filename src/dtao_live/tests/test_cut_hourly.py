@@ -107,7 +107,7 @@ def test_the_hours_of_a_day_and_the_day_give_the_same(w):
     assert seen == [(D + HOUR - ACTIVE, 0, False), (D + 4 * HOUR - ACTIVE, 300, False), (D + 13 * HOUR - ACTIVE, 300, False), (D + DAY - HOUR - ACTIVE, 300, False)]
 
     compared, real = [], w.svc.checks._compare
-    w.svc.checks._compare = lambda hours, day, d: compared.append([differences(hours[s], p) for s, p in day.items()]) or real(hours, day, d)
+    w.svc.checks._compare = lambda hours, day, d, world: compared.append([differences(hours[s], p) for s, p in day.items()]) or real(hours, day, d, world)
     by_hour = {}
     keep = w.points.keep_check
     w.points.keep_check = lambda s, v, name, b, x, source, covers: (by_hour.setdefault((s, v, name, source), x) if b == D + DAY else None, keep(s, v, name, b, x, source, covers))

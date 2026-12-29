@@ -40,7 +40,7 @@ Parts = dict[str, float | int | None]
 U16, U64 = 65535, 2**64 - 1
 OWNER, VALIDATOR = 2, 3                        # positions in SubnetEmissionWeights: burn, recycle, owner, validator, miner
 FULL_TAKE = 0.999                              # a hotkey that keeps everything: no dividend left to scale up from
-CUT_WORST, CUT_BEST = RULES.check_grade("nc", 0.0), 5
+CUT_BEST = 5
 LOCK_EPS = 0.05 * RAO                          # storage rounding of the lock reads; never decides a class or a grade
 
 
@@ -746,7 +746,7 @@ def grade_without_cut(lock: CheckValue, rug: CheckValue, flow: CheckValue, cut: 
     """(is the final grade the same whatever the Owner cut lock is, that grade). The final grade never falls when one check rises, so the
     two ends decide: the lowest and the highest grade the cut lock can have (0% and 100% when nothing is known about it)."""
     p = cut.parts if cut else {}
-    lo, hi = int(p.get("grade_lo") or CUT_WORST), int(p.get("grade_hi") or CUT_BEST)
+    lo, hi = int(p.get("grade_lo") or RULES.check_grade("nc", 0.0)), int(p.get("grade_hi") or CUT_BEST)
     ends = {final_grade(lock, rug, _at_grade(g), flow) for g in (lo, hi)}
     return len(ends) == 1, ends.pop() if len(ends) == 1 else None
 

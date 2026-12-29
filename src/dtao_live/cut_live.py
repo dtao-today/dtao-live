@@ -18,9 +18,10 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import replace
 from typing import Any
 
+from . import value_mark
 from .redact import clean
 from .swapped_keys import Idle
-from . import cut as C, day_ship, new_links
+from . import cut as C, day_ship, new_links, value_diff
 from .checks import REKEYED
 from .class_change import WAS, WAS_LOCK, as_before, class_before, lacking
 from .cut_days import AGAIN, NEW, Day, Events, Who, World, divided, edges, extend_day, make_day, outdated, piece_starts, uncovered, unpriced
@@ -37,6 +38,7 @@ from .pgsource import PgSource, S, address
 from .pool_grid import PoolGrid
 from .reads import Link, Pin, ReadError, pin_older, read_state
 from .former_days import joined
+from .regrade import again
 from .score import _options, _settled, flow_check, sets_of
 from .uids import was_miner
 
@@ -57,6 +59,7 @@ AGAIN_S, NO_MORE = 3600.0, 5                     # a day to be made again that n
 AGAIN_DAYS = 7                                   # a day that lacks one of these is made again at each of the next day points
 WEIGHTS_FROM = 9_319_004                         # from this block on the chain says who gets which part of the new alpha (RULES, "emission weights"). The days before came with the release and cannot be made here
 NEEDED = ("owner_slot", "mined", "take", "miner_tao", "root_sells_tao")
+MARKS = ("covers", value_diff.CONTRACT, WAS, WAS_LOCK, MARK, AGAIN, EVENTS_AGAIN, NEW)          # names of a day that are no amounts
 TRAIL_S = 60.0                                   # for the reads the trail of a day point still lacks
 OLD_MAPS = 10                                    # lock maps of old day points read in one run: about 10 requests each
 
@@ -159,6 +162,8 @@ class DailyChecks:
         self.waits: dict[int, frozenset[str]] = {}     # netuid -> newly linked wallets whose old days nobody can read now: the run is made without them
         self.before: dict[int, dict[str, Member]] = {}  # netuid -> linked wallets with a new class whose old days nobody can read now: they count in their last class
         self.unmade: dict[int, frozenset[str]] = {}    # netuid -> wallets whose old days could be read and not made: the days stay as they were, without them
+        self.untold: str | None = None                 # for the owner: the table of differences lacks something
+        self.redo: set[SubnetId] = set()               # hours made with a day this check has corrected since: the hourly run makes these again at once
         self.stand = StandIns(nodes, clock)
         self.idle = Idle(source)
         self.told: set[tuple[SubnetId, int]] = set()  # the days whose missing blocks for the validator take are in the log
@@ -240,6 +245,7 @@ class DailyChecks:
             return False
 
     def _run(self, d: int, go_on: Callable[[], bool]) -> bool:
+        self.untold = None
         self._state(d)
         sids = self.source.subnets(d)
         start = {s: self._start(s, d) for s in sids}
@@ -287,21 +293,25 @@ class DailyChecks:
         days = self._no_worse(w, self._make_all(w, new, late), {x[:2] for x in again})
         by_hours = self._last_days(sids, d) if first else {}
         with self.points.conn.transaction():
+            self._table(lambda: self._keep_older_days(days, d))                 # before they are replaced
             self.points.add_day_parts(days)
             for s in sids:
                 self._edges(w, s, d)
-        if first:                                                               # whole days: the router balances are there only after _edges
-            self._differs(d, self._compare(by_hours, self._last_days(sids, d), d))
+            if first:                                                           # whole days: the router balances are there only after _edges. Stored together: a stop in between would lose what the hours had
+                self._differs(d, self._compare(by_hours, self._last_days(sids, d), d, w))
         kept = {s: self.checks(s, d, w) for s in sids}
         if self._read_trail(waiting := [s for s, (cut, core, _c) in kept.items() if any(trail_waits(x) for per in (cut, core) for x in per.values())]):
             kept |= {s: self.checks(s, d, w) for s in waiting}
-        if first:
-            self._differs(d, self._compare_checks(kept, d))
         with self.points.conn.transaction():
+            if first:
+                self._differs(d, self._compare_checks(kept, d, w))
             for s, (cut, core, covers) in kept.items():
                 self._keep_checks(s, d, cut, core, "daily", covers)
+            self.points.repaired_where_nothing_came_after(d)
+            self.points.prune_diffs(d - value_diff.KEEP)
             self.points.set_cut_cursor(d)
             self.points.drop_cut_values(d)
+        self.redo |= self.points.not_repaired()
         self._old_maps(d)
         self.gaps = {s.netuid: self._reason(s, str(why), w, d) for s, (cut, _core, _c) in kept.items() if (why := next((c.why_null for c in cut.values() if c.grade is None), None))}
         self.note = f"day point {d}: done, {len(self.gaps)} of {len(kept)} subnets without Owner cut lock" + \
@@ -405,33 +415,93 @@ class DailyChecks:
             return False
 
     def _differs(self, d: int, found: str | None) -> None:
-        """the first difference of a day point stays: a second try finds the daily day in place of the hourly one"""
+        """the first difference of a day point stays: a second try finds the daily day in place of the hourly one. After a restart in between it comes from the table"""
+        if self.compared != d and found is None and (odd := sorted({r[0] for r in self.points.diffs(d) if r[2] == d and r[3] == "day" and r[5] not in (value_diff.LINK, value_diff.RULES, value_diff.NEAR)})):
+            found = f"The day up to block {d} came out otherwise in the daily check than in the hourly updates on {len(odd)} subnets: {', '.join(f'SN{n}' for n in odd[:12])}. The daily values are used"
         self.differs, self.compared = (self.differs if self.compared == d else None) or found, d
 
     def _last_days(self, sids: Iterable[SubnetId], d: int) -> dict[SubnetId, DayPart]:
         return {s: p for s in sids for p in self.points.day_parts(s, d - DAY, d) if p.to_block == d}
 
-    def _compare(self, hours: Mapping[SubnetId, DayPart], day: Mapping[SubnetId, DayPart], d: int) -> str | None:
-        """the day (.., d] as the hours made it against the one of this run: every value of every subnet that had the same wallets both times"""
-        n, bad = 0, list[str]()
+    def _keep_older_days(self, days: Sequence[DayPart], d: int) -> None:
+        """the older days of a run whose numbers are not those stored until now: a value at D can differ through them alone. A wallet found late can change 180 days: the first numbers are
+        stored, and how many there were, and every day"""
+        out: dict[SubnetId, dict[str, value_diff.Pair]] = {}
+        others = set[SubnetId]()                                                # with a wallet that was found or let go since
+        for p in days:
+            if p.to_block < d and (was := next((x for x in self.points.day_parts(p.sid, p.from_block, p.to_block) if x.from_block == p.from_block), None)) is not None:
+                out.setdefault(p.sid, {}).update({f"{p.from_block} {k}": x for k, x in value_diff.numbers(was, p, MARKS).items()})
+                if value_diff.lists(value_diff.covered(was), value_diff.covered(p)):
+                    others.add(p.sid)
+        self.points.keep_diffs(value_diff.Diff(s, d, "older", dict([*x.items()][:value_diff.MOST]), value_diff.LINK if s in others else value_diff.OLDER,
+                                               {"numbers": len(x), "days": sorted({int(k.split()[0]) for k in x})}) for s, x in out.items() if x)
+
+    def _table(self, write: Callable[[], None]) -> None:
+        """a fault in the table of differences costs no value of the day"""
+        try:
+            with self.points.conn.transaction():
+                write()
+        except Exception as e:  # noqa: BLE001
+            log.exception("the table of differences")
+            self.untold = f"The table of differences between the hourly and the daily values could not be written: {type(e).__name__}: {clean(str(e))[:200]}"
+
+    def _quick_reads(self) -> Mapping[int, Mapping[str, bytes | None]]:
+        """what the hours read of the day, as long as it is stored"""
+        return self.points.hour_values().by
+
+    def _keep_day_diffs(self, hours: Mapping[SubnetId, DayPart], day: Mapping[SubnetId, DayPart], d: int, w: World) -> None:
+        """every difference of every subnet, those with other wallets too"""
+        found = {s: x for s, old in hours.items() if (new := day.get(s)) is not None and new.from_block == old.from_block and (x := value_diff.numbers(old, new, MARKS))}
+        if not found:
+            return
+        quick, with_ = self._quick_reads(), self.points.made_at(d)
+        rows = []
+        for s, x in found.items():
+            old, new, who = hours[s], day[s], w.who[s.netuid]
+            wallets = value_diff.lists(with_.get(s) or {}, covers_of(who)) if with_.get(s) else {}
+            near = any(p.parts.get(MARK) or {AGAIN, EVENTS_AGAIN} & p.parts.keys() for p in (old, new))
+            chain = value_diff.reads(quick, w.values.by, s.netuid, who.everyone, (old.from_block, d))
+            rows.append(value_diff.Diff(s, d, "day", x, *value_diff.input_of(wallets or value_diff.lists(value_diff.covered(old), value_diff.covered(new)), with_.get(s), near, chain)))
+        self.points.keep_diffs(rows)
+
+    def _compare(self, hours: Mapping[SubnetId, DayPart], day: Mapping[SubnetId, DayPart], d: int, w: World) -> str | None:
+        """the day (.., d] as the hours made it against the one of this run. The table gets all of it (value_diff.py), the owner what should have been equal: subnets that had the same
+        wallets both times"""
+        self._table(lambda: self._keep_day_diffs(hours, day, d, w))
+        n, bad, with_ = 0, list[str](), self.points.made_at(d)
         for s, old in hours.items():
             new = day.get(s)
-            if new is not None and new.from_block == old.from_block:
+            if new is not None and new.from_block == old.from_block and value_mark.ours(with_.get(s)):
                 n += 1
                 if diff := differences(old, new):
                     bad.append(f"SN{s.netuid} {diff[0]}")
         log.info("day point %s: %s days made by the hours compared, %s differ", d, n, len(bad))
         return f"The day up to block {d} came out otherwise in the daily check than in the hourly updates on {len(bad)} of {n} subnets: {'; '.join(bad[:4])}. The daily values are used" if bad else None
 
-    def _compare_checks(self, kept: Mapping[SubnetId, tuple[Mapping[View, CheckValue], Mapping[View, CheckValue], Mapping[str, Any]]], d: int) -> str | None:
+    def _keep_check_diffs(self, kept: Mapping[SubnetId, tuple[Mapping[View, CheckValue], Mapping[View, CheckValue], Mapping[str, Any]]], d: int, w: World) -> None:
+        table = {(*r[:2], r[3]): r for r in self.points.diffs(d) if r[2] == d}                    # what the first part of this run wrote, also when another process did
+        rows, quick = [], None
+        for s, (cut, core, covers) in kept.items():
+            was = {name: {v: (x, c) for v, (b, x, c) in self.points.kept_checks(s, name, d).items() if b == d} for name in ("cut", "core_flow")}
+            if not (x := value_diff.checks({name: {v: y for v, (y, _c) in per.items()} for name, per in was.items()}, {"cut": cut, "core_flow": core})):
+                continue
+            quick = self._quick_reads() if quick is None else quick
+            with_ = next(c for per in was.values() for _y, c in per.values())
+            chain = value_diff.reads(quick, w.values.by, s.netuid, w.who[s.netuid].everyone, (d, d))
+            rows.append(value_diff.Diff(s, d, "check", x, *value_diff.input_of(value_diff.lists(with_ or {}, covers) if with_ else {}, with_, False, chain, (*_key(s), "day") in table,
+                                                                                   table[(*_key(s), "older")][6]["days"] if (*_key(s), "older") in table else ())))
+        self.points.keep_diffs(rows)
+
+    def _compare_checks(self, kept: Mapping[SubnetId, tuple[Mapping[View, CheckValue], Mapping[View, CheckValue], Mapping[str, Any]]], d: int, w: World) -> str | None:
         """the values at D: the days can be equal and the start of a window not"""
+        self._table(lambda: self._keep_check_diffs(kept, d, w))
         n, bad = 0, dict[int, str]()
         for s, (cut, core, covers) in kept.items():
             for name, now in (("cut", cut), ("core_flow", core)):
                 for v, (b, was, with_) in self.points.kept_checks(s, name, d).items():
-                    if b != d or any((with_ or {}).get(k) != covers.get(k) for k in ("keys", "side", "linked", "maybe", "contracts")):
+                    if b != d or not value_mark.ours(with_) or any((with_ or {}).get(k) != covers.get(k) for k in value_diff.LISTS):
                         continue
-                    n, x = n + 1, now[v]
+                    n, x, was = n + 1, now[v], again(was, "cut") if name == "cut" else was
                     if was.grade != x.grade or (was.value is None) != (x.value is None) or not math.isclose(was.value or 0, x.value or 0, rel_tol=1e-6, abs_tol=1e-3):
                         bad.setdefault(s.netuid, f"SN{s.netuid} {'Owner cut lock' if name == 'cut' else 'Core flow'} {v.value}: {was.value} by the hours, {x.value} by the day")
         log.info("day point %s: %s values made by the hours compared, other on %s subnets", d, n, len(bad))
@@ -858,9 +928,9 @@ class DailyChecks:
             return False
 
     def _keep_checks(self, s: SubnetId, block: int, cut: Mapping[View, CheckValue], core: Mapping[View, CheckValue], source: str, covers: Mapping[str, Any]) -> None:
-        """a check that waits for a read of the trail never takes the place of a value: the last one stays"""
+        """a check that waits for a read of the trail never takes the place of a value: the last one stays, unless it is of older rules"""
         for name, per in (("cut", cut), ("core_flow", core)):
-            had = self.points.kept_checks(s, name, block) if any(map(trail_waits, per.values())) else {}
+            had = {v: x for v, x in self.points.kept_checks(s, name, block).items() if value_mark.ours(x[2])} if any(map(trail_waits, per.values())) else {}
             for v, value in per.items():
                 if not trail_waits(value) or v not in had or had[v][1].value is None:
                     self.points.keep_check(s, v, name, block, value, source, covers)
@@ -897,6 +967,10 @@ def differences(a: DayPart, b: DayPart) -> list[str]:
         if x != y and (x is None or y is None or not math.isclose(x, y, rel_tol=1e-9, abs_tol=2.0 if abs(x) + abs(y) > 100 else 1e-9)):          # 2 rao, or shares of 1
             out.append(f"{k[:60]}: {x} by the hours, {y} by the day")
     return out
+
+
+def _key(s: SubnetId) -> tuple[int, int]:
+    return s.netuid, s.reg_block
 
 
 def unknown_start(p: DayPart, who: Who) -> bool:

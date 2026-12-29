@@ -43,7 +43,7 @@ sold: its sale counts in Owner flow. Alpha sent to a listed exchange counts as s
 
 ## Run it
 
-**State (December 2026):** the scoring code is that of release 0.2.16 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
+**State (December 2026):** the scoring code is that of release 0.2.17 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
 The short test ran through twice, on 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15 ([what came out](INSTALL.md#a-short-test-first)). The
 steps for the whole past ran one by one on 27 December, some of them with helper scripts and parts of them with earlier code
 ([what ran how](INSTALL.md#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet.
@@ -95,7 +95,7 @@ Paths are inside `src/dtao_live/`, except `rules/`.
 
 | Rule | File and function |
 |---|---|
-| Grades and the weakest check (10.4) | `rules/dc_rules.py`: `check_grade`, `grade`; `score.py`: `final_grade` |
+| Grades and the weakest check (10.4) | `rules/dc_rules.py`: `LADDER` (all limits), `check_grade`, `grade`; `score.py`: `final_grade`; limits of your own: `limits.py`; stored scores graded again: `regrade.py` |
 | Owner alpha lock (4.1) | `score.py`: `lock_check`; what a releasing lock still holds: `rules/dc_rules.py`: `lock_now` |
 | Rug risk (4.2, 10.27) | `score.py`: `rug_check`, `rug_pct`, `large_holders`; finding all holders near 10%: `holders.py` |
 | Owner cut and its lock (4.4, 10.8, 10.14) | `cut.py`: `owner_cut_lock`, `owner_locks`, `mined_parts`, `take_parts`; each day's parts: `cut_days.py` |

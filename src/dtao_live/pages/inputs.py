@@ -1,6 +1,7 @@
 """The inputs of live.json at one block; as files: a folder with results.json, reads.json, members.json, extra.json.
 
 results.json  {"block", "block_hash", "results": {"<netuid>": {"L30" | "L180" | "K30" | "K180": asdict(Result)}}}
+              "limits": those of the grades when they are not the built-in ones (limits.py). Results with others are graded again
 reads.json    reads.py to_json at the same block: subnets, pools, pool_starts, starts, wallets, locks_on_owner
 members.json  {"members": [asdict(Member)], "acts": {"<block>:<event_idx>": {"src", "dst", "alpha" | "tao", "event", ...}},
                "acts_alpha": "legs" when the alpha of an act is that of its StakeAdded leg. Without it "alpha" is the amount the transfer event names, which is TAO: a site is never built from that (site.py),
@@ -25,7 +26,9 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any
 
+from .. import limits
 from ..model import RAO, Result, View, circulating_of
+from ..regrade import doc_now
 from . import amounts, older_rule
 
 Doc = dict[str, Any]
@@ -96,7 +99,7 @@ class Snap:
             for v, r in views.items():
                 try:
                     why = older_rule.damage(r)
-                    out[n][v] = older_rule.nothing(r) if why else older_rule.of_today(r)
+                    out[n][v] = older_rule.nothing(r) if why else doc_now(older_rule.of_today(r))
                 except Exception as e:                    # noqa: BLE001 - whatever is wrong with one stored score, the other subnets go on
                     why, out[n][v] = f"{type(e).__name__}: {e}", older_rule.nothing(r)
                 if why:
@@ -240,6 +243,10 @@ def load(folder: Path | str, day: Path | str | None = None) -> Snap:
         extra["pools_not_started"] = _load(folder, "pools_not_started.json")
     if bad := _faults(res, reads, extra):
         raise BadInput("; ".join(bad[:20]))
+    try:
+        limits.use(res.get("limits"))
+    except limits.Bad as e:
+        raise BadInput(f"results.json: {e}") from None
     members: dict[str, list[Doc]] = {}
     for m in mem["members"]:
         if _alive(m, res["block"]):

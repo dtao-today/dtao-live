@@ -3,8 +3,11 @@ from blocks import UNLOCK_RATE  # noqa: E402
 LOCK_TAU = UNLOCK_RATE            # 4.1 / 10.10: releasing locks decay as exp(-blocks / UNLOCK_RATE) (934,866 blocks, rules/blocks.py)
 MONTH_DAYS = 30                   # 10.4: 180d Owner flow graded per month = figure x 30 / window days used
 # 10.4, the grades. Per score: (Owner alpha lock >=, Rug risk <, Owner cut lock >= (None = any), Owner flow >=)
-LADDER = {5: (15.0, 5.0, 90.0, -1.0), 4: (10.0, 10.0, 75.0, -2.0), 3: (5.0, 15.0, 50.0, -3.0), 2: (3.0, 25.0, 25.0, -5.0),
-          1: (1.0, 50.0, None, -10.0)}
+# This is the only place a limit is written. A host may use others: src/dtao_live/limits.py puts them in here, and the site shows those it is told
+LADDER = {5: (15.0, 5.0, 90.0, -1.0), 4: (10.0, 10.0, 75.0, -3.0), 3: (5.0, 15.0, 50.0, -5.0), 2: (3.0, 25.0, 25.0, -10.0),
+          1: (1.0, 50.0, None, -15.0)}
+# rules before these that differ from them in the limits alone, and theirs: 7.5 changed Owner flow. Their stored values are graded again
+OLDER_LIMITS = {"7.4": {g: (*LADDER[g][:3], flow) for g, flow in zip((5, 4, 3, 2, 1), (-1.0, -2.0, -3.0, -5.0, -10.0))}}
 FLOAT_EPS_ALPHA = 0.011   # 10.14: float-noise tolerance for alpha identities only (at most 0.011 alpha); never decides a class or a grade
 WALLET_ROWS_TOL = 0.011       # the rows of a table add up to so much (alpha / tau); amounts are stored at 4 decimals
 
