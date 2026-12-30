@@ -559,6 +559,30 @@ def test_a_chain_that_stands_still_is_told():
     assert "no new finalized block for 16 minutes" in next(t for k, t in said if k == "nodes:stale")
 
 
+def test_a_chain_that_was_taken_back_is_no_standstill():
+    """30 Dec 2026: it may go on from a block below the highest one we had, and needs hours to pass it"""
+    now = [1_700_000_000.0]
+    said, fresh = [], [False]
+    chain, nodes, choose, _d = world(alert=lambda key, t: said.append((key, t)), clock=lambda: now[0])
+    for n in nodes:
+        n.head_time = lambda: now[0] - (20 if fresh[0] else 90_000)
+    choose.poll()
+    top = chain.head
+
+    def minutes(n, blocks=0):
+        said.clear()
+        for _ in range(n):
+            now[0] += 60
+            chain.head += blocks
+            choose.poll()
+        return [t for k, t in said if k == "nodes:stale" and t]
+    assert minutes(20)                                                                # the halt itself is told
+    chain.head, fresh[0] = top - 1_000, True
+    assert not minutes(40, 5) and chain.head < top                                    # it runs again, below our last block
+    fresh[0] = False
+    assert minutes(20)                                                                # and a second halt there is told as well
+
+
 def test_old_blocks_go_to_the_node_that_keeps_them():
     _c, (own, paid), nodes, _d = world(head=1000)
     own.keep_blocks = 100

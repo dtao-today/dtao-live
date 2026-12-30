@@ -404,7 +404,7 @@ class HourlyChecks(DailyChecks):
         """the open day of one subnet, its old days for wallets linked since, and both checks; stored together. whole: only when every view has a value; False = nothing was stored"""
         s, a, h = day
         xs = self._starts(s, h)
-        made = self._make(w, [day], late) or []
+        made = [self._with_routers(s, p) if p.to_block == h else p for p in self._make(w, [day], late) or []]
         why = [x for (n, _a), gaps in sorted(w.gaps.items()) if n == s.netuid for x in dict.fromkeys(gaps)]
         again = {p.from_block: p for p in made}
         past = [again.get(p.from_block, p) for p in self._past(s, xs, a)]
@@ -432,6 +432,14 @@ class HourlyChecks(DailyChecks):
             for x in (a, h):                                            # the kept answer may be what was wrong: read again in the next hour
                 w.values.by.get(x, {}).pop(f"EW|{s.netuid}", None)
         return True
+
+    def _with_routers(self, s: SubnetId, p: DayPart) -> DayPart:
+        """the stake of a router at the start of the open day is that at the end of the day before. The process that worked out that day still has the read, one started since has not, and
+        the stored day must not depend on it"""
+        ends = {k.replace("router_balance:", "router_balance_start:", 1): v for q in self.points.day_parts(s, p.from_block - DAY, p.from_block) if q.to_block == p.from_block
+                for k, v in q.parts.items() if k.startswith("router_balance:") and v is not None}
+        more = {k: v for k, v in ends.items() if p.parts.get(k) is None}
+        return replace(p, parts=dict(p.parts) | more) if more else p
 
     def _starts(self, s: SubnetId, h: int) -> list[int]:
         return sorted(self._window_starts(s, h))

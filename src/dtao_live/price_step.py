@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -26,7 +26,9 @@ from .model import BLOCKS_PER_DAY, PoolPoint, SubnetId
 from .locks import pledged_now
 from .nodes import FRESH_S, Nodes, _short
 from .pages import live
-from .publish import PRICES, SCORES_ONLY, Publisher
+from .file_sets import Record, signs
+from .held import stamp
+from .publish import PRICES, SCORES_ONLY, Publisher, hold_code
 from .reads import MAY_BE_ZERO, POOL, Pin, PinnedReader, ReadError, State, key_netuid, pin, prefix, read_lent, read_longs, read_pools, trading, uint, with_lent, with_repay
 from .redact import clean
 
@@ -37,6 +39,8 @@ log = logging.getLogger("dtao.prices")
 PAID_S = 120                                 # at least so long between two steps while only the paid node works
 TELL_S = 900                                 # so long without prices, then the owner is told
 BASIS_MAX = 600                              # blocks (2 h): window starts older than this give no price change
+LATE_S = 300                                 # so long after the last whole set it is still named; the page calls numbers a snapshot after 15 minutes, and live.json is newer by then
+NAMED = ("live", "set", "packs", "trail", "hold", "charts", "usd")          # what is said anew when the last prices go up once more
 JOIN_S = 5                                   # a stop waits so long for a step in work; the thread cannot keep the process alive
 NOW = prefix("Timestamp", "Now")
 
@@ -145,6 +149,13 @@ class PriceStep:
     packs: dict[str, int] | None = None                    # the same: the packs of subnet files that are online (packs.py)
     charts: dict[str, int] | None = None                   # the same: the packs of price charts that are online (price_chart.py)
     trail: dict[str, list[Any]] | None = None              # the same: the trail files that are online (trail_files.py)
+    record: Record | None = None                           # the last whole files (file_sets.py), handed over in one piece; None = there are no sets, and the three above say what is online
+    short: bool = False                                    # the same: the uploads of the month run short, no set is named
+    older_rules: int | None = None                         # the same: first block of the scores that wait for the values of new rules
+    held_at: float = float("-inf")                         # when scores were on hold last
+    unsaid: bool = False                                   # there are new files that no prices.json has named yet
+    tried: bool = False                                    # this step has sent something already, whether it arrived or not
+    names: dict[str, Any] = field(default_factory=dict)    # what the last file named; while scores are on hold no newer ones are
     usd: Callable[[], dict[str, Any]] = dict                                     # {"usd": ...} or {}: usd.py
     told: threading.Event = field(default_factory=threading.Event)              # a new live.json is online and this file does not name it yet
     told_at: float = 0.0
@@ -160,10 +171,14 @@ class PriceStep:
 
     def once(self) -> bool:
         """True when prices.json is online with the prices of a new block. Never raises: scores and events do not depend on it"""
+        told = self.told.is_set() or self.unsaid
+        self.told.clear()                                                      # before anything is read: what is told from here on gets the next step
+        self.unsaid, self.tried = told, False
         try:
-            return self._once()
+            return self._once(told)
         except ReadError as e:
             self.note = clean(str(e))[:300]
+            self._again(told)
         except (Exception, SystemExit) as e:  # noqa: BLE001 - a missing secret file is a SystemExit: in a thread that would be a silent end
             self.note = f"{type(e).__name__}: {clean(str(e))[:200]}"
             log.warning("price step: %s", self.note, exc_info=True)
@@ -193,17 +208,60 @@ class PriceStep:
             self.told_at = self.clock()
             self.told.set()
 
+    def tell_set(self, r: Record) -> None:
+        """called by the sender: all files of this block are online"""
+        self.record = r
+        if self.ask_s:
+            self.told_at = self.clock()
+            self.told.set()
+
     def tell_charts(self, block: int, n: int) -> None:
         """the price charts are new: the next step says it, that is soon enough"""
         self.charts = {"block": block, "n": n}
 
-    def _signs(self) -> dict[str, Any]:
-        """what the page is told beside the prices. While scores are on hold no new packs are made and the last good ones stay named"""
-        return self.usd() | ({"ask": self.ask_s} if self.ask_s else {}) | ({"packs": self.packs} if self.packs else {}) | ({"charts": self.charts} if self.charts else {}) | ({"trail": self.trail} if self.trail else {})
+    def _files(self, points: Points, holds: Collection[str]) -> dict[str, Any]:
+        """the files the page is told of, all from one record. A set is named until there was no new one for LATE_S, not counted while the scores are on hold; `live` is its block then"""
+        r, live, rules = self.record, self.live, self.older_rules                 # each read once: other threads set them
+        old = ({} if live is None else {"live": live}) | ({"packs": self.packs} if self.packs else {}) | ({"trail": self.trail} if self.trail else {})
+        hold: dict[str, Any] = {}
+        if kinds := SCORES_ONLY & set(holds):
+            hold = {"why": (kind := hold_code(kinds)), "since": self._since(points, points.hold_block(kind))}
+        elif rules is not None:
+            hold = {"why": hold_code(()), "since": self._since(points, rules)}
+        if hold:
+            self.held_at = self.clock()
+        if r is not None:
+            whole = r.whole and not self.short and (bool(hold) or self.clock() - max(r.at, self.held_at) <= LATE_S)
+            old = {**({"live": r.block} if whole else {} if live is None else {"live": live}), **signs(r, whole)}
+            if hold and self.names:
+                old = self.names                                               # a set that became whole at the same moment waits: nobody is told of new scores now
+        self.names = old
+        return old | ({"hold": hold} if hold else {})
 
-    def _once(self) -> bool:
-        told = self.told.is_set()
-        self.told.clear()                                                      # before anything is read: what is told from here on gets the next step
+    @staticmethod
+    def _since(points: Points, block: int | None) -> dict[str, Any]:
+        at = points.block_time(block) if block else None
+        return {"block": block or 0, "time": None if at is None else stamp(at)}
+
+    def _signs(self, points: Points, holds: Collection[str]) -> dict[str, Any]:
+        """what the page is told beside the prices. While scores are on hold no new packs are made and the last good ones stay named"""
+        return self.usd() | ({"ask": self.ask_s} if self.ask_s else {}) | ({"charts": self.charts} if self.charts else {}) | self._files(points, holds)
+
+    def _again(self, told: bool) -> None:
+        """no new prices, but the page has to hear of new files: the last prices with their own time, and the new names. Before that the holds are looked at again. Not when the store has just refused a file, and
+        never at once again: the next step has its time, and it names them then (`unsaid`)"""
+        if not told or self.tried or self.doc is None or self._open is None or self.blocked or self.stop.is_set():
+            return
+        points, out = self._open
+        try:
+            if every := {k for k in points.open_holds()} - SCORES_ONLY:
+                log.info("not named: on hold: %s", ", ".join(sorted(every)))
+                return
+            self._send(out, {**{k: v for k, v in self.doc.items() if k not in NAMED}, **self._signs(points, points.open_holds())}, told)
+        except Exception as e:  # noqa: BLE001 - said already: the prices could not be read; the next step names them
+            log.warning("new files not named yet: %s", clean(str(e))[:200])
+
+    def _once(self, told: bool) -> bool:
         basis = self.basis
         if basis is None:                                                      # a catch-up after a stop can take an hour: that has its own message
             return self._quiet(self.note)
@@ -217,6 +275,7 @@ class PriceStep:
         every = points.open_holds()
         holds = {k: v for k, v in every.items() if k not in SCORES_ONLY}
         if holds or self.blocked:
+            self.held_at = self.clock()                                        # no set can come now either: the time in which one is late begins behind it
             return self._quiet("on hold: " + (self.blocked or "; ".join(f"{k}: {v}" for k, v in holds.items())))
         node = self.nodes.active
         if node is None:
@@ -225,7 +284,7 @@ class PriceStep:
             at = pin(node.link(), "finalized")
         if self.block is not None and at.block <= self.block:
             if told and self.doc is not None:                                  # no newer block yet: the same prices, with the name of the new live.json
-                return self._send(out, {**{k: v for k, v in self.doc.items() if k not in ("packs", "usd", "charts", "trail")}, "live": self.live, **self._signs()}, told)
+                return self._send(out, {**{k: v for k, v in self.doc.items() if k not in NAMED}, **self._signs(points, every)}, told)
             raise ReadError(f"no block after {self.block} at {node.name}")
         with _short():
             x = read_step(PinnedReader(node.link(), at), basis)
@@ -239,19 +298,20 @@ class PriceStep:
             raise ReadError(f"the pools of {len(unread)} of {len(rows)} subnets could not be read")
         if self.stop.is_set():
             return self._quiet("stopped")
-        if self._send(out, live.prices_doc(at.block, x.at, rows, self.live) | self._signs(), told):
+        if self._send(out, live.prices_doc(at.block, x.at, rows, self.live) | self._signs(points, points.open_holds()), told):
             self.latency.add("prices", self.clock(), self.clock() - x.at.timestamp())
         self.block, self.good, self.note = at.block, self.clock(), f"block {at.block}" + (f", {len(unread)} pools not read" if unread else "")
         return True
 
     def _send(self, out: Publisher, doc: dict[str, Any], told: bool) -> bool:
         """True when it went up. told: it need not wait until the file before is old enough"""
+        self.tried = True
         report = out.publish_prices(doc, 0 if told else self.every())
         if report.failed:
             raise ReadError("; ".join(report.failed.values()))
         if PRICES not in report.sent:
             return False
-        self.doc = doc
+        self.doc, self.unsaid = doc, self.told.is_set()
         if told:
             self.latency.steps(self.clock(), {"signpost": self.clock() - self.told_at})
         return True

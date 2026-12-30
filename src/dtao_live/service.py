@@ -28,7 +28,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import audit, disks, first_prices, hung, limits, lock_maps, miner_lists, old_data, owner_positions, owner_trail, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
 from .held import COLUMN, Shown, shown, stamp
@@ -64,11 +64,12 @@ from .price_step import PriceStep, basis_of
 from .publish import SCORES_ONLY
 from .reads import Pin, ReadError, trading
 from .redact import clean, safe_output
-from .settings import Settings, load, make_nodes, secret
+from .settings import Settings, load, make_nodes, most_uploads, secret
 from .sign_inputs import exchange_names, exchanges
 from .sizes import Sizes
 from .states import FAILED, PgTable, States
 from .trail_files import TrailFiles
+from .file_sets import CHANGED, Job, Sender, record_file
 from .usd import UsdPrice, from_chain
 
 log = logging.getLogger("dtao.service")
@@ -93,6 +94,8 @@ CHECK_LATE = 100                              # setup in every pass, so an hour 
 FRESH = 50                                    # blocks (10 min): an older score block is worked out but not published, the next one follows at once
 START_S = 2 * 3600                            # after a start the hourly update may be behind so long: a stop, an update from 0.2.7, old days for new links
 HOURS_LATE = 900                              # blocks (3 h) without a finished hourly update: the owner is told
+SET_MOST_S = 180                              # with a longer pace no set is named: it could be left out of prices.json after 5 minutes (price_step.LATE_S)
+LATE_PART_S = 600                             # so much older than its set may a subnet page be before the owner is told
 OFF_S = 90                                    # after `unpublish`: a service that still publishes has put a file back by then
 SCORE = "new scores"                          # the name of the pass itself among the parts
 BROKEN_TIMES = 3                              # failures in a row before a part is told
@@ -143,6 +146,14 @@ def named(rows: list[tuple[int, str, str]]) -> str:
 
 def make_sink(s: Settings) -> publish.Sink:
     return publish.BlobSink(secret(s, s.blob_token_file), s.blob_api) if s.publish_mode == "blob" else publish.FolderSink(s.publish_dir)
+
+
+class Spent(NamedTuple):
+    """where the time of a pass went"""
+    begun: float
+    hour_s: float
+    took: tuple[float, ...]
+    hour: int | None                             # an hourly update that goes online with it
 
 
 @dataclass
@@ -203,6 +214,8 @@ class Service:
     trails: TrailFiles | None = None                         # the files of the tracing page; None = off and nothing left of them
     chart_packs: Packs | None = None                         # and these are their files, or what is left of them when charts are off
     old_packs: Packs | None = None                           # packs of before are still in the store, and none are made now
+    set_at: float = float("-inf")                            # when the last set was offered
+    sets: Sender | None = None                               # scores, pages and wallet files of a block go up as one set (file_sets.py); None = each for itself
     mend: list[int] = field(default_factory=list)            # blocks the audit wants read again
     mended: int = 0                                          # the last one that was tried
     healed: bool = False                                     # one of them is right again now
@@ -335,7 +348,7 @@ class Service:
         if not deep or self.hourly is None:                          # after a full search the hour is worked out with the wallets it found: by the next pass, not before the search
             self.part("Owner cut lock", lambda: self.cut_checks(newest, block))                           # before the scores, so that a stored score and its audit use the same value
         self.hour_s = self.clock() - t0
-        self.cycle.trail_turn, self.cycle.trail_bundles = self.part("turns of the trail files", lambda: self.trails.due(self.points.current_subnets()) if self.trails else ()) or (), {}
+        self.cycle.trail_turn, self.cycle.trail_bundles = self.part("turns of the trail files", self.trail_turns) or (), {}
         try:
             self.outcome = self.cycle.run(Pin(block, h), deep)
         except Stopped:
@@ -350,11 +363,15 @@ class Service:
         self.part("alerts", lambda: self.no_new_score(self.shown))
         if self.prices is not None:
             self.prices.blocked = self.blocked()                 # before the basis: the thread may take both at any moment
+            self.prices.older_rules = self.hourly.first_state or block if self.hourly is not None and self.older_rules() and self.says_scores() else None
             self.prices.basis = basis_of(self.outcome.state, self.first(self.outcome))
         if newest - block > FRESH:                              # the hour block after a stop: the page would refuse its age
             return True
-        self.publish(self.outcome)
-        self.part("measured delays", lambda: self.measure(block, now))
+        if self.sets is None:
+            self.publish(self.outcome)
+            self.part("measured delays", lambda: self.measure(block, self.spent(now)))
+        else:
+            self.publish(self.outcome, self.spent(now))
         if not self.published.failed and self.settings.deadman_url_file and self.alerts.deaf_for() < DEAF_S:      # also while publishing is on hold: that has its own message
             self.part("sign of life", self.sign_of_life)
         return True
@@ -398,23 +415,33 @@ class Service:
         """seconds from the start of a score block to the start of the next"""
         return self.settings.external_cycle_s if self.nodes.active and self.nodes.active.external else self.settings.cycle_s
 
-    def measure(self, block: int, begun: float) -> None:
-        """how old the news in a live.json is that went up just now"""
-        before, now, at = self.online, self.clock(), self.points.block_time(block)
+    def spent(self, begun: float) -> Spent:
+        """where the time of this pass went, for measure(); the hour is told once"""
+        out, self.hour_done = Spent(begun, self.hour_s, self.cycle.took, self.hour_done), None
+        return out
+
+    def measure(self, block: int, x: Spent, now: float | None = None) -> None:
+        """how old the news in a live.json is that went up just now, or at `now`"""
+        before, now, at = self.online, self.clock() if now is None else now, self.points.block_time(block)
         if publish.LIVE not in self.published.sent or at is None or self.kept is not None:
             return
         self.online, self.online_at, self.begun_at = block, now, self.begun_at or block
         if self.prices is not None:
             self.prices.tell(block)
-        age, (wallets, reads, scores) = now - at.timestamp(), self.cycle.took
+        age, begun, (wallets, reads, scores) = now - at.timestamp(), x.begun, x.took
         if before is not None and (last := self.points.block_time(before)) is not None:
             self.latency.add("scores", now, age + (at - last).total_seconds() / 2)
-        if self.hour_done is not None and (h := self.points.block_time(self.hour_done)) is not None:
+        if x.hour is not None and (h := self.points.block_time(x.hour)) is not None:
             self.latency.add("hour", now, now - h.timestamp())
-        self.hour_done = None
-        self.latency.steps(now, {"begun": begun - at.timestamp(), "hourly update": self.hour_s, "wallets": wallets, "chain reads": reads, "scores": scores,
-                                 "files": max(0.0, now - begun - self.hour_s - wallets - reads - scores), "online": age})
+        self.latency.steps(now, {"begun": begun - at.timestamp(), "hourly update": x.hour_s, "wallets": wallets, "chain reads": reads, "scores": scores,
+                                 "files": max(0.0, now - begun - x.hour_s - wallets - reads - scores), "online": age})
         log.info("block %s online %.0f s after it was made; the score began after %.0f s", block, age, begun - at.timestamp())
+
+    def trail_turns(self) -> Collection[SubnetId]:
+        """whose bundle the wallet files need from this score: in a set every subnet's"""
+        if self.trails is None:
+            return ()
+        return self.points.current_subnets() if self.sets is not None and self.trails.on else self.trails.due(self.points.current_subnets())
 
     def outdated(self) -> bool:
         """is the last score block so old that it was not published"""
@@ -516,15 +543,20 @@ class Service:
         """is live.json meant to go up now"""
         return (self.settings.publish_prices or self.publisher.sink.mode == "dry") and self.blocked() is None
 
+    def says_scores(self) -> bool:
+        """are public scores switched on"""
+        return self.settings.publish_scores or self.publisher.sink.mode == "dry"
+
     def scores_go(self) -> bool:
         """may a public file say a score"""
-        return (self.settings.publish_scores or self.publisher.sink.mode == "dry") and not (self.points.open_holds().keys() & SCORES_ONLY) and not self.older_rules()
+        return self.says_scores() and not (self.points.open_holds().keys() & SCORES_ONLY) and not self.older_rules()
 
     def older_rules(self) -> bool:
         """after an update: is there a subnet whose Owner cut lock and Core flow are still those of older rules? Not stored as a hold: an older release would not know it"""
         return self.hourly is not None and bool(self.hourly.of_older_rules())
 
-    def publish(self, out: Outcome) -> None:
+    def publish(self, out: Outcome, spent: Spent | None = None) -> None:
+        """live.json of this block; with sets it goes up in one, and spent is what measure() needs then"""
         if not self.settings.publish_prices and self.publisher.sink.mode != "dry":
             return
         if (why := self.blocked()) is not None:
@@ -532,7 +564,12 @@ class Service:
             return
         scores = self.scores_go()
         why = None if scores else self.score_hold()
+        if self.sets is not None and why is not None and not self.sets.free():       # it stops at its next step and says so; until then two could write live.json
+            return
         if why is not None and self.keep_scores(why):
+            return
+        if self.sets is not None and scores and not self.set_due():
+            self.hour_done = self.hour_done or (spent.hour if spent is not None else None)             # told with the next set
             return
         self.kept, self.none_kept = None, why is not None
         at = self.points.block_time(out.block) or datetime.fromtimestamp(self.clock(), UTC)
@@ -566,10 +603,83 @@ class Service:
                 live["subnets"][str(n)]["name"] = name
         if why is not None:                                             # there is no file with scores that could stay: a first start, or after `unpublish`
             live["hold"] = why
+        if self.sets is not None and scores and not self.short():
+            self.subnet_files(out, see, at)
+            self.offer(self.sets, out, live, at, spent)
+            return
         self.published = self.publisher.publish(live, {})
         if scores and self.settings.publish_details:
-            self.subnet_files(out, see, at)
+            if self.sets is None:
+                self.subnet_files(out, see, at)
+            elif self.sets.free() and self.parts is not None and page_parts.due(self.parts.started, self.clock(), self.page_every()):
+                self.subnet_files(out, see, at)
+                self.offer(self.sets, out, live, at, None)
         self.sent_live()
+        if self.sets is not None and spent is not None:
+            self.measure(out.block, spent)
+
+    # ---- in sets
+    def short(self) -> bool:
+        """do the uploads of the month run short, or are packs wanted so rarely that a set would be late every time? Then live.json goes up alone with every score, and packs every ten minutes, as
+        often as pack_every_s says, or not at all"""
+        every = self.page_every()
+        return every is None or every > max(self.settings.pack_every_s, self.publisher.live_min_s) or self.set_pace() > SET_MOST_S
+
+    def set_pace(self) -> int:
+        """at least so many seconds from set to set"""
+        return max(self.settings.pack_every_s, self.publisher.live_min_s)
+
+    def set_due(self) -> bool:
+        """is this block one for a set, or for live.json alone. When the set before is still on its way up this one has none: nothing waits in a queue, and nobody else writes live.json"""
+        short = self.short()
+        if self.prices is not None:
+            self.prices.short = short
+        if self.sets is not None and not self.sets.free():
+            return False
+        return short or self.set_pace() <= self.every() or self.clock() - self.set_at >= self.set_pace() - publish.UNEVEN_S
+
+    def offer(self, sets: Sender, out: Outcome, live: dict[str, Any], at: datetime, spent: Spent | None) -> None:
+        """hands a block over. spent None: live.json is online already, packs and wallet files alone"""
+        alive = self.points.current_subnets()
+        bundles, self.cycle.trail_bundles = self.cycle.trail_bundles, {}
+        batch = None if self.trails is None or not self.trails.on else self.trails.prepare({sid: b for sid, b in bundles.items() if sid not in out.withheld}, alive, stamp(at))
+        held = {sid.netuid for sid, _view in self.shown.held} if self.shown else set[int]()
+        self.set_at = self.clock()
+        sets.offer(Job(out.block, at, stamp(at), live, [sid.netuid for sid in alive], held, batch, self.clock(), spent is not None, spent))
+
+    def set_done(self) -> None:
+        """asked in every round: what became of the sets since the last time"""
+        if self.sets is None:
+            return
+        if not self.sets.started:
+            self.sets.step()
+        for done in self.sets.results():
+            job = done.job
+            if done.live is not None:
+                self.points.was_published(publish.LIVE, done.live, job.block, self.publisher.sink.mode)
+                self.published = publish.Report(sent=[publish.LIVE])
+                self.alerts("publish", None)
+                self.alerts("publish:check", f"The public file is wrong: {done.wrong}." if done.wrong else None)
+                self.measure(job.block, job.note, done.now)
+            elif job.whole and not done.why.startswith("on hold"):
+                self.published = publish.Report(failed={publish.LIVE: done.why})
+                self.alerts("publish", f"The files of block {job.block} could not be uploaded: {done.why}")
+            if self.parts is not None:
+                self.page_alert(self.parts)
+            self.alerts("publish:files", None if done.ok or done.why.startswith("on hold") else f"The files of block {job.block} are not all online. {done.why}")
+            if done.ok:
+                self.late_pages(job)
+                self.page_news(done.was, done.now, job.at)
+
+    def late_pages(self, job: Job) -> None:
+        """a page that could not be made for LATE_PART_S while the scores went on: the reader sees its time at the card, the owner is told. One whose score is held has its own message"""
+        packs = self.packs
+        if packs is None:
+            return
+        late = {n: f.block for n, f in packs.files.items() if n not in job.held and (job.block - f.block) * 12 > LATE_PART_S}
+        gone = sorted(n for n in (self.parts.left_out if self.parts is not None else ()) if n in job.alive and n not in packs.files)
+        whole = self.parts is not None and self.parts.note is not None            # none could be made: that has its own message
+        self.alerts("parts:late", f"{', '.join(f'SN{n}' for n in [*sorted(late), *gone])}" if (late or gone) and not whole else None)
 
     def rows_of_all(self, netuids: Sequence[int], make: Callable[[Collection[int]], dict[str, Any]]) -> dict[str, Any]:
         """live.json of all subnets. When the words of one cannot be made, that one keeps its last row (or has none), and the others go up"""
@@ -675,8 +785,12 @@ class Service:
 
     # ---- the files of the tracing page
     def trail_files(self) -> None:
-        """after the score, when live.json is online: some of the files, from the bundles the score has made"""
+        """after the score, when live.json is online: some of the files, from the bundles the score has made. In sets they are part of the set, and only the message is made here"""
         if self.trails is None:
+            return
+        if self.sets is not None:
+            why = self.trails.problem()
+            self.alerts("trail:files", f"{why.rstrip('.')}." if why else None)
             return
         bundles, self.cycle.trail_bundles = self.cycle.trail_bundles, {}
         if self.outcome is not None and self.settled and not self.outdated() and self.sends() and self.scores_go() and (at := self.points.block_time(self.outcome.block)) is not None:
@@ -699,7 +813,9 @@ class Service:
         """begins the next run of the page builder when it is time for one, or one for the subnets whose owner side acted since their file; without a builder
         the data goes at once"""
         only = None
-        if self.packs is not None and self.parts is not None:
+        if self.sets is not None:
+            pass                                                             # who offers the set knows that it is time
+        elif self.packs is not None and self.parts is not None:
             if not page_parts.due(self.parts.started, self.clock(), self.page_every()):
                 return
         elif self.parts is not None and not page_parts.due(self.parts.started, self.clock(), self.publisher.every(sum(1 for n in out.state.subnets if n))):
@@ -741,6 +857,9 @@ class Service:
 
     def finish_parts(self) -> None:
         """asked in every round: the pages of a run that has ended go up"""
+        if self.sets is not None:
+            self.set_done()
+            return
         if self.parts is None:
             return
         made, running = self.parts.ready(), self.parts.running()
@@ -773,19 +892,24 @@ class Service:
             return
         if self.prices is not None:
             self.prices.tell_packs(packs.online or made.block, packs.online_n)
-        now = self.clock()
-        self.latency.steps(now, {"subnet pages online": now - made.at.timestamp()})
+        self.page_news(was, self.clock(), made.at)
+
+    def page_news(self, was: Mapping[int, int], now: float, at_block: datetime) -> None:
+        """how old the news of the subnet pages are that went up at `now`. was: netuid -> block of the page before"""
+        packs = self.packs
+        assert packs is not None
+        self.latency.steps(now, {"subnet pages online": now - at_block.timestamp()})
         for n, b in (self.hourly.acted if self.hourly else {}).items():
-            if n in was and max(was[n], self.begun_at or b) < b <= packs.files[n].block and (at := self.points.block_time(b)) is not None:
+            if n in was and n in packs.files and max(was[n], self.begun_at or b) < b <= packs.files[n].block and (at := self.points.block_time(b)) is not None:
                 self.latency.add("page", now, now - at.timestamp())
 
     def page_every(self) -> int | None:
         """seconds between two updates of the subnet pages as things are now; None = no more this month"""
-        return self.publisher.every() if self.packs is None else self.publisher.every(self.packs.n, self.settings.pack_every_s, PACKS_SLOW_S)
+        return self.publisher.every() if self.packs is None else self.publisher.every(self.packs.n + (CHANGED + 1 if self.sets is not None else 0), self.settings.pack_every_s, PACKS_SLOW_S)
 
     def wait_for_parts(self) -> None:
         """a single run has no next round that would pick them up"""
-        while self.parts is not None and self.parts.running():
+        while self.parts is not None and self.parts.running() or self.sets is not None and not self.sets.free():
             self.finish_parts()                                  # also ends one that takes too long
             self.wait(0.5)
         self.finish_parts()
@@ -931,19 +1055,19 @@ class Service:
 
     def old_files(self) -> None:
         """packs of subnet pages that no page is told of any more go out of the store"""
-        if self.packs is not None and self.packs.adopt() and self.prices is not None:
+        if self.sets is None and self.packs is not None and self.packs.adopt() and self.prices is not None:
             self.prices.packs = {"block": self.packs.online, "n": self.packs.online_n}
         if self.charts is not None and self.chart_packs is not None and self.chart_packs.adopt() and self.prices is not None:
             self.prices.charts = {"block": self.chart_packs.online, "n": self.chart_packs.online_n}
         if (packs := self.packs or self.old_packs) is not None:
-            if packs.tidy() and self.packs is None:
+            if self.sets is None and packs.tidy() and self.packs is None:         # with sets the sender does it
                 self.old_packs = None
             self.alerts("publish:old", f"{packs.problem()}." if packs.problem() else None)
         if (packs := self.chart_packs) is not None:
             if packs.tidy() and self.charts is None:
                 self.chart_packs = None
             self.alerts("charts:old", f"{packs.problem('price charts')}." if packs.problem() else None)
-        if self.trails is not None and self.trails.tidy() and not self.trails.on:
+        if self.sets is None and self.trails is not None and self.trails.tidy() and not self.trails.on:
             self.trails = None
 
     def daily(self) -> None:
@@ -1096,8 +1220,8 @@ class Service:
         self.alerts("backup:disk", f"{disks.gone(s.backup_dir, 'backups')}." if lost else None)
         self.alerts("backup", None if lost or not s.backup_dir or age is not None and age < s.backup_max_h else "There is no database backup." if age is None else f"The last database backup is {age:.0f} hours old.")
         used = self.points.puts_this_month(self.publisher.sink.mode)
-        self.alerts("quota:blob", f"Vercel Blob: {used:,} uploads this month, our limit is {s.blob_puts_month:,}. {page_parts.pace(self.page_every())}"
-                    if self.publisher.sink.mode == "blob" and used > 0.8 * s.blob_puts_month and (self.page_every() or 10**9) > (s.detail_min_s if self.packs is None else s.pack_every_s) else None)         # only when it slows something down
+        self.alerts("quota:blob", f"Vercel Blob: {used:,} uploads this month, our limit is {most_uploads(s):,}. {page_parts.pace(self.page_every())}"
+                    if self.publisher.sink.mode == "blob" and used > 0.8 * most_uploads(s) and (self.page_every() or 10**9) > (s.detail_min_s if self.packs is None else s.pack_every_s) else None)         # only when it slows something down
 
     # ---- the loop
     def run(self, sleep: Callable[[float], None] = time.sleep) -> None:
@@ -1116,9 +1240,13 @@ class Service:
             self.prices.start()
         if self.usd is not None:
             self.usd.start()
+        if self.sets is not None:
+            self.sets.start()
         try:
             self.loop(sleep)
         finally:
+            if self.sets is not None:
+                self.sets.end()                                      # before the prices: a set that became whole is still named
             if self.prices is not None:
                 self.prices.end()
             if self.usd is not None:
@@ -1152,7 +1280,7 @@ def build(s: Settings, run: bool = False) -> Service:
     sink = make_sink(s)
     points = source.points
     points.note = alerts.note
-    publisher = publish.Publisher(sink, points, s.live_min_s, s.detail_min_s, lambda: s.blob_puts_month - points.puts_this_month(sink.mode) if sink.mode == "blob" else 10**9, price_s=price_uploads_s(s))
+    publisher = publish.Publisher(sink, points, s.live_min_s, s.detail_min_s, lambda: most_uploads(s) - points.puts_this_month(sink.mode) if sink.mode == "blob" else 10**9, price_s=price_uploads_s(s))
     follower = Follower(store, nodes, ThreadFetch(nodes, s.fetch_threads), alert=alerts, cross_check_every=s.cross_check_every)
     cycle = Cycle(source, nodes, states, s)
     svc = Service(s, source, nodes, states, alerts, follower, cycle, publisher, DailyChecks(source, nodes, cycle.lists.hubs), HourlyChecks(source, nodes, cycle.lists.hubs),
@@ -1227,11 +1355,14 @@ def build(s: Settings, run: bool = False) -> Service:
     svc.trails = make_trails(s, publisher)
     if svc.trails is not None:
         svc.prices.trail = svc.trails.sign()
+    svc.sets = make_sets(s, svc)
+    if svc.sets is not None:
+        svc.prices.record = svc.sets.stored()
     svc.sqd = SqdOnce(source, s.sqd_url) if s.sqd_url else None
     svc.sizes = Sizes(s.data_dir)
     if run:
-        prices = svc.prices
-        svc.guard = hung.Guard(s.data_dir, store.conn.cancel, {"prices.json": lambda: prices.round_at})
+        prices, sets = svc.prices, svc.sets
+        svc.guard = hung.Guard(s.data_dir, store.conn.cancel, {"prices.json": lambda: prices.round_at, "the sets of files": lambda: sets.round_at if sets is not None else None})
     return svc
 
 
@@ -1241,6 +1372,21 @@ def make_packs(s: Settings, publisher: publish.Publisher, pages: bool) -> tuple[
     if s.packs and pages and (s.publish_scores or publisher.sink.mode == "dry"):
         return Packs(publisher, folder, s.packs, time.time), None
     return None, Packs(publisher, folder, 0, time.time) if (folder / names_file(publisher.sink.mode)).is_file() else None
+
+
+def make_sets(s: Settings, svc: Service) -> Sender | None:
+    """only with packs, and with a page that asks for prices.json every few seconds. It has a database connection of its own, opened in its thread"""
+    if not s.file_sets or not s.page_ask_s or svc.packs is None or svc.parts is None or svc.prices is None:
+        return None
+    sink = svc.publisher.sink
+
+    def own() -> tuple[Points, publish.Publisher]:
+        conn = connect(s)
+        conn.execute("SET statement_timeout = '20s'")
+        points = Points(EventStore(conn))
+        points.knows_only(sink.mode, publish.LIVE)
+        return points, publish.Publisher(sink, points)
+    return Sender(own, svc.packs, svc.parts, svc.trails, svc.prices.tell_set, time.time)
 
 
 def make_trails(s: Settings, publisher: publish.Publisher) -> TrailFiles | None:
@@ -1282,6 +1428,7 @@ def make_prices(s: Settings, nodes: Nodes, sink: publish.Sink) -> PriceStep:
         conn = connect(s)
         conn.execute("SET statement_timeout = '20s'")                          # a lock or a slow disk must not hold a step for ever
         points = Points(EventStore(conn))
+        points.knows_only(sink.mode, publish.PRICES)
         return points, publish.Publisher(sink, points)
     return PriceStep(nodes, own, s.price_s, s.publish_prices or sink.mode == "dry", ask_s=s.page_ask_s)
 
@@ -1464,6 +1611,7 @@ def cmd_small(s: Settings, command: str, rest: list[str]) -> int:
         if (folder := Path(s.data_dir) / "packs").is_dir():                       # after the files a page asks for: no page finds a pack without them
             try:
                 print("deleted:", Packs(publisher, folder, 0, time.time).off(), "packs of subnet pages")
+                (folder / record_file(publisher.sink.mode)).unlink(missing_ok=True)
             except publish.PublishError as e:
                 print(f"The page is off, but the packs of the subnet pages could not be deleted ({e}). Delete the folder sn on the store's page")
                 return 1

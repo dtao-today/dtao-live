@@ -417,12 +417,13 @@ def test_the_service_builds_it_with_its_own_connection(monkeypatch, tmp_path):
     from dtao_live import service as SV
     from dtao_live.settings import Settings
     made = []
-    monkeypatch.setattr(SV, "connect", lambda s: made.append(s) or type("C", (), {"execute": lambda _s, sql: made.append(sql)})())
+    monkeypatch.setattr(SV, "connect", lambda s: made.append(s) or type("C", (), {"execute": lambda _s, sql, *_a: made.append(sql) or type("R", (), {"fetchone": lambda _r: None})()})())
     s = Settings(dsn="host=/x", secrets_dir="", endpoints=(), publish_prices=False)
     p = SV.make_prices(s, None, publish.FolderSink(tmp_path))
     assert made == [] and p.allowed                                              # a dry run writes the file; the connection is made in the thread
     points, out = p.publisher()
     assert made[0] is s and "statement_timeout" in made[1] and points.conn is not None and out.sink.mode == "dry"
+    assert not any("DISTINCT" in x for x in made[1:]), "the whole log of uploads is not read for one file"
     blob = SV.make_prices(s, None, type("B", (), {"mode": "blob"})())
     assert not blob.allowed
 

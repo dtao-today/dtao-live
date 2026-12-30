@@ -90,6 +90,11 @@ HOLDS = {"scores": "The scores are paused. They stay as they were at the block o
          "rules": "The service was updated. The scores stay as they were at the block of this file until every value is worked out again, about 15 minutes after the start."}
 
 
+def hold_code(kinds: Iterable[str]) -> str:
+    """which of HOLDS the page is told of; those of older rules are no stored hold"""
+    return min(kinds, default="rules")
+
+
 def scored(doc: Any) -> bool:
     """is it a live.json that says scores"""
     return isinstance(doc, dict) and doc.get("schema") == SCHEMA and any((x.get("show") or {}).get("v") for x in (doc.get("subnets") or {}).values())
@@ -312,6 +317,7 @@ class Publisher:
     price_s: int | None = None                          # prices.json so often, sent by price_step.py; None = there is no such file
     clock: Callable[[], float] = time.monotonic
     alive: Callable[[], object] = lambda: None
+    late: Callable[[], bool] = lambda: False            # no time left: an upload that has not begun is not begun
     _files: dict[int, Pointer] | None = None
     _live: list[tuple[str, float]] = field(default_factory=list)           # (content hash, when) of the last files sent as live.json
 
@@ -320,6 +326,12 @@ class Publisher:
         out = Report()
         self._send({LIVE: live}, self.live_min_s - UNEVEN_S, out, refresh=REFRESH_S)
         return self.publish_files(details, out) if details else out
+
+    def publish_live(self, live: Mapping[str, Any]) -> Report:
+        """live.json of a set (file_sets.py): the sets have the pace, so it goes up with every one of them, however old the file before is and also when it says the same"""
+        out = Report()
+        self._send({LIVE: live}, 0, out, refresh=float("-inf"))
+        return out
 
     def publish_prices(self, doc: Mapping[str, Any], every: int) -> Report:
         out = Report()
@@ -350,7 +362,7 @@ class Publisher:
         for path, why in out.items():
             if why is None:
                 top, _, name = path.partition("/")
-                self.history.log_publish(f"{top}/pack-{name.partition('-')[2] or 'lines.json'}", hashlib.sha256(bodies[path]).hexdigest(), len(bodies[path]), block, self.sink.mode)
+                self.history.log_publish(f"trail/{name.partition('-')[0]}.json" if top == "trail" else f"{top}/pack-{name.partition('-')[2] or 'lines.json'}", hashlib.sha256(bodies[path]).hexdigest(), len(bodies[path]), block, self.sink.mode)
         return out
 
     def put_named(self, bodies: Mapping[str, bytes], log_as: str, block: int) -> dict[str, str | None]:
@@ -404,6 +416,8 @@ class Publisher:
     def _put(self, bodies: Mapping[str, bytes], max_age: int = 60) -> dict[str, str | None]:
         """uploads side by side: {path: None or why it failed}. The log is written by the caller, in one thread"""
         def one(path: str) -> str | None:
+            if self.late():
+                return "no time left for it"
             try:
                 self.sink.put(path, bodies[path], max_age)
             except (PublishError, OSError) as e:

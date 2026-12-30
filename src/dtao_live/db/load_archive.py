@@ -26,6 +26,7 @@ from typing import Any
 from ..follower import NEW_FORM, old_rules
 from ..nodes import Stop
 from ..redact import safe_output
+from ..sqd import BURNS
 from .codec import ARCHIVE_NAMES, EXTRA_IDX, LAYOUTS, Row, encode, wanted
 from .store import COPY_COLUMNS, EventStore, table_of
 
@@ -198,7 +199,7 @@ def load(dsn: str, chunks: list[Chunk], workers: int) -> None:
     with psycopg.connect(dsn, autocommit=True) as conn:
         main = EventStore(conn)
         main.lock_writer()
-        main.names(sorted(LAYOUTS))                        # before the workers start: no two of them add the same name
+        main.names(sorted(LAYOUTS.keys() | BURNS))         # before the workers start: no two of them add the same name
         t0, rows, raw = time.monotonic(), 0, Counter[str]()
         with ProcessPoolExecutor(workers, initializer=_worker, initargs=(dsn,)) as pool:
             jobs = [pool.submit(_work, c) for c in chunks]

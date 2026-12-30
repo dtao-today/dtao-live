@@ -9,6 +9,8 @@ two legs. A leg no transfer takes is a pool trade. In an extrinsic with OrderExe
 leg just before it and the pooled legs of the order pallet; anything else there is UNRESOLVED (never seen up to block 9,779,499)."""
 from __future__ import annotations
 
+import logging
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache
 from typing import Any, NamedTuple
@@ -17,12 +19,14 @@ from scalecodec.utils.ss58 import ss58_encode
 
 from .model import Kind, Move, SubnetId, TaoTransfer
 
+log = logging.getLogger("dtao.events")
 SidOf = Callable[[int, int], SubnetId | None]        # (netuid, block) -> the registration alive at the block; None = not wanted
 Event = Mapping[str, Any]
 
 TRANSFER_NAMES = frozenset({"StakeTransferred", "StakeMoved", "StakeSwapped", "StakeAndHotkeyTransferred"})
 STAKE_NAMES = TRANSFER_NAMES | {"StakeAdded", "StakeRemoved", "OrderExecuted"}
 GAMMA_NAMES = frozenset({"GammaMinted", "GammaEmissionMinted"})
+GAMMA_SPENT = "GammaSpent"                             # no move: it only shows which mints are registration burns
 SELL_ORDERS = frozenset({"TakeProfit", "StopLoss"})
 GAMMA_KEY = ""       # gamma moves belong to the subnet, not to a wallet: Bundle.moves[GAMMA_KEY]
 
@@ -32,6 +36,7 @@ def _pallet(name: bytes) -> str:
 
 
 ORDER_PALLET = _pallet(b"modlbt/limit")               # 5EYCAe5f...: holds the pooled stake legs of several orders
+MINING = _pallet(b"modlsubtensrmining")               # 5EYCAe5j...: "paid" the burn of a registration or a commitment in runtime 605, which 606 took back. Nobody has its key
 
 
 class Leg(NamedTuple):
@@ -214,6 +219,34 @@ def _extrinsic(out: _Out, events: Sequence[tuple[int, str, Any]]) -> None:
     out.trade(add, Kind.BUY, "StakeAdded")
 
 
+@lru_cache(maxsize=8)
+def _new_form(what: str) -> None:
+    """once in a process for each form: this event is stored as it comes, so nothing else would tell"""
+    log.warning("GammaSpent has other fields than we know: %s. The burn of a registration or a commitment beside it counts as gamma that came in", what)
+
+
+def _burns(events: Iterable[tuple[int, str, int | None, Any]]) -> set[int]:
+    """the GammaMinted events that only record the burn of a registration or a commitment (runtime 605; 606 took it back, and it may return): a GammaSpent of the same subnet, hotkey and amount at the mining account in the same
+    extrinsic. No gamma can be spent there: the chain lets nobody list an account of its own as a service. Such a burn is in no flow, whether the chain writes it down so or not. One spend takes one mint.
+    The stored rows do not say which event came next, so of mints that are alike in one extrinsic it takes the one with the most TAO: a mint paid with stake has none"""
+    mints, spent = defaultdict[tuple[Any, ...], list[tuple[int, int]]](list), defaultdict[tuple[Any, ...], int](int)
+    for idx, name, xt, a in events:
+        if name == "GammaMinted" and a.get("gamma") is not None:
+            mints[xt, int(a["netuid"]), address(a["hotkey"]), int(a["gamma"])].append((int(a["tao"]), idx))
+        elif name == GAMMA_SPENT:
+            if not isinstance(a, Mapping):                   # no values in the text: each event would be a new form
+                _new_form(f"{type(a).__name__} of {len(a) if isinstance(a, Sequence) else 0}")
+                continue
+            try:
+                if not isinstance(a["service"], str):
+                    raise TypeError("no address")
+                if address(a["service"]) == MINING:
+                    spent[xt, int(a["netuid"]), address(str(a["hotkey"])), int(a["amount"])] += 1
+            except (KeyError, TypeError, ValueError):
+                _new_form(str({k: type(v).__name__ for k, v in sorted(a.items())})[:200])
+    return {idx for key, n in spent.items() for _tao, idx in sorted(mints.get(key, ()), reverse=True)[:n]}
+
+
 def _gamma(out: _Out, idx: int, name: str, a: Mapping[str, Any]) -> None:
     """gamma TAO legs of the subnet: a mint adds TAO; an emission mint takes TAO out of its source subnet and adds it to its target"""
     tao = int(a["tao"])
@@ -236,11 +269,16 @@ def moves_of_block(block: int, events: Iterable[Event], sid_of: SidOf, worth: di
     subnet, by (block, event_idx)"""
     out = _Out(block, sid_of, worth)
     groups: dict[int | None, list[tuple[int, str, Any]]] = {}
+    gamma: list[tuple[int, str, int | None, Any]] = []
     for idx, name, e in _indexed(events):
         if name in STAKE_NAMES:
             groups.setdefault(e.get("extrinsicIndex"), []).append((idx, name, e["args"]))
-        elif name in GAMMA_NAMES:
-            _gamma(out, idx, name, e["args"])
+        elif name in GAMMA_NAMES or name == GAMMA_SPENT:
+            gamma.append((idx, name, e.get("extrinsicIndex"), e["args"]))
+    burns = _burns(gamma) if gamma else ()
+    for idx, name, _xt, a in gamma:
+        if name in GAMMA_NAMES and idx not in burns:
+            _gamma(out, idx, name, a)
     for group in groups.values():
         _extrinsic(out, group)
     return sorted(out.moves, key=lambda m: (m.event_idx, m.coldkey, m.kind))

@@ -451,6 +451,22 @@ def test_an_old_event_that_is_kept_raw_is_compared_by_what_it_says():
     assert B.same_events([old("NetworkRemoved", 63)], [old("NetworkRemoved", [63])], names) and not B.same_events([old("NetworkRemoved", 63)], [old("NetworkRemoved", [7])], names)
 
 
+def test_the_burn_of_a_registration_that_is_not_stored_is_told_and_stops_nothing(capsys):
+    """files from before 0.2.18 lack GammaSpent. The portal writes accounts as hex and amounts as text, the node addresses and numbers: that is no difference. A customer's payment at a service
+    changes no flow: nobody is told to read his past again for one"""
+    key, mining = bytes(range(32)), b"modlsubtensrmining".ljust(32, b"\0")
+
+    def spend(service, form):
+        args = {"hotkey": "0x" + key.hex(), "service": "0x" + service.hex(), "amount": "9"} if form == "sqd" else {"hotkey": reads.ss58(key), "service": reads.ss58(service), "amount": 9}
+        return encode(5, 1, {"name": "SubtensorModule.GammaSpent", "args": {"netuid": 7} | args, "extrinsicIndex": 3})
+    other = SimpleNamespace(ask=lambda *_a: SimpleNamespace(rows=[spend(key, "node"), encode(5, 2, {"name": "SubtensorModule.GammaSpent", "args": [7, "x"], "extrinsicIndex": 3})]))
+    assert B.compare_blocks(other, lambda _n: [], [5, 6], 5) == [] and capsys.readouterr().out == ""
+    ours = spend(mining, "sqd")
+    boot = SimpleNamespace(ask=lambda *_a: SimpleNamespace(rows=[spend(key, "node"), spend(mining, "node")]))
+    assert B.compare_blocks(boot, lambda _n: [ours], [5], 5) == [] and capsys.readouterr().out == ""
+    assert B.compare_blocks(boot, lambda _n: [], [4, 5, 6], 5) == [] and "in 2 of these blocks: [5, 6]" in capsys.readouterr().out          # block 4 is before the days the windows reach
+
+
 def test_an_archive_node_is_needed():
     s = Settings(dsn="", secrets_dir="", endpoints=({"name": "own", "keep_blocks": 250},), publish_dir="", data_dir="/nonexistent", status_dir="", backup_dir="")
     with pytest.raises(SystemExit, match="no archive node"):

@@ -15,7 +15,7 @@ from .db.codec import Row, decode, pubkey
 from .db.points import Points
 from .db.store import EventStore
 from .detect import Act, OwnerChange, OwnerRead, Swap, owner_proxy_keys
-from .events import GAMMA_KEY, GAMMA_NAMES, STAKE_NAMES, moves_of_block, short_name
+from .events import GAMMA_KEY, GAMMA_NAMES, GAMMA_SPENT, STAKE_NAMES, moves_of_block, short_name
 from .lock_moves import LockMoves
 from .model import Bundle, Cls, DayPart, Kind, Member, Move, Source, SubnetId, TaoTransfer
 from .named import Named
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 S = "SubtensorModule."
 STAKE_EVENTS = frozenset({S + n for n in STAKE_NAMES if n != "OrderExecuted"} | {"LimitOrders.OrderExecuted"})
-GAMMA_EVENTS = frozenset(S + n for n in GAMMA_NAMES)
+GAMMA_EVENTS = frozenset(S + n for n in (*GAMMA_NAMES, GAMMA_SPENT))
 LOCK_EVENTS = tuple(S + n for n in ("StakeLocked", "StakeUnlocked", "LockMoved", "PerpetualLockUpdated"))
 LOCK_REASONS = (*LOCK_EVENTS, S + "LendingBuyLongLockReduced", "Lending.BuyLongDefaulted", "Lending.BuyLongExpired")        # opening and closing keep the lock
 TRANSFERS = (S + "StakeTransferred", S + "StakeAndHotkeyTransferred")

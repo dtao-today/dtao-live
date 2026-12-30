@@ -64,7 +64,9 @@ class Settings:
     pack_every_s: int = 60             # [60..900] 15 packs a minute are 657,000 uploads a month
     page_jobs: int = 2                 # [1..4] processes that make the subnet pages side by side, about 350 MB each
     blob_token_file: str = ""
-    blob_puts_month: int = 1_000_000   # [10000..1000000] our own limit of uploads a month; subnet files slow down before it and stop there, live.json does not
+    file_sets: bool = True             # with packs: scores, subnet pages and wallet files of a block go up as one set and the pages change all at once (file_sets.py); needs the page builder, which is not part of this repository. false = each for itself
+    uploads_month: int = 2_000_000     # [10000..2000000] our own limit of uploads a month; subnet files slow down before it and stop there, live.json does not. 0.2.17 does not know this name
+    blob_puts_month: int = 1_000_000   # [10000..1000000] the name of this limit up to 0.2.17: less than 1,000,000 still counts, as a lower limit of your own
     deadman_url_file: str = ""
     telegram_token_file: str = ""
     telegram_chat: str = ""
@@ -85,13 +87,18 @@ class Settings:
 
 LIMITS = {"calls_s": (0.2, 1000), "max_lag": (3, 100), "recover_polls": (1, 50), "timeout_s": (10, 300), "cross_check_every": (1, 1000), "fetch_threads": (1, 16), "read_connections": (1, 8),
           "catchup_procs": (0, 8), "cycle_s": (60, 900), "external_cycle_s": (120, 3600), "deep_every_s": (600, 86400), "audit_hour": (0, 23), "alert_summary_hour": (0, 23),
-          "behind_max": (10, 300), "poll_s": (6, 60), "blob_puts_month": (10_000, 1_000_000), "backup_max_h": (24, 200),
+          "behind_max": (10, 300), "poll_s": (6, 60), "uploads_month": (10_000, 2_000_000), "blob_puts_month": (10_000, 1_000_000), "backup_max_h": (24, 200),
           "disk_warn_gb": (10, 500), "disk_stop_gb": (5, 500), "live_min_s": (60, 3600), "price_s": (30, 900), "page_ask_s": (10, 60), "packs": (8, 30), "pack_every_s": (60, 900), "page_jobs": (1, 4), "detail_min_s": (300, 86400)}
 
 MAY_BE_OFF = ("page_ask_s", "packs", "calls_s")   # 0 switches it off
 
 
 DEFAULTS: dict[str, Any] = {}                     # an add-on's own defaults, for what the config file does not say
+
+
+def most_uploads(s: Settings) -> int:
+    """our own limit of uploads a month"""
+    return s.uploads_month if s.blob_puts_month >= LIMITS["blob_puts_month"][1] else min(s.uploads_month, s.blob_puts_month)
 
 
 def load(path: str | Path, watcher: bool = False) -> Settings:

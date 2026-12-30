@@ -99,6 +99,9 @@ def test_the_file_before_stays_for_a_while_and_as_long_as_it_is_named(desk):
     desk.sink.put("prices.json", told, 60)
     desk.now += TF.SLOW_S
     desk.f.tidy()
+    assert first in desk.there(), "its 90 minutes begin when it is named no more"
+    desk.now += TF.KEEP_S
+    desk.f.tidy()
     assert first not in desk.there() and len(desk.there()) == 3
 
 
@@ -212,7 +215,10 @@ def test_without_a_clear_answer_of_the_store_nothing_is_deleted(desk, answer):
     else:
         desk.sink.put("prices.json", answer, 60)
     desk.f.tidy()
-    assert len(desk.there()) == (3 if answer and b"off" in answer else 4), "after `unpublish` nobody is told of any"
+    assert len(desk.there()) == 4
+    desk.now += TF.KEEP_S + TF.SLOW_S
+    desk.f.tidy()
+    assert len(desk.there()) == (3 if answer and b"off" in answer else 4), "after `unpublish` nobody is told of any: 90 minutes after that was seen"
 
 
 def test_a_store_that_does_not_list_its_files_holds_up_nobody(desk, monkeypatch):

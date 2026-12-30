@@ -2,20 +2,23 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from dtao_live import events_check, reads, uids
-from dtao_live.db.codec import ARCHIVE_NAMES
+from dtao_live import bootstrap, events_check, reads, sqd, uids
+from dtao_live.db import load_archive
+from dtao_live.db.codec import ARCHIVE_NAMES, EXTRA_IDX, encode, from_chain
 from dtao_live.db.store import EventStore
-from dtao_live.events import moves_of_block
-from dtao_live.detect import OwnerChange
+from dtao_live.events import MINING, moves_of_block
+from dtao_live.detect import OwnerChange, archive_index
 from dtao_live.model import Cls, Kind, Member, SubnetId
 from dtao_live.owner_links import Change, Seen
 from dtao_live.pgsource import PgSource
 from dtao_live.settings import load
-from dtao_live.tests.pgtest import BOTH, connect
+from dtao_live.tests.pgtest import BOTH, DSN, connect
 from dtao_live.tests.test_db_store import AD, K, S, added, block, ev, h
 
 SN = SubnetId(7, 5)
@@ -58,6 +61,23 @@ def test_a_gamma_mint_is_counted_once_also_when_the_minter_is_on_the_list(src):
     put(src, block(10, [mint, added(K[0], 3, 7, 1)]))
     ms = src.moves(SN, ["", AD[0]], 0, 10)
     assert sorted((m.kind.value, m.tao) for m in ms) == [("buy", 5), ("gamma_in", 900)]
+
+
+def test_a_registration_burn_that_is_stored_already_is_no_gamma(src):
+    """rows as every release since 0.2.10 stores them: the mint with its amounts, the spend as it came, each with a number of another kind"""
+    def burn(place, tao, gamma, xt, service=MINING):
+        at = {"netuid": 7, "hotkey": AD[5]}
+        return [from_chain(place, {"extrinsic_idx": xt, "event": {"module_id": "SubtensorModule", "event_id": "GammaMinted", "attributes": at | {
+                    "coldkey": AD[0], "daily_spend_cap": None, "tao": tao, "alpha": 5, "value": 1, "gamma": gamma}}}),
+                from_chain(place + 1, {"extrinsic_idx": xt, "event": {"module_id": "SubtensorModule", "event_id": "GammaSpent", "attributes": at | {"service": service, "amount": gamma}}})]
+    records = [*burn(3, 900, 11, 1), *burn(5, 40, 12, 2, AD[6]), *burn(7, 60, 13, 3)[:1], *burn(8, 70, 14, 4)]
+    numbers = archive_index([e["name"] for e in records])
+    rows = [encode(10, EXTRA_IDX + i if n is None else n, e | {"eventIndex": EXTRA_IDX + i if n is None else n}) for i, (e, n) in enumerate(zip(records, numbers, strict=True))]
+    put(src, replace(block(10, []), rows=rows, event_count=len(rows)))
+    assert [(r.name.split(".")[1], r.raw is None) for r in src.store.rows(10, 10)] == [("GammaMinted", True)] * 4 + [("GammaSpent", False)] * 3
+    for want in (["", AD[0]], [""], None):                                       # the payer is on the list; only the subnet; every wallet of the subnet
+        assert [(m.kind, m.tao) for m in src.moves(SN, want, 0, 10)] == [(Kind.GAMMA_IN, 40), (Kind.GAMMA_IN, 60)]
+    assert src.moves(SN, [AD[0]], 0, 10) == []
 
 
 def test_a_life_is_extended_and_forgotten(src):
@@ -214,3 +234,87 @@ def test_a_tcp_database_a_wrong_range_and_an_unknown_key_are_refused(tmp_path):
         p.write_text(good.replace(a, b, 1))
         with pytest.raises(SystemExit, match=why):
             load(p)
+
+
+MINING_HEX = "0x" + b"modlsubtensrmining".ljust(32, b"\0").hex()
+
+
+def mint_and_spend(form, gamma, xt, tao, service=None):
+    """the events of one extrinsic, as SQD writes them (accounts as hex, amounts as text, no number of the event) or as the node does; service None: a mint alone"""
+    hot = {"netuid": 7, "hotkey": K[5] if form == "sqd" else AD[5]}
+    mint = hot | {"coldkey": K[0] if form == "sqd" else AD[0], "tao": tao, "alpha": 5, "value": 1, "gamma": gamma}
+    if form == "sqd":
+        mint = {k: str(v) if type(v) is int and k != "netuid" else v for k, v in mint.items()}
+        spend = hot | {"service": service, "amount": str(gamma)}
+        return [{"name": S + n, "args": a, "extrinsicIndex": xt} for n, a in (("GammaMinted", mint), ("GammaSpent", spend)) if n == "GammaMinted" or service]
+    spend = hot | {"service": service and reads.ss58(bytes.fromhex(service[2:])), "amount": gamma}
+    return [{"extrinsic_idx": xt, "event": {"module_id": "SubtensorModule", "event_id": n, "attributes": a}} for n, a in (("GammaMinted", mint | {"daily_spend_cap": None}), ("GammaSpent", spend)) if n == "GammaMinted" or service]
+
+
+@pytest.mark.parametrize("silent_from", [None, 10_000, 0])
+def test_registration_burns_of_the_past_are_no_gamma(src, tmp_path, silent_from):
+    """a new installation reads its past from the portal, and from the archive node where the portal is silent for too long. With every mint of the days the windows reach it needs the spends too, or each
+    registration counts as gamma that came in under a runtime that writes its burn down so (605 did, 606 took it back). silent_from: so far into the piece the portal says nothing, once; the next 500 blocks come from the node"""
+    old = sqd.FIRST
+    new = old + sqd.PIECE
+
+    def events(form):
+        def at(xt, tao, service=None):
+            return mint_and_spend(form, 10 + xt, xt, tao, service)
+        return {old + 10: at(1, 7_000, MINING_HEX),                                                  # before the days the windows reach: no spends are asked for
+                new + 10: [*at(1, 900, MINING_HEX), *at(2, 40, K[6]), *at(3, 60)],                       # a burn, a customer at a service, a mint alone
+                new + 10_010: [*at(1, 901, MINING_HEX), *at(2, 41, K[6]), *at(3, 61)]}
+    of_portal, of_node, silent, asked = events("sqd"), events("node"), [silent_from is not None], []
+
+    def portal(_url, body):
+        q = json.loads(body)
+        lo, hi, names = q["fromBlock"], q["toBlock"], q["events"][0]["name"]
+        if silent[0] and lo == new + silent_from:
+            silent[0] = False
+            raise sqd.Silent("nothing for 30 minutes")
+        if silent[0] and lo < new + silent_from <= hi:
+            hi = new + silent_from - 1
+        blocks = [n for n in of_portal if lo <= n <= hi and any(e["name"] in names for e in of_portal[n])]
+        return "\n".join(json.dumps({"header": {"number": n}, "events": [e for e in of_portal.get(n, []) if e["name"] in names]}) for n in sorted({*blocks, hi})).encode()
+
+    def ask(n, _what, _fn, tries):
+        asked.append(n)
+        return None, of_node.get(n, [])
+    boot = SimpleNamespace(told=SimpleNamespace(clock=lambda: 0.0, say=print), ask=ask)
+    sqd.pull_all(tmp_path, old, new + sqd.PIECE - 1, "https://sqd.example", portal, new, node=bootstrap.by_node(boot))
+    assert asked == ([] if silent_from is None else list(range(new + silent_from, new + silent_from + sqd.BY_NODE)))
+    for layer, folder in enumerate(sqd.folders(tmp_path)):
+        for c in load_archive.chunks_of(folder, layer):
+            load_archive.load_chunk(src.store, c)
+    assert [r.name.split(".")[1] for r in src.store.rows(old, old + 20)] == ["GammaMinted"]
+    assert [m.tao for m in src.moves(SubnetId(7, old - 1), None, new - 1, new + sqd.PIECE) if m.kind is Kind.GAMMA_IN] == [40, 60, 41, 61]
+
+
+def test_on_postgres_every_name_is_there_before_the_loaders_start(tmp_path):
+    """else the second one that needs a new name waits until the first one has finished its piece. Two real processes"""
+    if not DSN:
+        pytest.skip("NOT TESTED: no Postgres (set DTAO_TEST_DSN)")
+    conn = connect("postgres")
+    both = [sqd.Piece(sqd.FIRST + n * sqd.PIECE, sqd.FIRST + (n + 1) * sqd.PIECE - 1) for n in range(2)]
+    of = {p.lo + 10: mint_and_spend("sqd", 11, 1, 900, MINING_HEX) for p in both}
+
+    def portal(_url, body):
+        q = json.loads(body)
+        return "\n".join(json.dumps({"header": {"number": n}, "events": [e for e in of.get(n, []) if e["name"] in q["events"][0]["name"]]})
+                         for n in sorted({*(n for n in of if q["fromBlock"] <= n <= q["toBlock"]), q["toBlock"]})).encode()
+    sqd.pull_all(tmp_path, both[0].lo, both[1].hi, "https://sqd.example", portal, 0)
+    base, extra = sqd.folders(tmp_path)
+    before = []
+
+    class Pool(load_archive.ProcessPoolExecutor):
+        def __init__(self, workers, **k):
+            before.append((workers, {n for n, in conn.execute("SELECT name FROM event_name").fetchall()}))
+            super().__init__(workers, **k)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(load_archive, "ProcessPoolExecutor", Pool)
+        load_archive.load(DSN, load_archive.plan([base], [extra]), 2)
+    (workers, names), = before
+    store = EventStore(conn)
+    rows = store.rows(both[0].lo, both[1].hi)
+    assert workers == 2 and S + "GammaSpent" in names and {r.name for r in rows} <= names and len(rows) == 4
+    assert [m for m in PgSource(store).moves(SubnetId(7, sqd.FIRST - 1), None, both[0].lo - 1, both[1].hi) if m.kind is Kind.GAMMA_IN] == []

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from . import disks, past
 from .pgsource import UNREAD_MAX
 from .redact import clean_doc
+from .settings import most_uploads
 
 if TYPE_CHECKING:
     from .service import Service
@@ -32,6 +33,18 @@ def subnet_pages(svc: Service) -> dict[str, Any] | str:
         return {"off": True} | left if left else "off"
     pace = {"every_minutes": None if every is None else round(every / 60, 1)} | ({"packs": svc.packs.note} if svc.packs is not None else {}) | left
     return pace if p is None else pace | {"block": p.block, "seconds": p.seconds, "left_out": {str(n): why for n, why in p.left_out.items()}, "problem": p.note}
+
+
+def set_of_files(svc: Service) -> dict[str, Any] | str:
+    """the set that is online (file_sets.py) and which part of it is older than its scores"""
+    r = svc.prices.record if svc.prices else None
+    if svc.sets is None or svc.packs is None:
+        return "off"
+    if r is None:
+        return f"none yet; {svc.sets.note}"
+    pages = {f"SN{n}": f.block for n, f in sorted(svc.packs.files.items()) if f.block < r.block}
+    wallets = {f"SN{n}": x[1] for n, x in (r.trail or {}).items() if x[1] < r.block}
+    return {"block": r.block, "minutes_ago": round((svc.clock() - r.at) / 60, 1), "last": svc.sets.note, "older_subnet_pages": pages or "none", "older_wallet_files": wallets or "none"}
 
 
 def events_checked(svc: Service) -> dict[str, str]:
@@ -56,7 +69,7 @@ def collect(svc: Service) -> dict[str, Any]:
         "node": svc.nodes.active.name if svc.nodes.active else None,
         "nodes": {n.name: "no answer" if n.head is None else f"{max(0, svc.nodes.head - n.head)} blocks behind" for n in svc.nodes.nodes},
         "publishing": {"mode": mode, "prices": s.publish_prices, "scores": s.publish_scores, "blocked": svc.blocked(), "failed": svc.published.failed,
-                       "uploads_this_month": svc.points.puts_this_month(mode), "limit_a_month": s.blob_puts_month, "subnet_pages": subnet_pages(svc),
+                       "uploads_this_month": svc.points.puts_this_month(mode), "limit_a_month": most_uploads(s), "subnet_pages": subnet_pages(svc), "set_of_files": set_of_files(svc),
                        "prices_json": f"{svc.prices.note}, every {svc.prices.every()} s" if svc.prices else "off", "dollar_price": svc.usd.note if svc.usd else "off",
                        "price_charts": f"{svc.charts.note}; online: {svc.chart_packs.note}" if svc.charts and svc.chart_packs else "off"},
         "holds": svc.points.open_holds(), "daily_checks": {"last_hour": svc.points.hour_cursor(), "hour_state": svc.hourly.note if svc.hourly else "off", "one_subnet_at_once": svc.hourly.early_note if svc.hourly and svc.hourly.at_once else "off", "last_day_point": svc.points.cut_cursor(), "moved_locks": svc.source.locks.words(), "state": svc.checks.note if svc.checks else "off", "without_value": svc.checks.gaps | (svc.hourly.gaps if svc.hourly else {}) if svc.checks else {}} | ({} if svc.cycle.epochs is None else {"epochs": svc.cycle.epochs.note}),

@@ -7,6 +7,9 @@ PACKS  sn/<block>-<k>.bin holds the subnets with netuid % n == k. Every update h
        byte what sn/<netuid>.json would be. A subnet whose score is held, or whose page could not be made, stays in the pack with its last good file: then [start, length, v,
        block, time] name the block it was last worked out for.
 
+In a set (file_sets.py) one file more has the number behind the packs, sn/<block>-<n>.bin: live.json of this block, as one gzip stream. It has the form of a name of a pack, so every release lists and
+deletes it.
+
 n = 0: packs are switched off (or the scores are), this only deletes what is left.
 
 The files are kept in a folder: after a restart the next packs are whole again. What is online is kept for each store by itself: a dry run says nothing about the real one."""
@@ -94,6 +97,7 @@ class Packs:
     top: str = TOP                             # the folder in the store
     keep_s: int = KEEP_S                       # so long an older file stays in the store
     more: tuple[str, ...] = ()                 # the ends of names of other files that go up with the packs of a block, and are told and deleted with them
+    tail: int = 0                               # files of a block that have a number behind the packs: 1 in a set, its scores
     note: str = "none yet"
     files: dict[int, File] = field(default_factory=dict)
     online: int | None = None                   # block of the packs the page is to be told of; kept over a restart
@@ -116,14 +120,18 @@ class Packs:
         mode = self.publisher.sink.mode
         self._names_at, self._online_at = names_file(mode), f"online-{mode}.json"
         was, listed = self._json(self._online_at), self._json(self._names_at)                      # none: the first run after the start sets it
-        if self.n and was and not self.paths(was["block"], was.get("n", 0)) - listed.keys():             # else they were deleted while packs were off
+        if self.n and was and not self._told(was["block"], was.get("n", 0)) - listed.keys():             # else they were deleted while packs were off
             self.online, self.online_n = was["block"], was.get("n", 0)
         newest = self.paths(self.online, self.online_n)
         self.names = {p: None if p in newest else since for p, since in listed.items() if self.ours(p)}
 
     def paths(self, block: int | None, n: int) -> set[str]:
         """the files of one update"""
-        return set() if block is None else {*(name(block, k, self.top) for k in range(n)), *(f"{self.top}/{block}{x}" for x in self.more)}
+        return set() if block is None else {*(name(block, k, self.top) for k in range(n + self.tail if n else 0)), *self._told(block, n)}
+
+    def _told(self, block: int, n: int) -> set[str]:
+        """those that must be there when prices.json names them: packs of before the first set have no scores beside them"""
+        return {*(name(block, k, self.top) for k in range(n)), *(f"{self.top}/{block}{x}" for x in self.more)}
 
     def _json(self, name: str) -> dict[str, Any]:
         try:
@@ -178,6 +186,17 @@ class Packs:
         """uploads the packs of this block, and the files `more` (end of the name -> text); True when all of them are online. Raises nothing: the packs before stay the ones the page is told of"""
         if self.online is not None and block <= self.online:
             return True
+        if not self.upload(block, time, more):
+            return False
+        self.commit(block)
+        return True
+
+    def used(self, block: int) -> bool:
+        """was there an upload under these names already, whatever became of it"""
+        return self.online is not None and block <= self.online or not self.paths(block, self.n).isdisjoint(self.names)
+
+    def upload(self, block: int, time: str, more: Mapping[str, bytes] | None = None, scores: bytes | None = None, beside: Mapping[str, bytes] | None = None) -> bool:
+        """the packs of this block, `scores` (the file behind them) and `beside` (whole paths: wallet files) side by side. Nobody is told of them before commit()"""
         if not self.files:
             self.note = f"block {block}: there is no page yet"
             return False
@@ -185,21 +204,25 @@ class Packs:
         for n, f in self.files.items():
             groups[n % self.n][n] = f
         try:
-            bodies = {name(block, k, self.top): pack(block, time, g) for k, g in groups.items()} | {f"{self.top}/{block}{x}": body for x, body in (more or {}).items()}
+            bodies = {name(block, k, self.top): pack(block, time, g) for k, g in groups.items()} | {f"{self.top}/{block}{x}": body for x, body in (more or {}).items()} | ({} if scores is None else {name(block, self.n, self.top): scores})
         except ValueError as e:
             self.note = f"block {block}: {e}: packs must be higher in the settings"
             return False
         self.names |= dict.fromkeys(bodies, self.clock())                              # known before they are there
         self._keep_names()
-        failed = {p: why for p, why in self.publisher.put_packs(bodies, block).items() if why is not None}
+        failed = {p: why for p, why in self.publisher.put_packs({**bodies, **(beside or {})}, block).items() if why is not None}
         if failed:
-            self.note = f"block {block}: {len(failed)} of {len(bodies)} packs could not be uploaded: {next(iter(failed.values()))}"
+            self.note = f"block {block}: {len(failed)} of {len(bodies) + len(beside or {})} files could not be uploaded: {next(iter(failed.values()))}"
             return False
-        self.names |= dict.fromkeys(bodies)                                            # the ones before stay until prices.json was seen without them (tidy)
+        self.note = f"block {block}: {self.n} packs, {round(sum(map(len, bodies.values())) / 1e6, 1)} MB"
+        return True
+
+    def commit(self, block: int) -> None:
+        """from here on they are the ones the page is told of"""
+        self.names |= dict.fromkeys(self.paths(block, self.n) & self.names.keys())     # the ones before stay until prices.json was seen without them (tidy)
         self._write(self._online_at, encode({"block": block, "n": self.n}))
         self._keep_names()
-        self.online, self.online_n, self.note = block, self.n, f"block {block}: {self.n} packs, {round(sum(map(len, bodies.values())) / 1e6, 1)} MB"
-        return True
+        self.online, self.online_n = block, self.n
 
     def tidy(self) -> bool:
         """deletes the packs no page is told of any more; True = none of them is left. Raises nothing. The store is asked once for files that the list of names does not know (a lost
@@ -248,7 +271,7 @@ class Packs:
         self._ask_again = float("inf")
         try:
             told = self._signpost()
-            if told is None or self.paths(*told) - set(there := [p for p in self.publisher.sink.names(f"{self.top}/") if self.ours(p)]):
+            if told is None or self._told(*told) - set(there := [p for p in self.publisher.sink.names(f"{self.top}/") if self.ours(p)]):
                 return False
         except (PublishError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             log.warning("the files of before were not found: %s", clean(str(e))[:200])
@@ -268,7 +291,7 @@ class Packs:
             self.told = self._signpost()
         except (PublishError, OSError, ValueError, KeyError, TypeError, AttributeError):
             return "prices.json could not be read back, so nobody knows which files it names"
-        stay = newest | (self.paths(*self.told) if self.told else set())
+        stay = newest | ({*self.paths(*self.told), name(*self.told, self.top)} if self.told else set())             # with the scores behind them, also when no sets are made any more
         self.names = {p: None if p in stay else now if since is None else since for p, since in self.names.items()}
         self._looked = now
         self._keep_names()

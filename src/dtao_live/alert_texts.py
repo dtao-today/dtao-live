@@ -96,7 +96,7 @@ RULES: dict[str, Rule] = {
     "publish:files": Rule(LOUD, "the subnet pages are old", "The subnet pages get no new numbers", "The table on the front page is live. The subnet pages are as they were at {since}.",
                           "The service tries again with every update.", "", "", 1800, SITE, "subnet pages"),
     "parts": Rule(LOUD, "the subnet pages are old", "The subnet pages get no new numbers", "The table on the front page is live. The subnet pages are as they were at {since}.",
-                  "The service makes them again after every score.", "", "", 1800, SITE, "subnet pages"),
+                  "The service makes them again after every score.", "", "", 600, SITE, "subnet pages"),
     # ---- something is wrong inside, and the site is live
     "values": Rule(LOUD, "what depends on this value stands still until a new release", "The chain gives a value in another form", "What depends on it keeps its last numbers with their time. Everything else is live.",
                    "The service looks again at every new chain version.", CODE, wait=300, detail=True),
@@ -144,6 +144,8 @@ RULES: dict[str, Rule] = {
     "chain": Rule(DAILY, "nothing stops and nothing changes by itself; it can wait for the morning", "The chain has changed, please open an issue with this line: {text}"),
     "lent": Rule(DAILY, "no market cap on a few subnets; read again every minute", "No market cap, because open longs could not be read: {subnets}", wait=3600),
     "charts": Rule(DAILY, "only the price charts are older", "The price charts are not up to date", wait=3600),
+    "parts:late": Rule(LOUD, "wallet lists of a few subnets are old", "Some subnet pages show older wallet lists: {subnets}", "Their scores and prices are live. The lists say from when they are.",
+                       "The service makes them again after every score.", "", "", 0, SITE, "subnet pages"),
     "parts:some": Rule(DAILY, "a few subnet pages are older, all others are live", "Some subnet pages are not up to date: {subnets}", wait=3600),
     "slow": Rule(DAILY, "the numbers are live, only later than planned", "New numbers come up later than planned", wait=3600),
     "search": Rule(DAILY, "a new wallet of an owner is found later", "The hourly search for wallets of the owners is late", wait=3600),

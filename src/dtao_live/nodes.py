@@ -204,6 +204,8 @@ class Nodes:
         self.alert("nodes:away", "; ".join(away) or None)
         self._look_at_clock()
         still = self.clock() - self._moved[1]
+        if still > FRESH_S and self.active is not None and self._fresh(self.active):          # the chain was taken back and runs below the highest block we had
+            self._moved, still = (self.head, self.clock()), 0.0
         self.alert("nodes:stale", f"no new finalized block for {still / 60:.0f} minutes on any node; the last one is {self.head}" if still > FRESH_S else None)
         return self.head
 

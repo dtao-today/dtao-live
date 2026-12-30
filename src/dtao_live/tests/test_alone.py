@@ -160,7 +160,7 @@ def test_a_normal_month_makes_no_alarm_about_uploads(w):
     assert publish.file_interval(188_000, 15, 2 * 86_400, 60, 300, 60, PACKS_SLOW_S) == 60 and publish.file_interval(15_000, 15, 5 * 86_400, 60, 300, 60, PACKS_SLOW_S) == PACKS_SLOW_S
     assert w.step(deep=True)
     w.svc.publisher.sink.mode, every = "blob", [w.settings.detail_min_s]
-    w.svc.settings = dataclasses.replace(w.settings, blob_puts_month=1_000_000, publish_prices=False)
+    w.svc.settings = dataclasses.replace(w.settings, uploads_month=1_000_000, publish_prices=False)
     w.svc.points.puts_this_month, w.svc.page_every = lambda _mode: 812_000, lambda: every[0]
     w.svc.care()
     assert "quota:blob" not in w.alerts.open()

@@ -1,6 +1,6 @@
 # Installing dtao-live
 
-**Not proven yet:** the scoring code is that of release 0.2.17 of the backend of https://dtao.today. The short test ran through twice, on
+**Not proven yet:** the scoring code is that of release 0.2.18 of the backend of https://dtao.today. The short test ran through twice, on
 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15, both times without containers. The steps for the whole past ran one by one, partly with helper scripts
 ([below](#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet, and some times below are
 estimates. Reports are welcome, with the last lines of the log:
@@ -168,7 +168,8 @@ it is clean. What you stop yourself with `docker/dtao.sh service hold scores "wh
 **The lists of miners** that some links need are continued by the service; there is nothing to do. `docker/dtao.sh facts` makes them
 again from the chain, should you ever doubt them.
 
-**Update to a new version:** `git pull`, then `docker/dtao.sh start`. Your data stays; new tables are made at the start. If a
+**Update to a new version:** `git pull`, then `docker/dtao.sh start`, at any time of day: a daily run that was cut off goes on where it was.
+Your data stays; new tables are made at the start. If a
 version says that links must be worked out anew: `remove`, then `start`.
 
 ## Without containers
@@ -223,7 +224,8 @@ shows before that what it needs. When `once` ends with code 1, an answer didn't 
   their values. With a mistake in the file the last good limits stay, and the log names the line. Your scores then differ from those of
   dtao.today: `live.json` says so with a mark behind the version of the rules (`7.5-3fa2`), and `docker/dtao.sh report` lists the grades that differ. `recompute` without a config file uses the limits of the release.
 - Off by default: the TAO price in dollars (from TaoMarketCap), and what needs an account of your own: messages by Telegram, a
-  check-in address, uploading the files to a Vercel Blob store.
+  check-in address, uploading the files to a Vercel Blob store. `uploads_month` is our own limit for that: 2,000,000 uploads a month, at most
+  about 10 dollars, downloads come on top. Write a lower one into `config/config.toml`, above the first `[[endpoints]]`, if you want to pay less.
 
 ## Your own node
 

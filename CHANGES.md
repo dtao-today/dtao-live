@@ -1,6 +1,6 @@
 # Differences from the backend of dtao.today
 
-The backend of the site, release 0.2.17, has the same code for rules, scores, chain reads, events and the service as this repository,
+The backend of the site, release 0.2.18, has the same code for rules, scores, chain reads, events and the service as this repository,
 together with the parts that belong to the site alone. The differences:
 
 - **Installation:** `bootstrap.py` makes the whole past from public sources, and `docker/` runs everything in containers. The
@@ -9,6 +9,38 @@ together with the parts that belong to the site alone. The differences:
   (`past.py`, `docker/dtao.sh start --short`).
 - **Removed:** unused code for manual decisions, since all links come from the rules. Also the page builder and the design of the
   site, and the installer of its host.
+
+## Release 0.2.18, December 2026
+
+The rules are those of 0.2.17. In the scoring code:
+
+- **The price of a registration or a commitment is in neither flow,** as before. The chain published runtime 605, which wrote it down as gamma that came
+  in, together with a payment to an account of the chain's own. Runtime 606 took that back before it was in force on the main network. If it
+  returns in this form, this version is ready: it leaves such a pair out of Owner flow and Core flow (`events.py`: `_burns`). Tested with made-up
+  events only, because there is no real block with one.
+- **A new installation would read these payments too,** from SQD (`sqd.py`) and from the archive node where SQD is silent (`bootstrap.py`). SQD writes
+  payments in gamma as this code expects: one real block was compared. The site has no need of that, because it stores every event as it comes.
+  **There is nothing to do for this now.** Only if the chain ever writes such burns down, and an older version has read blocks with them as the past of
+  your installation: `docker/dtao.sh remove`, then `start`.
+
+In the service:
+
+- **All numbers of a page from one block, on the site.** Scores, subnet pages and wallet pages of a block go up as one set (`file_sets.py`), and
+  `prices.json` names the set when all of it is online. So an open page changes all its numbers at once. When a file can't be uploaded, the last whole
+  set stays, with its time. **This works on the site only:** it needs the page builder, which isn't part of this repository. Here `live.json` is new with
+  every score and the file of a subnet at most every 5 minutes, so on the local page the wallets can be older than the table. Each file names its block.
+- **New settings:** `file_sets` (`true`) switches the sets off with `false`; without the page builder it changes nothing. `uploads_month` (2,000,000) is
+  the limit of uploads to a Vercel Blob store, at most about 10 dollars a month, downloads come on top. It was 1,000,000 under the name `blob_puts_month`. A lower number under
+  the old name still counts. **If you upload, this can cost more than before:** set a lower limit if you don't want that. Without uploads it does nothing.
+- **An update at any time of day.** A daily run that is cut off goes on where it was. Tested with the package of the site: after hard stops in the middle
+  of the daily run no value and no score differed from a run without a stop. In containers this hasn't been tried.
+- **A day's numbers no longer depend on a restart:** after one, the stake of a payment router at the start of the day could be missing in the stored day.
+  No value differed through it in our test.
+- **When the chain is taken back** and goes on from an earlier block, the message "no new finalized block" ends as soon as new blocks come. Before, it
+  stayed until the chain had passed the highest block the service knew.
+- **At most 900 values in one question to a node.** Nodes since runtime 604 refuse more than 1,000.
+- **`prices.json` says when the scores are paused,** and why (`hold`). It also names new files when no new prices could be read.
+- **An installation from before:** `git pull`, then `docker/dtao.sh start`. There is no new table, and nothing is worked out anew.
 
 ## Release 0.2.17, December 2026
 

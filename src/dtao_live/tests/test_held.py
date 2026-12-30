@@ -11,6 +11,7 @@ from dtao_live import cycle as CY
 from dtao_live import held as H
 from dtao_live import service as SV
 from dtao_live import alert_texts, status_page
+from dtao_live.cut import CORE_LEGS
 from dtao_live.detect import UNDECIDED, Detection
 from dtao_live.held import by_rule
 from dtao_live.model import RAO, CheckValue, Cls, Member, SubnetId, View, WalletPoint
@@ -314,6 +315,36 @@ def test_the_wallets_of_basket_gamma_and_lending_events_are_read(scored):
     w.source.store.copy_rows(rows)
     got = w.svc.cycle._aside(4, 5)
     assert {ck for _b, ck in got[1]} == {TR.ck(71)} and {ck for _b, ck in got[2]} == {TR.ck(72), TR.ck(73)}
+
+
+def test_registration_burns_change_neither_flow_also_when_an_older_release_counted_them(scored):
+    """a runtime that writes burns down as gamma (605 did, 606 took it back) before our update: the kept Core flow holds an Owner flow with the burns. The first score after it has the right number in both, with the old value still in the table"""
+    from dtao_live.db.codec import EXTRA_IDX, encode
+    from dtao_live.events import MINING
+    w = scored
+    points, at = w.source.points, w.chain.head - 1
+
+    def flows():
+        return {r.view: (r.flow.parts["tao"], r.flow.value, r.core_flow.parts["owner"], r.core_flow.value) for r in points.results(w.chain.head) if r.sid == SID}
+    legs = dict.fromkeys(CORE_LEGS, 0.0)
+    for v in View:
+        points.keep_check(SID, v, "core_flow", START + 1, CheckValue(5.0, None, parts=legs | {"owner": 700.0, "total": 700.0, "days": 30.0}), "hourly")
+    w.step()
+    before = flows()
+    assert all(owner == tao for tao, _v, owner, _c in before.values())
+    hot = {"netuid": 1, "hotkey": TR.ck(5)}
+    rows = [encode(at, 900, {"name": "SubtensorModule.GammaMinted", "args": hot | {"coldkey": TR.ck(4), "tao": 700 * RAO, "alpha": 5, "value": 6, "gamma": 7}, "extrinsicIndex": 3}),
+            encode(at, EXTRA_IDX + 9, {"name": "SubtensorModule.GammaSpent", "args": hot | {"service": MINING, "amount": 7}, "extrinsicIndex": 3})]
+    assert w.source.store.names({r.name for r in rows})
+    w.source.store.copy_rows(rows[:1])
+    w.source.forget()
+    w.step()
+    assert {v: x[0] - before[v][0] for v, x in flows().items()} == dict.fromkeys(View, 700.0)       # without its pair it is a customer's
+    w.source.store.copy_rows(rows[1:])
+    w.source.forget()
+    w.step()
+    assert {v: (x[0], x[2]) for v, x in flows().items()} == {v: (x[0], x[2]) for v, x in before.items()}
+    assert {v: (x[1], x[3]) for v, x in flows().items()} == {v: pytest.approx((x[1], x[3])) for v, x in before.items()}
 
 
 def test_a_carried_list_keeps_the_numbers_of_its_proof(scored):

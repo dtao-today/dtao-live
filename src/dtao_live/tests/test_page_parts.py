@@ -342,7 +342,7 @@ def test_the_status_page_counts_the_uploads(w):
     w.step(deep=True)
     finish(w)
     p = status_page.collect(w.svc)["publishing"]
-    assert p["uploads_this_month"] == 6 and p["limit_a_month"] == w.settings.blob_puts_month and p["subnet_pages"]["every_minutes"] == 5
+    assert p["uploads_this_month"] == 6 and p["limit_a_month"] == w.settings.uploads_month and p["subnet_pages"]["every_minutes"] == 5
     assert p["subnet_pages"]["block"] == w.chain.head and p["subnet_pages"]["left_out"] == {"5": "SN5 page: a test"} and isinstance(p["subnet_pages"]["seconds"], float)
     assert "uploads_this_month" in status_page.render(status_page.collect(w.svc))
 

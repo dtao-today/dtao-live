@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from .locks import Locks
 
 log = logging.getLogger("dtao.reads")
-KEYS_PER_BATCH = 1000        # keys of one state_queryStorageAt (the library's own page size for maps)
+KEYS_PER_BATCH = 900         # keys of one state_queryStorageAt: a node since 604 refuses more than 1,000
 ZERO32 = bytes(32)
 REG_UNREAD = 0               # SubnetId.reg_block of a subnet whose registration block could not be read
 
@@ -329,7 +329,7 @@ class PinnedReader:
         if n == 0:
             return []
         return self.link.do(f"{pallet}.{item}",
-                            lambda s: [(plain(k), plain(v)) for k, v in s.query_map(pallet, item, block_hash=self.pin.hash, page_size=1000)],
+                            lambda s: [(plain(k), plain(v)) for k, v in s.query_map(pallet, item, block_hash=self.pin.hash, page_size=KEYS_PER_BATCH)],
                             lambda rows: None if len(rows) == n else f"{len(rows)} rows for {n} keys")
 
     def raw_api(self, method: str, args: bytes = b"") -> bytes:

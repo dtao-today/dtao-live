@@ -30,6 +30,7 @@ from typing import Any, NamedTuple
 
 from . import past
 from .db.codec import ARCHIVE_NAMES, LAYOUTS, encode
+from .events import GAMMA_SPENT
 from .events_check import OUR_FAULT_S, Later, sqd_events
 from .reads import ReadError
 
@@ -41,6 +42,7 @@ PIECE = 20_000
 S = "SubtensorModule."
 LIFE = frozenset(S + n for n in ("SubnetOwnerChanged", "SubnetOwnerHotkeySet", "NetworkAdded", "NetworkRemoved", "NeuronRegistered"))      # needed for the whole history
 LATELY = frozenset(LAYOUTS) - ARCHIVE_NAMES                                                 # every other name: only for the days the windows reach
+BURNS = frozenset({S + GAMMA_SPENT})                        # for the same days: shows which mints are only the burn of a registration (events.py). bootstrap.py does not compare it: files from before 0.2.18 lack it
 WAIT_MOST = 60.0
 BY_NODE = 500                        # blocks from the archive node (two requests each) before the portal is asked again
 THIN, THIN_LEAST, NEAR = 0.10, 1000, 5                 # a piece is thin under 10% of the middle one of its 5 neighbours on each side, when that has 1,000 events or more
@@ -172,7 +174,7 @@ class _File:
 
 
 def extra_names(p: Piece, lately: int) -> frozenset[str]:
-    return LATELY if p.hi >= lately else LIFE
+    return LATELY | BURNS if p.hi >= lately else LIFE
 
 
 def pull(root: Path, p: Piece, url: str, post: Post, lately: int, node: ByNode | None = None) -> tuple[dict[str, Any], dict[str, Any]]:

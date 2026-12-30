@@ -144,6 +144,8 @@ class PageParts:
         self.left_out: dict[int, str] = {}
         self.note: str | None = None                             # why the last run gave nothing
         self._run: tuple[subprocess.Popen[bytes], datetime, dict[int, dict[str, Any]], frozenset[int] | None] | None = None
+        self._ended: tuple[object, float] = None, 0.0            # (the process of a run, when it was first seen to have ended)
+        self.took: float | None = None                           # seconds of the last run that has ended, of any kind
         self._began = float("-inf")                              # of the last run of any kind; `started` is that of the last one for all subnets
         self._acts: dict[tuple[int, int], Act] = {}              # facts of the past: read once
         self._first_tao: dict[str, TaoTransfer] = {}             # of the accounts that uploaded the code of a contract
@@ -158,6 +160,16 @@ class PageParts:
     # ---- a run
     def running(self) -> bool:
         return self._run is not None and self._run[0].poll() is None
+
+    def look(self) -> None:
+        """asked every few seconds: when did the run end? ready() can be asked much later"""
+        if (run := self._run) is not None and self._ended[0] is not run[0] and run[0].poll() is not None:
+            self._ended = run[0], self.clock()
+
+    @property
+    def open(self) -> bool:
+        """a run has begun and ready() has not said its end yet"""
+        return self._run is not None
 
     def start(self, out: Outcome, at: datetime, docs: dict[int, dict[str, Any]], multisig: Iterable[str] = (), only: Collection[int] | None = None) -> bool:
         """only: the pages of these subnets, which takes a few seconds. False: one is still running, or something could not be read (note says what); the
@@ -186,14 +198,15 @@ class PageParts:
         """the parts of a run that has ended since the last time it was asked"""
         if self._run is None or self.block is None:
             return None
+        self.look()
         p, at, docs, only = self._run
-        took = self.clock() - self._began
+        took = (self._ended[1] if self._ended[0] is p else self.clock()) - self._began
         if p.poll() is None:
             if took > LIMIT_S:
                 self.stop()
                 self.note = f"block {self.block}: the page builder took longer than {LIMIT_S // 60} minutes"
             return None
-        self._run, self.seconds = None, round(took, 1) if only is None else self.seconds
+        self._run, self.took, self.seconds = None, took, round(took, 1) if only is None else self.seconds
         made = self.run_in / "out/parts.json"
         try:
             doc = json.loads(made.read_text(encoding="utf-8")) if p.returncode == 0 else None

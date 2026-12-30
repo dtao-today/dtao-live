@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import pytest
 
-from dtao_live.events import GAMMA_KEY, address, moves_of_block, tao_transfers_of_block
+from dtao_live import events
+from dtao_live.events import GAMMA_KEY, MINING, address, moves_of_block, tao_transfers_of_block
 from dtao_live.model import Kind, SubnetId
 
 A, B, H1, H2 = ("0x" + c * 64 for c in "1234")
@@ -97,6 +98,52 @@ def test_gamma_emission_leaves_its_source_and_reaches_its_target() -> None:
               ev("GammaEmissionMinted", {"netuid": 5, "target": 6, "coldkey": A, "hotkey": H1, "alphaSold": "1", "tao": "4"}, None))
     assert sorted((m[0], m[2], m[3], m[5]) for m in got) == sorted(
         [(5, GAMMA_KEY, Kind.GAMMA_IN, 3), (5, GAMMA_KEY, Kind.GAMMA_OUT, 4), (6, GAMMA_KEY, Kind.GAMMA_IN, 4)])
+
+
+def mint(tao: int, gamma: int, hk: str = H1, ck: str = A, x: int | None = 1) -> dict:
+    return ev("GammaMinted", {"netuid": 5, "coldkey": ck, "hotkey": hk, "tao": str(tao), "alpha": "30", "value": "2", "gamma": str(gamma)}, x)
+
+
+def spent(gamma: int, hk: str = H1, service: str = MINING, x: int | None = 1, net: int = 5) -> dict:
+    return ev("GammaSpent", {"netuid": net, "hotkey": address(hk), "service": service, "amount": gamma}, x)
+
+
+def minted(*events: dict) -> list[int]:
+    return [m[5] for m in run(*events) if m[2:4] == (GAMMA_KEY, Kind.GAMMA_IN)]
+
+
+def test_the_burn_of_a_registration_is_no_gamma_that_came_in() -> None:
+    """chain source of runtime 605, gamma.rs record_mining_gamma_burn"""
+    assert MINING == "5EYCAe5jLQhn6ofDSwLwSeAX3k5o9VbsWMrFWFPQ5zXrbXYK"
+    assert run(mint(500, 9), spent(9), ev("NeuronRegistered", [5, 7, H1])) == []
+    assert run(mint(500, 9, x=None), spent(9, x=None)) == []
+    assert run(mint(200, 4), spent(4), added(A, 300, 60, 5), ev("CollateralLocked", {"netuid": 5, "hotkey": H1, "locked": "60", "totalLocked": "60"})) == [
+        (5, 2, SA, Kind.BUY, 60, 300, None)]                                                      # the part that is staked as collateral stays a buy of the miner
+    assert minted(mint(500, 9), spent(9), mint(501, 9, x=2), spent(9, x=2)) == []
+
+
+@pytest.mark.parametrize("others", [(), (spent(9, service=B),), (spent(8),), (spent(9, hk=H2),), (spent(9, net=6),), (spent(9, x=2),), (spent(9, x=None),)])
+def test_a_mint_of_a_customer_always_counts(others: tuple) -> None:
+    """alone, or beside a spend at a real service, or beside the burn of another registration: also of the same hotkey in another transaction"""
+    assert minted(mint(500, 9), *others) == [500]
+
+
+@pytest.mark.parametrize("args", [{"netuid": 5, "hotkey": H1, "service": MINING, "gamma": 9}, {"netuid": 5, "miner": H1, "service": MINING, "amount": 9}, {"net": 5, "hotkey": H1, "service": MINING, "amount": 9},
+                                  {"netuid": 5, "hotkey": H1, "at": MINING, "amount": 9}, {"netuid": 5, "hotkey": H1, "service": MINING, "amount": {"x": 1}},
+                                  {"netuid": 5, "hotkey": H1, "service": MINING, "amount": None}, {"netuid": 5, "hotkey": H1, "service": MINING, "amount": "0x09"}, {"netuid": 5, "hotkey": H1, "service": {"Id": MINING}, "amount": 9}, [5, H1, MINING, 9], None])
+def test_a_spend_of_another_form_stops_nothing_and_is_logged_once(args: object, caplog: pytest.LogCaptureFixture) -> None:
+    events._new_form.cache_clear()
+    for n in range(3):
+        other = {**args, "netuid": 5 + n} if isinstance(args, dict) and "netuid" in args else [*args[:3], 9 + n] if isinstance(args, list) else args         # the same form with other values
+        assert minted(mint(500, 9), ev("GammaSpent", other)) == [500]
+    assert [r.getMessage().split(":")[0] for r in caplog.records] == ["GammaSpent has other fields than we know"]
+
+
+def test_one_burn_takes_one_mint() -> None:
+    """a customer mints for the hotkey he registers, in one batch"""
+    assert minted(mint(700, 12), mint(500, 9), spent(9)) == [700]
+    assert sorted(minted(mint(500, 9), mint(500, 9), spent(9))) == [500]
+    assert minted(mint(0, 9), mint(500, 9), spent(9)) == [0]                                       # the first is paid with stake: no TAO came in with it
 
 
 def test_old_life_and_pre_dtao_events_are_left_out() -> None:

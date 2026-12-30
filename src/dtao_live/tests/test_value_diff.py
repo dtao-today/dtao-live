@@ -461,3 +461,16 @@ def test_an_update_with_other_rules_in_the_middle_of_the_daily_run(tmp_path, db)
     assert rows(b)[1, "day"][1] == VD.RULES and b.svc.checks.differs is None          # a rule that changed is no alert
     assert {x[1] for x in rows(b).values()} <= {VD.RULES}
     assert {s for s, c in b.points.made_with().items() if not value_mark.ours(c)} == set()
+
+
+@pytest.mark.usefixtures("routers")
+def test_the_open_day_after_a_restart_has_the_stake_of_its_routers_too(w):
+    """the process that worked out the day before has read it, one started since has not"""
+    w.points.apply_detection([Member(SID, W, Cls.ROUTER, ACTIVE, None, "payout_router")], [], w.points.detect_cursor())
+    w.begin()
+    w.emissions(D + 40)
+    end = w.points.day_parts(SID, ACTIVE, D)[-1].parts[f"router_balance:{W}"]
+    new_process(w)
+    w.source.store.conn.execute("DELETE FROM hour_read")
+    w.hour(D + HOUR)
+    assert end is not None and w.points.day_parts(SID, D, D + HOUR)[0].parts[f"router_balance_start:{W}"] == end

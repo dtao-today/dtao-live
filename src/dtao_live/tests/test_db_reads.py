@@ -223,6 +223,32 @@ def read(node, pairs=(), **k):
     return reads.read_state(node.connect, "finalized", pairs, **k)
 
 
+def test_no_question_has_more_keys_than_a_node_takes():
+    """a node since 604 refuses more than 1,000; the library asks for the values of a map in pages of the size it is given"""
+    sizes = []
+
+    class Counts(Sub):
+        def state_queryStorageAt(self, keys, at):
+            sizes.append(len(keys))
+            return super().state_queryStorageAt(keys, at)
+
+        def query_map(self, pallet, item, block_hash, page_size):
+            sizes.append(page_size)
+            return []
+    node = Node()
+    node.buys = [(1, 1, 5)]
+    link = reads.Link(lambda: Counts(node))
+    r = reads.PinnedReader(link, reads.pin(link, HEAD))
+    keys = [f"0x{i:064x}" for i in range(2_000)]
+    assert r.storage(keys).keys() == set(keys)
+    batches = [n for n in sizes if n > 1]
+    assert max(batches) == 900 and sum(batches) == 2_000 + len(batches)
+    sizes.clear()
+    with pytest.raises(reads.ReadError):
+        r.map("Lending", "BuyLongPositions")
+    assert sizes and max(sizes) == 900
+
+
 def test_known_storage_keys():
     assert reads.prefix("System", "Number") == "0x26aa394eea5630e07c48ae0c9558cef702a5c1b19ab7a04f536c519aca4983ac"
     assert reads.prefix("System", "Events") == "0x26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7"

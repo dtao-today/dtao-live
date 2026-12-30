@@ -999,6 +999,10 @@ class Points:
     def open_holds(self) -> dict[str, str]:
         return dict(self.conn.execute("SELECT kind, reason FROM hold WHERE released_at IS NULL").fetchall())
 
+    def held_within(self, seconds: float) -> bool:
+        """was there a hold of any kind in this time, also one that is over"""
+        return self.conn.execute("SELECT 1 FROM hold WHERE released_at IS NULL OR extract(epoch FROM now() - released_at) < %s LIMIT 1", (seconds,)).fetchone() is not None
+
     def old_holds(self, hours: int) -> list[str]:
         """the kinds of the holds that are open for longer"""
         return [r[0] for r in self.conn.execute("SELECT kind FROM hold WHERE released_at IS NULL AND extract(epoch FROM now() - opened_at) > %s", (hours * 3600,)).fetchall()]
@@ -1028,6 +1032,19 @@ class Points:
             self._last[mode][path] = sha256, time.monotonic(), block
         if mode in self._puts:
             self._puts[mode] = self._puts[mode][0], self._puts[mode][1] + 1
+
+    def knows_only(self, mode: str, *paths: str) -> None:
+        """a connection that sends these files alone: their last upload is all it needs. The whole log has 3 million rows, and reading it takes seconds"""
+        self._last[mode] = {}
+        for path in paths:
+            r = self.conn.execute("SELECT sha256, extract(epoch FROM now() - ts), block FROM publish_log WHERE path = %s AND mode = %s ORDER BY id DESC LIMIT 1", (path, mode)).fetchone()
+            if r is not None:
+                self._last[mode][path] = r[0], time.monotonic() - float(r[1]), r[2]
+
+    def was_published(self, path: str, sha256: str, block: int, mode: str) -> None:
+        """another thread sent this file, with a log of its own: what is kept here says so too"""
+        if mode in self._last:
+            self._last[mode][path] = sha256, time.monotonic(), block
 
     def puts_this_month(self, mode: str) -> int:
         """counted anew every few minutes, in between with our own: the price thread has a log of its own"""

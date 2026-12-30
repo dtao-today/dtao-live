@@ -50,6 +50,7 @@ from .cut_trim import HOURS
 from .db import load_archive, migrate
 from .db.codec import ARCHIVE_NAMES, LAYOUTS, from_chain
 from .db.points import Points
+from .events import MINING, address as as_address
 from .follower import Follower, ThreadFetch, fetch_block, fetch_records, plain
 from .model import Cls, DayPart, PoolPoint, SubnetId
 from .nodes import Nodes, Stop
@@ -251,7 +252,7 @@ def patient(b: Boot, node_after: float) -> sqd.Patient:
 
 def by_node(b: Boot) -> sqd.ByNode:
     """one block from the archive node, its events under the names SQD gives them; a line every 30 seconds"""
-    seen, last = 0, b.told.clock()
+    seen, last, names = 0, b.told.clock(), LAYOUTS.keys() | sqd.BURNS
 
     def read(n: int) -> list[dict[str, Any]]:
         nonlocal seen, last
@@ -260,7 +261,7 @@ def by_node(b: Boot) -> sqd.ByNode:
         if (now := b.told.clock()) - last >= 30:
             last = now
             b.told.say(f"  from the archive node: block {n:,}, {seen:,} blocks so far, {nodes_._pace.count:,} requests")
-        return [{k: e[k] for k in ("name", "args", "extrinsicIndex")} for i, r in enumerate(records) if (e := from_chain(i, plain(r)))["name"] in LAYOUTS]
+        return [{k: e[k] for k in ("name", "args", "extrinsicIndex")} for i, r in enumerate(records) if (e := from_chain(i, plain(r)))["name"] in names]
     return read
 
 
@@ -701,15 +702,27 @@ def same_events(ours: Iterable[Any], theirs: Iterable[Any], names: Collection[st
     return [events_check.said(r) for r in ours if r.name in names] == [events_check.said(r) for r in theirs if r.name in names]
 
 
+def burns(rows: Iterable[Any]) -> Counter[str]:
+    """the spends at the chain's mining account: only these say that a mint is the burn of a registration (events.py)"""
+    def service(r: Any) -> Any:
+        args = (r.extra or {}).get("raw")
+        return args.get("service") if isinstance(args, Mapping) else None
+    return Counter(events_check.said(r) for r in rows if r.name in sqd.BURNS and isinstance(x := service(r), str) and as_address(x) == MINING)
+
+
 def compare_blocks(b: Boot, stored: Callable[[int], list[Any]], blocks: Iterable[int], lately: int) -> list[int]:
-    """blocks whose stored events are not those the archive node has, decoded by our own code"""
-    bad = []
+    """blocks whose stored events are not those the archive node has, decoded by our own code. sqd.BURNS stop nothing: files from before 0.2.18 lack them"""
+    bad, lack = [], list[int]()
     for n in blocks:
         got = b.ask(n, f"block {n}", lambda _link, n=n: fetch_block(b.nodes.order(n)[0], n))
         names = ARCHIVE_NAMES | (sqd.LATELY if n >= lately else frozenset())
         ours = sorted(stored(n), key=lambda r: r.idx)
         if not all(same_events(ours, sorted(got.rows, key=lambda r: r.idx), part) for part in (ARCHIVE_NAMES, names - ARCHIVE_NAMES)):
             bad.append(n)
+        if n >= lately and burns(got.rows) - burns(ours):
+            lack.append(n)
+    if lack:
+        print(f"  the burn of a registration (GammaSpent) is not stored in {len(lack)} of these blocks: {lack[:5]}. Such burns then count in Owner flow and Core flow. To read the past again: remove, then start")
     return bad
 
 
