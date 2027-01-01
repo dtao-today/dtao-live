@@ -41,6 +41,14 @@ class Events:
 
     traded = rekeyed = ()
 
+    def rewards(self, _nu, a, b):
+        return [(at, x) for at, x in self.paid if a <= at < b]
+
+    def registered(self, _nu, a, b):
+        return [x for x in self.came if a < x[0] <= b]
+
+    paid = came = ()
+
     def locked_once(self, _nu):
         return frozenset({OLD, PAID})
 
@@ -238,7 +246,7 @@ def test_a_wallet_linked_later_has_the_share_of_each_piece_of_the_day():
         shares = [0] * (miner + 1) + [10 - share]
         shares[miner] = share
         d.v.by.setdefault(x, {}).update({"INC|8": vector(*shares), "MC|8": num(1), "MS|8": vector(), f"INC|{4096 + 8}": None})
-    d.mined = lambda _emitted: {f"mined:{MINER}": 5.0}
+    d.mined = lambda *_: {f"mined:{MINER}": 5.0}
     old = {"mined": 10.0, "mined_unknown": 10.0, "pieces": 4}
     got = CD._more_miners(d, old, frozenset({MINER}))
     assert [got[f"inc:{MINER}{at}"] for at in ("", "@1", "@2", "@3")] == pytest.approx([0.1, 0.2, 0.3, 0.4])
@@ -246,6 +254,60 @@ def test_a_wallet_linked_later_has_the_share_of_each_piece_of_the_day():
     got = CD._more_miners(d, old, frozenset({MINER}))
     assert [got[f"inc:{MINER}{at}"] for at in ("", "@1", "@2", "@3")] == pytest.approx([0.1, 0.2, 0.1, 0.4]), "not read: the share of the day's start"
     assert CD.piece_starts(A, B, 2) == [A, A], "two pieces: where the second one begins is not known"
+
+
+def paid_day(paid, came=()):
+    """two pieces; at the day's start all of the incentive is a stranger's"""
+    d = two_mechanisms((0, 0, 1), (), split=(), n=1)
+    d.w.events.paid, d.w.events.came = paid, came
+    return d
+
+
+def test_a_miner_that_wins_during_the_day_has_what_the_chain_paid_it():
+    """SN75, 10 Aug 2026: the router's hotkey held its UID all day and got 99% from the afternoon on; at the day's start it had nothing"""
+    d = paid_day([(A + 100, [0, 0, 100]), (A + 460, [0, 50, 50]), (A + 1900, [30, 60, 10]), (A + 2260, [0, 100, 0]), (B, [0, 100, 0])])
+    p = d.mined(400.0)
+    assert (p["mined"], p[f"mined:{MINER}"], p["mined_unknown"]) == (400, 210, 160), "the owner's own 30 are in no name; a payout in block B is of the next day"
+    p = d.core()
+    assert [p.get(k) for k in (f"inc:{MINER}", f"inc:{MINER}@1", "inc_owner_hotkey", "inc_owner_hotkey@1")] == pytest.approx([0.25, 0.8, 0, 0.15])
+    d = paid_day([(A + 100, [0, 50, 50])])
+    p = d.core()
+    assert p[f"inc:{MINER}"] == 0.5 and f"inc:{MINER}@1" not in p, "no epoch in the second piece: the incentive at its start"
+    d = paid_day([])
+    assert d.mined(400.0)["mined_unknown"] == 400 and f"inc:{MINER}" not in d.core(), "without events as before: the incentive at the points"
+
+
+def test_a_uid_that_changes_hands_during_the_day_pays_its_holder_of_each_epoch():
+    came = [(A + 460, 2, "h2b"), (A + 2000, 1, "stranger")]                                             # the linked miner takes UID 2 in the block of an epoch, and loses UID 1
+    d = paid_day([(A + 100, [0, 10, 90]), (A + 460, [0, 10, 90]), (A + 1900, [0, 10, 90]), (A + 2260, [0, 10, 90])], came)
+    d.v.owned = lambda x, ck: {MINER: ["h2", *(["h2b"] if x == B else [])], OWNER: ["h1"]}[ck]
+    p = d.mined(400.0)
+    assert (p[f"mined:{MINER}"], p["mined_unknown"]) == (10 + 10 + 100 + 90, 190), "an epoch runs before the calls of its block"
+    assert d.core()[f"inc:{MINER}@1"] == pytest.approx(0.95)
+
+
+def test_a_wallet_linked_later_has_what_the_chain_paid_it_too():
+    paid = [(A + 100, [0, 0, 100]), (A + 1900, [0, 80, 20])]
+    old = {"mined": 200.0, "mined_unknown": 200.0, "pieces": 2, "mined_linked": 2}
+    got = CD._more_miners(paid_day(paid), old, frozenset({MINER}))
+    assert (got[f"mined:{MINER}"], got["mined_unknown"]) == (80, 120) and got[f"inc:{MINER}"] == got[f"inc:{MINER}@1"] == pytest.approx(0.4), "where the second of two pieces begins is not known: the day's share"
+    d = paid_day([*paid, (A + 3700, [0, 0, 100]), (A + 5500, [0, 100, 0])])
+    for x in CR.mids(A, B):
+        d.v.by.setdefault(x, {}).update(pool(x))
+    got = CD._more_miners(d, old | {"mined": 400.0, "mined_unknown": 400.0, "pieces": 4}, frozenset({MINER}))
+    assert [got.get(f"inc:{MINER}{at}") for at in ("", "@1", "@2", "@3")] == [None, pytest.approx(0.8), None, 1]
+    assert CD._more_miners(paid_day(paid[1:]), old, frozenset({MINER})) == {"mined_unknown": 200}, "events of a part of the day only: the incentive at the points"
+
+
+def test_a_day_is_worked_out_in_one_way_and_never_hands_out_more_than_was_mined():
+    """a day of 0.2.18: OWNER had all of it by the incentive at the day's start. The events give the wallet that is linked later 100 of the 200: together 300"""
+    paid = [(A + 100, [0, 0, 100]), (A + 1900, [0, 100, 0])]
+    old = {"mined": 200.0, "mined_unknown": 0.0, "mined:stranger": 200.0, "pieces": 2, "mined_linked": 1}
+    got = CD._more_miners(paid_day(paid), old, frozenset({MINER}))
+    assert got == {"mined_unknown": 0}, "the old way for an old day: at its start the new wallet had nothing"
+    got = CD._more_miners(paid_day(paid), old | {"mined_linked": 2, "mined:stranger": 150.0}, frozenset({MINER}))              # an older release added the stranger in between
+    assert got[f"mined:{MINER}"] == 50 and got["mined_unknown"] == 0
+    assert (paid_day(paid).mined(200.0)["mined_linked"], paid_day([]).mined(200.0)["mined_linked"]) == (2, 1)
 
 
 def test_a_third_mechanism_or_an_unread_second_one_is_no_value():

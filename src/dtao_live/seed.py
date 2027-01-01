@@ -28,6 +28,7 @@ from .db.store import EventStore
 from .model import Cls, DayPart, LockPoint, Member, PoolPoint, Result, SubnetId, WalletPoint
 from .pgsource import PgSource
 from .reads import State, Subnet
+from .regrade import doc_now
 from .score import score
 
 
@@ -124,7 +125,7 @@ def differences(source: PgSource, block: int, want: Mapping[str, Any], keep: lis
         if keep is not None:
             keep += got.values()
         for view, r in got.items():
-            w = want[str(sid.netuid)][view.value]
+            w = doc_now(want[str(sid.netuid)][view.value])                # the folder can be of a release with other limits
             pairs = [(k, w[k]["value"], getattr(r, k).value) for k in VALUES] + ([] if open_ else [("grade", w["grade"], r.grade)])
             for name, x, y in pairs:
                 n += 1

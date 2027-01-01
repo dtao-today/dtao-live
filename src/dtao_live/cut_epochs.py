@@ -23,7 +23,7 @@ from .cut_days import Day, Who, World, outdated
 from .cut_gone import MARK
 from .cut_hourly import Kept, HourlyChecks, _ends_of, _lock_doc, _marked
 from .cut_live import DbEvents, S, both_checks, covers_of, settled_for
-from .cut_reads import DAY, LOCKS, STAKE, NotRead, Values, day_point, mids
+from .cut_reads import DAY, LOCKS, STAKE, NotRead, Values, day_point, mids, rows_from
 from .model import Bundle, DayPart, SubnetId
 from .reads import ReadError
 from .redact import clean
@@ -108,7 +108,8 @@ class EpochChecks(HourlyChecks):
         who, starts = self._who(s, block), self._starts(s, block)
         assert self._events is not None
         known = World(self._held(), self._events, {s.netuid: who}, {}, before=self._before([s], block))
-        rows = [p for p in self.points.day_parts(s, min(starts) - DAY, a) if p.to_block > min(starts)]
+        lo = rows_from(min(starts))
+        rows = [p for p in self.points.day_parts(s, lo - DAY, a) if p.to_block > lo]
         if any(outdated(p, known.who_at(s.netuid, p.from_block, p.to_block)) for p in rows) or since < a and not any(p.to_block == a for p in rows):                   # a new link, or the day before is not done yet
             return None
         return who, starts, rows

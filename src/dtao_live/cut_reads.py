@@ -32,6 +32,8 @@ KINDS: dict[str, tuple[str, tuple[int, ...], tuple[str, ...]]] = {
     "LOCK": ("Lock", (0, 1, 2), (A, N, A)), "DL": ("DecayingLock", (0, 1), (A, N)), "TAO": ("SubnetTAO", (0,), (N,)), "AIN": ("SubnetAlphaIn", (0,), (N,)),
     "PA": ("SubnetProtocolAlpha", (0,), (N,)), "PF": ("SubnetProtocolFlow", (0,), (N,)), "TIE": ("SubnetTaoInEmission", (0,), (N,)), "EXT": ("SubnetExcessTao", (0,), (N,))}
 LOCKS, STAKE = "LOCKS", "SI"                    # not storage keys: every lock of the block; stake rows of one coldkey ("SI|<coldkey>")
+FIRST_LOCK = 8_283_940                           # the block before the first lock of the chain
+OLD_SHARES_TO = 9_217_507                       # from this block on (5 Oct 2026) the chain's older maps of stake shares are empty; before it a part of the shares was in them alone
 AT_ONCE = 48                                    # blocks read together; each finished block is stored by itself
 Plan = Mapping[int, Collection[str]]
 
@@ -51,6 +53,22 @@ def key(label: str) -> str:
     item, order, hashers = KINDS[kind]
     raws = [int(f[i]).to_bytes(2, "little") if f[i].isdigit() else bytes.fromhex(ss58_decode(f[i])) for i in order]
     return prefix(SM, item) + b"".join(_hash(h, r) for h, r in zip(hashers, raws, strict=True)).hex()
+
+
+def old_share_key(label: str) -> str:
+    """where the chain had a stake share (TS, SH) before it moved them one by one to the maps of KINDS"""
+    kind, n, *who = label.split("|")
+    return prefix(SM, "TotalHotkeyShares" if kind == "TS" else "Alpha") + b"".join(_hash(A, bytes.fromhex(ss58_decode(x))) for x in who).hex() + int(n).to_bytes(2, "little").hex()
+
+
+def old_share(raw: bytes | None) -> bytes | None:
+    """a share of the older maps (fixed point, 64 bits behind the point) in the form of the newer ones, {mantissa u128, exponent i64}"""
+    return (int.from_bytes(raw[:16], "little") >> 64).to_bytes(16, "little") + bytes(8) if raw and any(raw) else None
+
+
+def rows_from(start: int) -> int:
+    """days that end behind this block are needed for a window that begins at `start`: Owner cut lock looks further back (rules 8.1)"""
+    return start - RULES.DAYS_TO_LOCK * DAY
 
 
 def day_point(block: int) -> int:
@@ -168,6 +186,9 @@ def read_plan(link: Link, plan: Plan, values: Values, hash_of: Callable[[int], s
         keys = {lb: key(lb) for lb in labels if lb != LOCKS}
         got = twice(r, list(dict.fromkeys(keys.values()))) if keys else {}
         out: dict[str, bytes | None] = {lb: got[k] for lb, k in keys.items()}
+        if block < OLD_SHARES_TO and (old := {lb: old_share_key(lb) for lb, v in out.items() if v is None and lb[:3] in ("TS|", "SH|")}):
+            had = twice(r, list(dict.fromkeys(old.values())))
+            out |= {lb: old_share(had[k]) for lb, k in old.items()}
         if LOCKS in labels:
             out[LOCKS] = json.dumps(read_lock_map(r)).encode()
         return block, out
@@ -187,6 +208,8 @@ def read_lock_map(r: PinnedReader) -> dict[str, dict]:
     """every lock of a block from the raw maps, also of an old runtime: {"locks": {"netuid|coldkey": [permanent, releasing, [hotkeys]]}, "modes": {..: is
     the wallet's lock permanent}}, locks behind a buy-long included. Lock = {mass u64, conviction 16 bytes, last_update u64}; DecayingLock absent = releasing, false = permanent."""
     locks, modes = r.keys(SM, "Lock"), r.keys(SM, "DecayingLock")
+    if not locks and r.pin.block <= FIRST_LOCK:
+        return {"locks": {}, "modes": {}, "pledged": {}}
     if not locks or not modes:
         raise ReadError(f"lock maps empty at {r.pin.block} (Lock {len(locks)}, DecayingLock {len(modes)})")
     rate = prefix(SM, "UnlockRate")

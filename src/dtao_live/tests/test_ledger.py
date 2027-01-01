@@ -127,7 +127,7 @@ def test_case_02_a_lock_sold_otc_counts_only_as_it_releases(permanent):
         return
     w.sell(91 * DAY, "B", 60_000)
     x = w.walk(91)
-    assert held(x, "B") + 60_000 == pytest.approx(100_000, rel=0.001) and tao(x) == pytest.approx(566, abs=0.1) and flow(x) == (-10.4, 1)
+    assert held(x, "B") + 60_000 == pytest.approx(100_000, rel=0.001) and tao(x) == pytest.approx(566, abs=0.1) and flow(x) == (-10.4, 4)
 
 
 def test_case_03_a_private_sale_is_no_sale_and_the_buyers_pool_sale_counts():
@@ -146,7 +146,7 @@ def test_case_04_five_wallets():
         w.send(10 + i, a, b, 100_000)
     w.sell(50, "W5", 100_000)
     x = w.walk()
-    assert tao(x) == pytest.approx(909.1, abs=0.1) and flow(x) == (-16.0, 0) and flow(x, 180) == (-3.0, 4)
+    assert tao(x) == pytest.approx(909.1, abs=0.1) and flow(x) == (-16.0, 3) and flow(x, 180) == (-3.0, 8)
     assert x.accounts["W5"].step == 5
 
 
@@ -166,7 +166,7 @@ def test_case_06_an_exchange_deposit_is_sold_for_good():
     w.send(20, "exchange", OWNER, 50_000)
     x = w.walk()
     assert [s.line for s in x.sales] == [L.Line.EXCHANGE] and x.sales[0].exchange == "exchange"
-    assert tao(x) == pytest.approx(476.2, abs=0.1) and flow(x) == (-8.9, 2)
+    assert tao(x) == pytest.approx(476.2, abs=0.1) and flow(x) == (-8.9, 5)
     w.send(30, OWNER, "A", 500_000)                                       # in and out every month: counted once
     for i in range(3):
         w.send(40 + 10 * i, "A", "exchange", 500_000)
@@ -278,7 +278,7 @@ def test_case_15_miners_paid_by_hand_that_mined_nothing_are_followed():
         w.send(10 + i, OWNER, f"m{i}", 5_000)
         w.sell(100 + i, f"m{i}", 5_000, 909.09 / 20)
     x = w.walk()
-    assert tao(x, L.Line.OTHERS) == pytest.approx(909.09, abs=0.01) and flow(x) == (-16.0, 0) and not pays(x)
+    assert tao(x, L.Line.OTHERS) == pytest.approx(909.09, abs=0.01) and flow(x) == (-16.0, 3) and not pays(x)
 
 
 @pytest.mark.parametrize("tracing", [True, False])
@@ -331,7 +331,7 @@ def test_case_17_a_lock_paid_to_a_miner_ends_with_the_pay_and_one_sent_to_a_uid_
     w.send(1, OWNER, "M", 500_000, locked=500_000)
     w.sell(1 + 30 * DAY, "M", 103_000)
     x = w.walk(31)
-    assert tao(x) == pytest.approx(934, abs=1) and flow(x) == (-16.4, 0) and x.sales[0].line is L.Line.OTHERS
+    assert tao(x) == pytest.approx(934, abs=1) and flow(x) == (-16.4, 3) and x.sales[0].line is L.Line.OTHERS
     w.miner("M")
     x = w.walk(31)
     assert not x.sales and not x.locks and pays(x) == [(OWNER, "M", 500_000, "miner")]

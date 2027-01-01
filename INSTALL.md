@@ -1,6 +1,6 @@
 # Installing dtao-live
 
-**Not proven yet:** the scoring code is that of release 0.2.18 of the backend of https://dtao.today. The short test ran through twice, on
+**Not proven yet:** the scoring code is that of release 0.2.19 of the backend of https://dtao.today. The short test ran through twice, on
 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15, both times without containers. The steps for the whole past ran one by one, partly with helper scripts
 ([below](#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet, and some times below are
 estimates. Reports are welcome, with the last lines of the log:
@@ -17,8 +17,8 @@ the outside.
   month).
 - **Chain, present:** a second node, because the free archive node refuses too many requests for this (tried on 28 December 2026: no values). The
   settings name the free public node for the present; no account is needed. Better a node of your own. Following the chain takes about 2 requests a second.
-- **Chain, past:** an **archive node**, about 250,000 requests. The public one slows down after a while (measured: 0.4 to 1.6 a
-  second for old blocks), so it takes 2 to 7 days. With an archive node of your own or a paid one: 5 to 14 hours.
+- **Chain, past:** an **archive node**, about 270,000 requests. The public one slows down after a while (measured: 0.4 to 1.6 a
+  second for old blocks), so it takes 2 to 8 days. With an archive node of your own or a paid one: 5 to 15 hours.
 - **Chain, meanwhile:** the chain goes on while the past is fetched. The last step takes these blocks from SQD too, up to about 4
   hours ago. The service reads the rest from the node, with 2 requests a block: about 3,000.
 - **Events, past:** the free SQD portal, 2.7 GB in 2 to 7 hours. It is busy at times. Then the program waits, shows it, and after
@@ -62,7 +62,7 @@ service that follows the chain, the page. It works on the subnets that were regi
 | It proves | It does not prove |
 |---|---|
 | that everything runs on your machine, one step after the other, and goes on after a stop or a crash | time, memory and disk of the whole past |
-| that your nodes and SQD answer what the program asks | that the archive node bears 250,000 requests |
+| that your nodes and SQD answer what the program asks | that the archive node bears 270,000 requests |
 | the values and linked wallets of the newest subnets: `docker/dtao.sh report` compares them with dtao.today at the same block | the values of older subnets, and windows of a whole 30 or 180 days |
 
 ## Start, in containers
@@ -87,7 +87,7 @@ The steps, as you see them:
 | prices, pools | one price a day, two pool reads a day | 3,000 |
 | miners | who earned miner rewards on each of 180 days, and whose they were | 12,000 |
 | wallets | the first search for linked wallets, from an empty list | 86,000 |
-| days | what every owner earned, locked and sold on each of 180 days | 125,000 |
+| days | what every owner earned, locked and sold on each of 210 days: the window of 180 days, and 30 days before it for Owner cut lock | 146,000 |
 | locks | what was locked of the alpha in each transfer, since the first lock of the chain | 20,000 |
 | first, check | the last day; then: no gap, random blocks equal to the node, no hole | 1,100 |
 | later | the events since the last day | SQD |
@@ -116,6 +116,9 @@ is no proof that `start` does it in one go:
 - Twice we stopped "days" and corrected the program: the installation had no values for days before block 9,319,004, and too little for days
   before block 8,765,683 (CHANGES.md). The run in the table is the one after that.
 - After that run, one value of 424 days on 7 subnets was worked out again with the code of this version (CHANGES.md, "The owner's hotkey").
+- **The rules 8.1 need 30 days more than this run had** (release 0.2.19). So the step "days" begins 210 days back, and the step "events" has every kind of event for 230 days
+  instead of 200. The numbers above and the sizes on this page are those of the shorter run. Days before 29 June 2026 haven't been made with this program yet. For some
+  of their values it has steps of its own, because the chain had no event for them or kept them elsewhere (CHANGES.md).
 - Then the service ran on this past for some hours. On 28 December we compared it with a copy of the site's own history at the same block
   (9,818,309), both with rules 7.2: 145 subnets in 4 views each, 580 views. **All 580 have the same score, also in every check.** In 120 of them
   that is no score on both sides, because the subnet is new. Rug risk, Owner flow and Owner alpha lock showed the same figures everywhere. Owner
@@ -137,8 +140,15 @@ file has some. Differences you can expect:
 - Owner cut lock and Core flow by up to an hour of rewards, when `rewards_per_epoch` in `config/config.toml` is off or not there: then both are
   worked out once an hour, on the site after every epoch (Core flow of SN140 differed by about 2.7 TAO in an early test). Since 0.2.16 it is
   on in a new installation,
-- Core flow of windows that reach back before 14 December 2026: the site read those old days at one to three points, this program
-  reads every day at four. It matters where a subnet changed its payouts within such a day (SN136 in an earlier test of 20 days:
+- Owner cut lock and Core flow of windows that reach back before 1 January 2027: what miners earned on a day is taken from the chain's payout
+  events since release 0.2.19. The site keeps its older days as they were made, from the incentive at one to four points of the day; a new
+  installation takes the events for every day that has them. For the days before the first of them it takes the miners' part of the new alpha,
+- Owner cut lock and the Owner cut of SN51, SN100, SN34 and SN23, for days from 30 June to 5 October 2026: a part of the stake shares was
+  then still in an older map of the chain. A new installation reads that map, the site's stored days were made without it. So the validator take is lower here.
+  For the day from block 8,528,609, in alpha, the site and then a new installation: SN51 128.4 and 15.5, SN100 109.4 and 28.8, SN34 21.8 and 14.5, SN23 61.9 and 55.4; the owner's
+  slot of that day is 1,296. From block 9,217,507 on the older map is empty,
+- Core flow of windows that reach back before 14 December 2026: the site read those old days at one to three points, a new
+  installation takes the payouts. It matters where a subnet changed its payouts within such a day (SN136 in an earlier test of 20 days:
   12 TAO here, 6 there),
 - one controlled wallet of SN94 "only here" (5Ekb6dxT...): the earlier key of a wallet that both have (5CUo48Vu...). It was swapped
   in May 2026, before the 180 days begin, and holds nothing, so no value differs.
@@ -170,7 +180,8 @@ again from the chain, should you ever doubt them.
 
 **Update to a new version:** `git pull`, then `docker/dtao.sh start`, at any time of day: a daily run that was cut off goes on where it was.
 Your data stays; new tables are made at the start. If a
-version says that links must be worked out anew: `remove`, then `start`.
+version says that links must be worked out anew: `remove`, then `start`. **From a version before 0.2.19 update before 27 February 2027:** Owner cut lock
+needs days that the older versions delete. Later the file with these days no longer reaches far enough: then `remove` and `start`.
 
 ## Without containers
 
@@ -219,10 +230,11 @@ shows before that what it needs. When `once` ends with code 1, an answer didn't 
 - `config/` can be read by you and your group only, and so can the files you put into `config/secrets/`.
 - `config/config.toml` is made from `.env` once. Delete it after a change in `.env`.
 - Everything else, with its range and reason: `src/dtao_live/settings.py`.
-- **Other limits of the grades:** `cp src/dtao_live/deploy/limits.example.toml config/limits.toml` and write the ones you want into it.
+- **Other limits of the grades:** `cp src/dtao_live/deploy/limits.example.toml config/limits.toml` and write the ones you want into it, as pairs of grade and limit.
+  A file from before 0.2.19 has five numbers in a line: that form isn't used any more. Copy the example again.
   `docker/dtao.sh check` prints the limits it would use and names a mistake; then `docker/dtao.sh restart`. Stored scores are graded again from
   their values. With a mistake in the file the last good limits stay, and the log names the line. Your scores then differ from those of
-  dtao.today: `live.json` says so with a mark behind the version of the rules (`7.5-3fa2`), and `docker/dtao.sh report` lists the grades that differ. `recompute` without a config file uses the limits of the release.
+  dtao.today: `live.json` says so with a mark behind the version of the rules (`8.1-3fa2`), and `docker/dtao.sh report` lists the grades that differ. `recompute` without a config file uses the limits of the release.
 - Off by default: the TAO price in dollars (from TaoMarketCap), and what needs an account of your own: messages by Telegram, a
   check-in address, uploading the files to a Vercel Blob store. `uploads_month` is our own limit for that: 2,000,000 uploads a month, at most
   about 10 dollars, downloads come on top. Write a lower one into `config/config.toml`, above the first `[[endpoints]]`, if you want to pay less.

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections.abc import Sequence
 from dataclasses import replace
 
 import pytest
@@ -12,7 +13,7 @@ from dtao_live.contracts import PAYOUT
 from dtao_live.events import address
 from dtao_live.ledger import Account, Hop, Ledger, Term
 from dtao_live.model import RAO, Act, Bundle, CheckValue, Cls, DayPart, Kind, LockLife, LockPoint, Member, Move, PoolPoint, Result, SubnetId, View, WalletPoint
-from dtao_live.score import RULES, final_grade, sets_of
+from dtao_live.score import RULES, sets_of
 
 SID = SubnetId(7, 100)
 B0, B1, B2 = 9_000_000, 9_007_200, 9_014_400
@@ -49,7 +50,30 @@ def paying(b: Bundle, *on: Hop, off: tuple[Hop, ...] = (), tao: float = 0.0) -> 
 
 
 def cut(b: Bundle, view: View = View.L30) -> CheckValue:
+    if b.lock_life is not None and not b.lock_life.every:
+        b.lock_life = replace(b.lock_life, every=acts_of(b.day_parts))
     return C.owner_cut_lock(b, view)
+
+
+def acts_of(days: Sequence[DayPart]) -> tuple[Act, ...]:
+    """the locks of the days as the chain's acts: what was there at the start, then the events. The service has them from the events themselves (lock_moves.py)"""
+    if not days:
+        return ()
+    first, last, out = min(days, key=lambda d: d.from_block), max(days, key=lambda d: d.from_block), list[Act]()
+    modes = {k.split(":")[1]: v for d, name in ((last, "lock_mode:"), (first, "lock_start_mode:")) for k, v in d.parts.items() if k.startswith(name) and v is not None}
+    locks = [k.split(":")[4] for d in days for k in d.parts if k.startswith("lock_ev:") and k.split(":")[3] == "add"]
+    out += [Act(first.from_block, 0, "mode", ck, float(v)) for ck, v in (dict.fromkeys(locks, 1.0) | modes).items()]
+    for k, v in first.parts.items():
+        kind, _, ck = k.partition(":")
+        if kind in ("lock_start_perm", "lock_start_rel") and v:
+            out += [Act(first.from_block, 0, "mode", ck, float(kind == "lock_start_perm")), Act(first.from_block, 1, "add", ck, v)]
+    known = {e.who for e in out}
+    for e in sorted((C.LockEvent.parse(k, v) for d in days for k, v in d.parts.items() if k.startswith("lock_ev:")), key=lambda e: (e.block, e.idx)):
+        if e.kind == "move" and e.coldkey not in known and e.amount:                                    # it had it before
+            out += [Act(first.from_block, 0, "mode", e.coldkey, 1.0), Act(first.from_block, 1, "add", e.coldkey, e.amount)]
+        if e.amount is not None or e.kind == "swap":
+            out.append(Act(e.block, e.idx, "mode" if e.kind == "carry" else e.kind, e.coldkey, e.amount or 0.0, e.to))
+    return tuple(sorted(out, key=lambda a: (a.block, a.idx)))
 
 
 def locked(ck: str, alpha: float, start: float = 0.0, end: float | None = None) -> dict:
@@ -65,7 +89,7 @@ OWNER_SLOT = 2 * DAY * 0.18                    # alpha over the two days
 def test_new_locks_over_the_net_cut() -> None:
     r = cut(bundle(day(B0, B1, locks=locked(KEY, 648)), day(B1, B2, locks=locked(KEY, 0, 648))))
     assert r.value == pytest.approx(100 * 648 / OWNER_SLOT)
-    assert r.grade == 2 and r.rows == [{"coldkey": KEY, "group": "owner_key", "new_locks": 648.0}]
+    assert r.grade == 5 and r.rows == [{"coldkey": KEY, "group": "owner_key", "new_locks": 648.0}]
     assert r.parts["net_kept"] == pytest.approx(OWNER_SLOT)
 
 
@@ -87,7 +111,8 @@ def test_only_the_lock_of_the_window_start_counts_as_released() -> None:
     r = cut(bundle(day(B0, B2, locks=ev | {f"lock_start_rel:{KEY}": 1000 * RAO, f"lock:{KEY}": end * RAO})))
     lost = 1000 - releasing(1000, 2 * DAY)
     assert r.parts["lock_release"] == pytest.approx(lost) and r.parts["new_locks"] == pytest.approx(releasing(500, DAY))
-    assert r.value == pytest.approx(100 * releasing(500, DAY) / (OWNER_SLOT + lost))
+    x = 500 - releasing(500, DAY)
+    assert r.value == pytest.approx(100 * (500 - lost) / (OWNER_SLOT + x)), "the lock takes back what the old one lost that day; what it loses itself comes off that first (rules 8.1)"
 
 
 def test_a_permanent_lock_releases_from_the_block_it_is_turned_off() -> None:
@@ -127,9 +152,10 @@ def test_a_lock_moved_inside_the_owner_side_is_neither_new_nor_released() -> Non
     assert off.value == 0 and off.parts["lock_release"] == 0         # it left the owner keys: not released, not a new lock either
 
 
-def test_a_lock_from_outside_is_new() -> None:
+def test_a_lock_from_outside_covers_nothing_the_owner_kept() -> None:
+    """10.14, rules 8.1 (e): a lock that arrives locked is old stock"""
     locks = locked(KEY, 0, 0, 500) | dict([C.LockEvent(B1, 1, "move", OUT, 500 * RAO, KEY).part()])
-    assert cut(bundle(day(B0, B2, locks=locks))).value == pytest.approx(100 * 500 / OWNER_SLOT)
+    assert cut(bundle(day(B0, B2, locks=locks))).value == 0
 
 
 def test_payouts_and_recycled_come_off() -> None:
@@ -146,10 +172,10 @@ def test_recycled_takes_off_at_most_the_gross_cut() -> None:
     assert r.parts["recycled"] == pytest.approx(OWNER_SLOT) and r.parts["net_kept"] == pytest.approx(4000) and r.parts["new_locks"] == pytest.approx(10)
 
 
-def test_nothing_kept_is_grade_five_without_a_value() -> None:
+def test_nothing_kept_is_the_best_grade_without_a_value() -> None:
     r = cut(paying(bundle(day(B0, B2)), pay(B1, KEY, OWNER_SLOT - 143)))          # 143 of 14,400 = 0.99%
-    assert (r.value, r.grade, r.parts["nothing_kept"], r.why_null) == (None, 5, 1.0, RULES.NOTHING_KEPT_REASON)
-    assert cut(paying(bundle(day(B0, B2)), pay(B1, KEY, OWNER_SLOT - 145))).grade == 1       # 1.01%: judged, nothing locked
+    assert (r.value, r.grade, r.parts["nothing_kept"], r.why_null) == (None, 10, 1.0, RULES.NOTHING_KEPT_REASON)
+    assert cut(paying(bundle(day(B0, B2)), pay(B1, KEY, OWNER_SLOT - 145))).grade == 4       # 1.01%: judged, nothing locked
 
 
 def test_tracing_off_leaves_out_controlled_wallets() -> None:
@@ -204,40 +230,18 @@ def test_a_hole_between_the_days_gives_no_value() -> None:
 
 def test_without_the_validator_take_zero_new_locks_is_still_zero() -> None:
     r = cut(bundle(day(B0, B2, take={"take": None})))
-    assert (r.value, r.grade) == (0.0, 1)
+    assert (r.value, r.grade) == (0.0, 4)
 
 
-def test_without_the_validator_take_the_grade_range_is_given() -> None:
+def test_without_the_validator_take_there_is_no_value() -> None:
     """800 locked: 31% of the owner slot alone, 9% of the owner and the whole validator slot"""
     r = cut(bundle(day(B0, B2, take={"take": None}, locks=locked(KEY, 800))))
-    assert r.value is None and (r.parts["grade_lo"], r.parts["grade_hi"]) == (1, 2)
+    assert (r.value, r.grade) == (None, None) and r.why_null
 
 
 def test_without_the_take_a_view_near_nothing_kept_stays_open() -> None:
     r = cut(paying(bundle(day(B0, B2, take={"take": None})), pay(B1, KEY, OWNER_SLOT - 10)))
-    assert r.value is None and (r.parts["grade_lo"], r.parts["grade_hi"]) == (1, 5)
-
-
-# ---------------------------------------------------------------- when the cut lock cannot matter
-def fixed(size: float, rug: float, imp: float, cv: CheckValue | None = None) -> tuple[bool, int | None]:
-    return C.grade_without_cut(CheckValue(size, None), CheckValue(rug, None), CheckValue(imp, None), cv)
-
-
-def test_the_cut_lock_cannot_matter_when_another_check_is_at_one_or_zero() -> None:
-    assert fixed(2.0, 1.0, 0.0) == (True, 1) and fixed(0.5, 1.0, 0.0) == (True, 0) and fixed(99.0, 60.0, 0.0) == (True, 0)
-    assert fixed(4.0, 1.0, 0.0) == (False, None)
-    assert fixed(4.0, 1.0, 0.0, CheckValue(None, None, parts={"grade_lo": 2, "grade_hi": 5})) == (True, 2)
-
-
-def test_the_claim_holds_for_every_combination() -> None:
-    """brute force: whenever the function says fixed, every cut lock from 0 to 100 (and nothing kept) gives that grade; whenever it says
-    open, two of them differ"""
-    cuts = [CheckValue(v, None) for v in (0.0, 24.9, 25.0, 50.0, 75.0, 90.0, 100.0)] + [CheckValue(None, 5, parts={"nothing_kept": 1.0})]
-    for size, rug, imp in itertools.product((None, 0.5, 2.0, 4.0, 7.0, 12.0, 20.0), (None, 1.0, 12.0, 20.0, 40.0, 60.0), (None, 0.0, -2.0, -4.0, -8.0, -20.0)):
-        checks = [CheckValue(x, None) for x in (size, rug, imp)]
-        got = {final_grade(checks[0], checks[1], c, checks[2]) for c in cuts}
-        ok, g = C.grade_without_cut(*checks)
-        assert ok == (len(got) == 1) and (not ok or got == {g})
+    assert (r.value, r.grade) == (None, None) and r.why_null
 
 
 # ---------------------------------------------------------------- validator take
@@ -360,6 +364,16 @@ def test_a_change_inside_the_window_counts_each_owner_in_his_own_time(extra: tup
     r = cut(paying(sold_subnet(one, two, changed=B1 + 1, acts=acts), *paid, off=paid), view)
     assert r.parts["net_kept"] == pytest.approx(2516) and r.parts["new_locks"] == pytest.approx(new) and r.value == pytest.approx(100 * new / 2516)
     assert {x["coldkey"]: (x["group"], x["new_locks"]) for x in r.rows if "new_locks" in x} == {FORMER: ("former_owner", new - 200), KEY: ("owner_key", 200)}
+
+
+@pytest.mark.parametrize("view", [View.L30, View.K30])
+def test_a_lock_event_of_the_former_owner_without_its_amount_in_the_day_takes_no_value_away(view: View) -> None:
+    """SN24, where the former owner's key swap stands in the day without an amount: after the change his locks are read from the chain's acts, by who was owner side at each block (RULES 10.17)"""
+    acts = lock_acts((B0 + 10, "add", FORMER, 300), (B1 + 20, "add", KEY, 200))
+    one, two = change_day(B0, B1, {FORMER: 300}), change_day(B1, B2, {KEY: 200, FORMER: 300})
+    unread = dict([C.LockEvent(B0 + 5, 1, "move", FORMER, None, OUT).part()])
+    r = cut(sold_subnet(replace(one, parts=one.parts | unread), two, changed=B1 + 1, acts=acts), view)
+    assert r.value == pytest.approx(100 * 500 / OWNER_SLOT) and r.parts["new_locks"] == pytest.approx(500)
 
 
 @pytest.mark.parametrize("moved", [False, True])
@@ -610,7 +624,7 @@ def test_a_payout_to_a_key_the_owner_swaps_to_later_stays_a_payout() -> None:
     b.members[0], b.sides = Member(SID, NEXT, Cls.OWNER_KEY, B1 + 10), {True: {KEY: [Term(0)], NEXT: [Term(B1 + 10)], CTRL: [Term(0)], ROUTER: [Term(0)]}, False: {}}
     b.last_key, b.swaps = {KEY: NEXT, NEXT: NEXT}, [(B1 + 10, KEY, NEXT)]
     b.moves[ROUTER] = [Move(SID, at, 1, ROUTER, None, Kind.XFER_OUT, 20 * RAO, None, NEXT) for at in (B1, B1 + 20)]
-    assert C._routers_change(b, True, C.sets_of(b), B0, lambda _at, x, _whole: x) == 20 * RAO
+    assert C._sum(C._routers_change(b, True, C.sets_of(b), B0, lambda _at, x, _whole: x)) == 20 * RAO
 
 
 NEXT = address("0x" + "7" * 64)
@@ -667,10 +681,10 @@ def test_the_returns_of_a_former_owners_contract_count_with_him() -> None:
     b.sides = {on: {KEY: [Term(B1)]} | {ck: [Term(100, B1, True)] for ck in (FORMER, ROUTER, "con")} for on in (False, True)}
     s = C.sets_of(b)
     b.ledgers[True].trail.append(pay(B0 + 201, FORMER, 30, "con", "contract"))
-    assert C._routers_change(b, True, s, B0, lambda _at, x, _whole: x) == pytest.approx((50 - 50) * RAO)          # the days had taken 50 off the router's 100, and 50 come off
+    assert C._sum(C._routers_change(b, True, s, B0, lambda _at, x, _whole: x)) == pytest.approx((50 - 50) * RAO)          # the days had taken 50 off the router's 100, and 50 come off
     del b.moves["con"]
     with pytest.raises(C.Missing, match="moves of con"):
-        C._routers_change(b, True, s, B0, lambda _at, x, _whole: x)
+        C._sum(C._routers_change(b, True, s, B0, lambda _at, x, _whole: x))
 
 
 def test_under_a_former_owner_a_payout_to_a_wallet_he_linked_later_stays_a_payout() -> None:
@@ -680,7 +694,7 @@ def test_under_a_former_owner_a_payout_to_a_wallet_he_linked_later_stays_a_payou
     b.left = [Member(SID, FORMER, Cls.OWNER_KEY, 100, B1 + 90), Member(SID, ROUTER, Cls.ROUTER, 100, B1 + 90), Member(SID, LATER, Cls.CONTROLLED, B1 + 10, B1 + 90)]
     b.sides = {True: {KEY: [Term(B1 + 90)], LATER: [Term(B1 + 10, B1 + 90, True)]} | {ck: [Term(100, B1 + 90, True)] for ck in (FORMER, ROUTER)}, False: {}}
     b.moves = {ROUTER: [Move(SID, at, 1, ROUTER, None, Kind.XFER_OUT, 20 * RAO, None, LATER) for at in (B1, B1 + 20)]}
-    assert C._routers_change(b, True, C.sets_of(b), B0, lambda _at, x, _whole: x) == 20 * RAO
+    assert C._sum(C._routers_change(b, True, C.sets_of(b), B0, lambda _at, x, _whole: x)) == 20 * RAO
 
 
 def test_a_new_lock_of_a_wallet_no_day_names_is_a_former_owners(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -767,7 +781,7 @@ def locked_and_sent(to: str, sender: str = A_KEY, *, old: float = 0.0, new: floa
             side=who, lock_wallets=who)
     b = bundle(d)
     b.members = [Member(SID, A_KEY, Cls.OWNER_KEY, 100), Member(SID, A_ROUTER, Cls.ROUTER, 100), Member(SID, A_CONTRACT, Cls.CONTROLLED, 100, None, PAYOUT, ((100, 1), tenth))]
-    b.lock_life = LockLife(tuple(acts))
+    b.lock_life = LockLife(tuple(acts), every=tuple(acts))
     b.moves = {A_CONTRACT: [], A_ROUTER: []}
     if miner and sender == A_KEY:
         paying(b, pay(B1 + 10, sender, sent, to))
@@ -825,11 +839,11 @@ def test_a_lock_that_lies_in_a_contract_ends_with_the_payout_to_its_tenth_wallet
 
 @pytest.mark.parametrize("miner", [True, False])
 def test_an_old_lock_sent_to_a_wallet_with_a_uid_gains_no_more_than_free_alpha_does(miner: bool) -> None:
-    """an owner locks a part of his cut and sends an old lock to a wallet of his own that is a registered miner: the kept alpha falls, and so do the new locks"""
+    """an owner locks a part of his cut and sends an old lock to a wallet of his own that is a registered miner: the kept alpha falls as with free alpha, no more"""
     for new in (0.25 * FULL, 0.5 * FULL, 0.9 * FULL):
         for sent in (0.1 * FULL, 0.4 * FULL):
-            stays = locked_and_sent(A_MINER, old=FULL, new=new)
             old = locked_and_sent(A_MINER, old=FULL, new=new, sent=sent, miner=miner)
             free = locked_and_sent(A_MINER, old=FULL, new=new, sent=sent, miner=miner, unlocked=True)
-            assert old.value is not None and stays.value is not None and free.value is not None
-            assert old.value <= stays.value + 1e-9 and old.value <= free.value + 1e-9 and (old.grade or 0) <= (stays.grade or 0)
+            assert old.value is not None and free.value is not None
+            assert old.value <= free.value + 1e-9
+            assert old.value == pytest.approx(min(100 * new / (FULL - sent), 100) if miner else 100 * new / FULL), "known (RULES 10.14 (f)): pay out of old stock lowers the kept alpha like any miner pay, and the cover stays"

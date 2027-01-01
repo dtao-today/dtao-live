@@ -13,7 +13,7 @@ import lzma
 import math
 from collections import defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,12 +22,14 @@ from .cut_reads import LOCKS, day_point
 from .cut_values import read_wallet_locks
 from .db.codec import Row, S
 from .lock_walk import state_at
+from .model import BLOCKS_PER_DAY as DAY
 from .model import RAO, Act, Kind, LockLife, LockMove, Move, SubnetId
 from .reads import Link, ReadError, ss58
 from .redact import clean
 from .uids import was_miner
 
 if TYPE_CHECKING:
+    from .db.points import Points
     from .pgsource import PgSource
 
 log = logging.getLogger("dtao.locks")
@@ -88,6 +90,22 @@ def bring(source: PgSource) -> int:
                 log.warning("the lock moves of the release are stored, but not which transfers they lack: %s", clean(str(e))[:200])
         points.set_mark(MARK + "_file", doc["to"], sha)
     return n
+
+
+def right_modes(points: Points) -> list[str]:
+    """A coldkey swap takes the lock and its kind (permanent or releasing) along. Two stored days had the wrong kind behind one (SN66 and SN112, 30 Dec 2026: an empty answer of an old node), and then the
+    locks of the days after it do not add up. The rows of lock_move are read twice, so they decide. Looks at the days of all swaps at every start: a handful, no question to a node"""
+    out = []
+    for sid in points.current_subnets():
+        for m in points.lock_moves(sid.reg_block, netuid=sid.netuid, carried=True):
+            if m.kind != SWAP or m.mode is None:
+                continue
+            name = f"lock_ev:{m.block}:1:mode:{m.dst}"
+            for day in points.day_parts(sid, m.block - DAY, m.block + DAY):
+                if day.from_block < m.block <= day.to_block and day.parts.get(name) == (not m.mode):
+                    points.add_day_parts([replace(day, parts=day.parts | {name: int(m.mode)})])
+                    out.append(f"SN{sid.netuid} at {m.block}")
+    return out
 
 
 def match(rows: Sequence[Sequence[Any]], sids: Mapping[int, SubnetId], source: PgSource) -> list[LockMove]:

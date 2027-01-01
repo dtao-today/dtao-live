@@ -14,7 +14,7 @@ def result(rows, grade, got=()):
 def test_only_an_unlinked_holder_makes_another_score():
     rows = [{"coldkey": "BIG", "group": "large_holder", "unlocked": 100_000.0}]
     on = result(rows, 1)
-    assert score_rows.score_without_unlinked(on, frozenset()) in (2, 3, 4, 5)
+    assert score_rows.score_without_unlinked(on, frozenset()) in range(2, 11)
     got = result(rows, 1, got=("BIG",))
     assert score_rows.got_wallets(on, got) == {"BIG"} and score_rows.score_without_unlinked(on, score_rows.got_wallets(on, got)) == score_rows.score_without_unlinked(got, frozenset({"BIG"}))
     assert score_rows.score_without_unlinked(on | {"grade": None}, frozenset()) is None

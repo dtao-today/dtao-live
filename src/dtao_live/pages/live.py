@@ -104,6 +104,8 @@ def doc(snap: Snap, *, scores: bool = True, withheld: Mapping[int, str] | None =
             locks = {v: (lock_block(four[v][0], frozenset(), ctx(snap, n, cells.VIEW[v])), unlock_schedule(four[v][0])) for v in ("L", "K")}
             shows[n]["h"] = hint_texts.subnet(four, locks)
             shows[n]["cut"] = hint_texts.cuts(four)
+            if (due := hint_texts.dues(four)) != [hint_texts.NONE] * 2:          # none of it known: as a file of before rules 8.1, which has no `due`
+                shows[n]["due"] = due
             shows[n]["fl"] = hint_texts.lines(four)
             for v in ("L", "L180"):                                  # only with Tracing On: with Tracing Off large holders do not count
                 if (other := score_without_unlinked(four[v][0], got_wallets(*(res for res, _ in four.values())))) is not None:

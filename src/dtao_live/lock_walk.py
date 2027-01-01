@@ -14,6 +14,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 
+from .cut_match import PAID, UNLOCKED
 from .model import RAO, Act, LockLife
 from .rule_code import RULES
 
@@ -31,6 +32,7 @@ class Part:
     moved: bool = False                           # and with a transfer
     paid: bool = False                            # that was, or followed, miner pay of the side: what happens to it now counts for nobody
     share: float = 1.0                            # for the trail of the owner's alpha (ledger.py): 1, or 0 when it ended: as miner pay, burned
+    row: int = -1                                 # which day it was locked on, for the walk by days (Days)
 
 
 @dataclass(slots=True)
@@ -64,6 +66,7 @@ class _Walk:
         self.held: dict[str, list[Part]] = defaultdict(list)
         self.mode: dict[str, bool] = {}
         self.at: dict[str, int] = {}
+        self.row = -1
         self.r = Walked()
 
     def inside(self, holder: str) -> bool:
@@ -83,6 +86,12 @@ class _Walk:
                 self.r.new[x.maker] -= amount
         elif self.inside(holder):
             self.r.release += amount
+
+    def pay(self, x: Part, amount: float) -> None:
+        """it went as miner pay"""
+        self.r.payouts += amount
+        if x.ours:
+            self.r.new[x.maker] -= amount
 
     def to(self, holder: str, block: int) -> None:
         """the chain's release up to a block"""
@@ -131,17 +140,16 @@ class _Walk:
         me = self.party(e.who)
         if e.kind == "add":
             ours = self.made(me, e.block)
-            own = next((x for x in self.held[e.who] if (x.maker, x.ours) == (me, ours) and not x.old and not x.moved), None)
+            own = next((x for x in self.held[e.who] if (x.maker, x.ours, x.row) == (me, ours, self.row) and not x.old and not x.moved), None)
             if own is None:
-                self.held[e.who].append(own := Part(me, 0.0, e.block, ours))
+                self.held[e.who].append(own := Part(me, 0.0, e.block, ours, row=self.row))
             own.amount += e.amount
             if ours:
                 self.r.new[me] += e.amount
         elif e.kind == "paid":
             for x in self.held.get(e.who, ()):
                 if x.ours and not x.paid:
-                    self.r.payouts += x.amount
-                    self.r.new[x.maker] -= x.amount
+                    self.pay(x, x.amount)
                     x.paid = True
         elif e.kind == "mode":
             self.mode[e.who] = bool(e.amount)
@@ -179,9 +187,7 @@ class _Walk:
                 self.r.doubt = e.block
             paid = x.paid or payout
             if payout and not x.paid:
-                self.r.payouts += y
-                if ours:
-                    self.r.new[x.maker] -= y
+                self.pay(x, y)
             elif x.paid and yours:                                                 # a payout that comes back is not undone: a lock as others make it, no new one of the side
                 paid, ours = False, False
             if mine and not yours:
@@ -189,7 +195,7 @@ class _Walk:
                 self.r.ever += 0.0 if payout else y
             elif yours and not mine:
                 self.r.back += y
-            came.append(Part(x.maker, y, e.block, ours, x.old, True, x.maker != you or paid, paid, x.share))
+            came.append(Part(x.maker, y, e.block, ours, x.old, True, x.maker != you or paid, paid, x.share, x.row))
         self.held[e.to] += came
         return came
 
@@ -218,6 +224,64 @@ def walk(life: LockLife, side: Collection[str] | Callable[[str, int], bool], sta
         for ck in w.r.new:
             w.r.new[ck] *= 1 - again / whole
     return w.r
+
+
+class Days(_Walk):
+    """the walk by days, for rule 8.1: every lock of the side, and what left which of them: by an unlock or a payout, with its block, and what the chain released of them on each day. A lock is named by the
+    day it was made on, -1 = before the first; None = made by others, while it lies with the side. Nothing is old here. A lock that shrank without an event, or that the chain took, counts as unlocked at the
+    block where that was seen (10.14, 8)"""
+
+    def __init__(self, life: LockLife, on: Callable[[str, int], bool], ends: Sequence[int], paid_out: Callable[[Act], bool]):
+        """ends: the block before the first day, then the last block of each day. An owner change lies between two of them"""
+        super().__init__(life.party, on)
+        n = len(ends) - 1
+        self.locked: list[list[tuple[int, float]]] = [[] for _ in range(n)]                                       # (block, amount)
+        self.outs: list[list[tuple[int, int, int | None, float]]] = [[] for _ in range(n)]                      # (block, UNLOCKED or PAID, lock, amount)
+        self.released: list[dict[int | None, float]] = [{} for _ in range(n)]
+        self.unlocks = False
+        acts, i = life.every, 0
+        for self.row, end in enumerate(ends, -1):
+            while i < len(acts) and acts[i].block <= end:
+                self.step(acts[i], paid_out)
+                i += 1
+            self.until(end)
+        self.released = [dict(sorted(x.items(), key=lambda y: (y[0] is None, y[0] or 0))) for x in self.released]
+
+    def step(self, e: Act, paid_out: Callable[[Act], bool]) -> None:
+        if e.kind in ("unlock", "end", "lost"):
+            self.now = e.block
+            self.to(e.who, e.block)                                       # the chain's own release up to here is no unlock
+            self.unlocks = True
+        if e.kind == "add" and self.row >= 0 and self.on(self.party(e.who), e.block):
+            self.locked[self.row].append((e.block, e.amount))
+        super().step(e, paid_out)
+        self.unlocks = False
+
+    def lose(self, holder: str, x: Part, amount: float) -> None:
+        if x.paid or self.row < 0 or not (x.ours or self.inside(holder)) or amount <= 0:
+            return
+        lock = x.row if x.ours else None
+        if self.unlocks:
+            self.outs[self.row].append((self.now, UNLOCKED, lock, amount))
+        else:
+            self.released[self.row][lock] = self.released[self.row].get(lock, 0.0) + amount
+
+    def pay(self, x: Part, amount: float) -> None:
+        if x.ours and self.row >= 0:
+            self.outs[self.row].append((self.now, PAID, x.row, amount))
+
+    def ends(self) -> dict[str, dict[str, float]]:
+        """holder -> maker -> rao"""
+        return {h: _by_maker(parts) for h, parts in self.held.items()}
+
+    def left(self) -> dict[int, float]:
+        """day -> what of the locks the side made on it is still locked, wherever it lies; -1 = before the first"""
+        out: dict[int, float] = {}
+        for parts in self.held.values():
+            for x in parts:
+                if x.ours and not x.paid:
+                    out[x.row] = out.get(x.row, 0.0) + x.amount
+        return out
 
 
 def state_at(acts: Sequence[Act], block: int, party: Callable[[str], str] = lambda ck: ck) -> dict[str, dict[str, float]]:

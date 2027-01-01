@@ -14,7 +14,7 @@ Steps:
   pools    two exact pool reads a day for 183 days: window starts and Owner flow rest on them
   miners   who earned the miner rewards on each of the last 180 days, and who registered soon after its first TAO (miner_facts.py, sign_inputs.py)
   wallets  the first search: every link comes out of the rules, from an empty list
-  days     the parts of Owner cut lock and Core flow of 180 days, one day after the other
+  days     the parts of Owner cut lock and Core flow of 210 days, one day after the other: Owner cut lock looks 30 days further back than the window of 180 days (rules 8.1)
   locks    how much locked alpha went along with each transfer of a wallet that had a lock, since the first lock of the chain (lock_moves.py)
   first    the day point itself: both checks of every subnet
   check    no gap in the events, blocks at random equal to a second source, no hole in prices, pools and days
@@ -44,7 +44,8 @@ from typing import Any
 from . import cycle, disks, events_check, miner_facts, miner_lists, nodes as nodes_, past, payout_status, pool_grid, sign_inputs, slow_price, sqd
 from .cut_days import World
 from .cut_live import DAY, DailyChecks, DbEvents
-from .cut_reads import HOUR, NotRead, Values, day_point, hour_point
+from .cut import LOCKS_SINCE, U64, mean_weights
+from .cut_reads import GRID, HOUR, NotRead, Values, day_point, grid, hour_point, rows_from
 from .cut_reads import key as label_key
 from .cut_trim import HOURS
 from .db import load_archive, migrate
@@ -58,6 +59,7 @@ from .owner_links import Change
 from .pgsource import PgSource, address
 from .reads import Link, Pin, PinnedReader, ReadError, Subnet, hashes, key_netuid, pin, pin_older, read_pools, read_subnets
 from .redact import clean, safe_output
+from .rule_code import RULES
 from .settings import Settings, load, make_nodes
 from .uids import twice
 
@@ -65,8 +67,9 @@ log = logging.getLogger("dtao.bootstrap")
 PAST = ("events", "prices", "pools", "miners", "wallets", "days", "locks", "first", "check")
 STEPS = (*PAST, "later")
 WINDOW = 180                                  # days
+DAYS_BACK = WINDOW + RULES.DAYS_TO_LOCK        # of the step "days": Owner cut lock needs the alpha kept before the window too (rules 8.1)
 EARLIEST = past.WHOLE + WINDOW * DAY           # an earlier end has no whole window behind it
-EVENT_DAYS = 200                              # days for which every name is pulled: the window, and what a long stop needs
+EVENT_DAYS = DAYS_BACK + 20                   # days for which every name is pulled: what the checks look back, and what a long stop needs
 POOL_DAYS, POOL_STEP = 183, 3_600             # pool reads: days back, blocks between two of them
 LATER_SAMPLE = 10                             # blocks of the last step compared with the node
 SEARCHES = 8                                  # until nothing changes: 2 to 4 are usual
@@ -458,7 +461,7 @@ def write_facts(b: Boot, days: Sequence[Mapping[str, Mapping[str, float]]]) -> N
 def service(b: Boot) -> Any:
     from .service import build
     b.free()
-    svc = build(dataclasses.replace(b.s, publish_mode="dry", publish_details=False, charts=False, telegram_token_file="", deadman_url_file="", usd_price=False))
+    svc = build(dataclasses.replace(b.s, publish_mode="dry", publish_details=False, charts=False, telegram_token_file="", deadman_url_file="", usd_price=False, trends=False))
     svc.nodes.poll()
     svc.source.store.conn.execute("SET statement_timeout = 0")
     b._source = svc.source
@@ -539,15 +542,69 @@ WITH_CUT = (0, 0, 0x2E142E142E142E14, 0x68F5E8F5E8F5E8F5, 0x68F5E8F5E8F5E8F6)   
 NO_CUT = (0, 0, 0, 2**63 - 1, 2**63)          # where the owner had his cut switched off (OwnerCutEnabled = false)
 
 
+PAYOUT = "SubtensorModule.IncentiveAlphaEmittedToMiners"
+
+
 class OldEvents(DbEvents):
-    """with the blocks at which an owner cut was switched on or off before SPLIT_SINCE: no event tells them"""
+    """with what no event of old days tells: the blocks at which an owner cut was switched on or off before SPLIT_SINCE, and what the miners got before the chain wrote their payouts down"""
 
     def __init__(self, source: PgSource, hi: int):
         super().__init__(source, hi)
+        self.world: World | None = None
+        self.starts: dict[int, int] = {}                                         # netuid -> where the day that is being made begins: a subnet of this day begins later
+        self.old_epochs: dict[int, list[int]] = {}                               # netuid -> the epochs of a silent day, where the grid would miss some
         self.switched: dict[tuple[int, int], tuple[int, ...]] = {}               # netuid, block -> the weights after it
 
     def weights_set(self, netuid: int, a: int, b: int) -> Sequence[tuple[int, list[int]]]:
         return sorted([*((x, list(w)) for (n, x), w in self.switched.items() if n == netuid and a < x <= b), *super().weights_set(netuid, a, b)])
+
+    def silent(self, a: int) -> bool:
+        """a day that begins at `a` before the chain's first payout event: nobody was paid by an event on the day before. Every kind of event is stored for EVENT_DAYS, so for that day too. A short test never
+        goes back so far, and has nothing before its first day"""
+        return not past.short() and not any(self._rows((PAYOUT,), a - DAY - 1, a - 1).values())
+
+    def emitted(self, netuid: int, a: int, b: int) -> int | None:
+        """on a silent day, also on the one in which the events begin: the miners' part of the new alpha, by the weights of the day. The chain pays in each epoch what came since the one before, so a day differs
+        from its payouts by a part of an epoch at each end, which the next day has"""
+        if self.world is None or not self.silent(a):
+            return super().emitted(netuid, a, b)
+        start, v = self.starts.get(netuid, a), self.world.values
+        try:
+            d = self.world.day(SubnetId(netuid, 0), start, b)
+            paid = sum(m.share for m in d.mechanisms({}, start) if sum(m.incentive))                  # one without incentive pays nobody
+            return round((v.num(b, f"AO|{netuid}") or v.num(start, f"AO|{netuid}")) * (b - start) * mean_weights(d.slots(), start, b)[4] / U64 * paid)
+        except NotRead:
+            return None                                                                              # make_day names it
+
+    def epochs(self, netuid: int, a: int, b: int) -> Sequence[int]:
+        return sorted({*super().epochs(netuid, a, b), *(x for x in self.old_epochs.get(netuid, ()) if a < x <= b)})
+
+
+def short_epochs(link: Link, a: int, b: int, nets: Iterable[int]) -> dict[int, list[int]]:
+    """netuid -> the epochs of (a, b], for subnets whose epochs are closer together than the points of the grid (SN1: every 99 blocks). Each point says the last one before it, the tempo those between"""
+    r = PinnedReader(link, pin_older(link, a))
+    keys = {n: key_netuid("SubtensorModule", "Tempo", n) for n in nets}
+    got = twice(r, list(keys.values()))
+    tempo = {n: int.from_bytes(got[k] or b"", "little") for n, k in keys.items()}
+    step = {n: label_key(f"E|{n}") for n, t in tempo.items() if 0 < t < GRID - 1}
+    if not step:
+        return {}
+    points = grid(a, b)
+    known = hashes(link, points)
+
+    def one(lk: Link, x: int) -> dict[int, int]:
+        at = twice(PinnedReader(lk, Pin(x, known[x]) if x in known else pin_older(lk, x)), list(step.values()))
+        return {n: int.from_bytes(at[k] or b"", "little") for n, k in step.items()}
+    seen = list(link.each(one, points))
+    out: dict[int, list[int]] = {}
+    for n in step:
+        found = set[int]()
+        for was, now in itertools.pairwise(x[n] for x in seen):
+            if was and now > was:                                     # an epoch came every tempo or, before spec 423, every tempo + 1 blocks
+                per = next((p for p in (tempo[n], tempo[n] + 1) if (now - was) % p == 0), now - was)
+                found |= {*range(was + per, now + 1, per)}
+        out[n] = sorted(x for x in found if a < x <= b)
+    return out
 
 
 def old_split(ask: Callable[[int, Iterable[int]], Mapping[int, bool]], values: Values, ev: OldEvents, new: Iterable[tuple[SubnetId, int, int]]) -> None:
@@ -616,16 +673,23 @@ def old_root_sells(ask: Callable[[Sequence[int], Sequence[int]], Mapping[int, Ma
     return out
 
 
+def first_days(start: Mapping[SubnetId, int], born: Mapping[int, int], to: int) -> dict[SubnetId, int]:
+    """where the days of each subnet begin. start: its longest window. Owner cut lock looks 30 days further back (cut.period_start), but never before the locks came to the chain, and a subnet has
+    nothing before its activation: one that began inside the window begins there (cut._opened)"""
+    return {x: at if at > to - WINDOW * DAY else max(rows_from(at), LOCKS_SINCE, born.get(x.netuid, x.reg_block)) for x, at in start.items()}
+
+
 def days(b: Boot) -> None:
-    """the day parts from the window start up to the last day before the end, with the wallets of the end: a day is never made twice"""
+    """the day parts from the first day Owner cut lock needs up to the last day before the end, with the wallets of the end: a day is never made twice"""
     svc = service(b)
     c, points, to = svc.checks, svc.points, b.book.to
     sids = [x for x in c.source.subnets(to) if c._start(x, to) is not None]
-    start = {x: c._start(x, to) for x in sids}
+    start = first_days({x: c._start(x, to) for x in sids}, c._born(to), to)
     who = {x.netuid: c._who(x, to) for x in sids}
     ev = OldEvents(c.source, to)
     w = World(points.cut_values(), ev, who, {k: v for x in sids for k, v in points.miner_reads(x.netuid).items()}, c._born(to), c._before(sids, to), c.hubs, keep_rates=c.cheap_links)
-    todo = [day for day in range(to - (WINDOW - 1) * DAY, to, DAY) if any(start[x] < day for x in sids)]                    # before that there is nothing to read
+    ev.world = w
+    todo = [day for day in range(to - (DAYS_BACK - 1) * DAY, to, DAY) if any(start[x] < day for x in sids)]                    # before that there is nothing to read
     b.told.start("days")
     for i, day in enumerate(todo, 1):
         new = [(x, max(day - DAY, start[x]), day) for x in sids if start[x] < day and not any(p.to_block == day for p in points.day_parts(x, day - DAY, day))]
@@ -642,9 +706,11 @@ def one_day(c: DailyChecks, w: World, new: Sequence[tuple[SubnetId, int, int]], 
     for k in range(6):
         try:
             c.stand.begin(day - DAY)
+            assert isinstance(w.events, OldEvents)
+            w.events.starts = {s.netuid: a for s, a, _b in new}
+            w.events.old_epochs = c.nodes.try_each(day, "epochs of an old day", lambda node: short_epochs(node.link(), day - DAY, day, sorted({s.netuid for s, _a, _b in new}))) if w.events.silent(day - DAY) else {}
             if not c._open_days(w, {s: [x for x in new if x[0] == s] for s in {x[0]: 0 for x in new}}, ends, lambda: True) or c.lost:
                 raise ReadError(f"day {day}: {next(iter(c.lost.items()), 'out of time')}")
-            assert isinstance(w.events, OldEvents)
             old_split(lambda x, nets: c.nodes.try_each(x, "was there an owner cut", lambda node: has_cut(node.link(), x, nets)), w.values, w.events, new)
             made = old_root_sells(lambda blocks, nets: c.nodes.try_each(blocks[0], "what the chain sold for root", lambda node: root_flows(node.link(), blocks, nets)), c._make(w, new, []) or [])
             break
@@ -742,7 +808,7 @@ def check(b: Boot, seed: int = 1) -> None:
         bad.append(f"pools: a gap on SN{', SN'.join(map(str, gaps))}")
     parts, empty = 0, Counter[str]()
     for sid in points.current_subnets():
-        per = points.day_parts(sid, to - WINDOW * DAY, to)
+        per = points.day_parts(sid, to - DAYS_BACK * DAY, to)
         parts += len(per)
         ends = [p.from_block for p in per[1:]]
         if per and (ends != [p.to_block for p in per[:-1]] or per[-1].to_block != to):
@@ -772,7 +838,7 @@ def needs(to: int, calls_s: float) -> dict[str, Any]:
     """measured on the history up to Dec 2026: 143 million events in 4.9 million blocks, 2.4 GB of files, 14 GB of database, 2 hours with 10 streams on a day the portal was not busy"""
     share = (to - sqd.FIRST) / 4_900_000
     calls = {"prices": 2 * len(slow_price.days(slow_price.FIRST - slow_price.STEP, to)), "pools": 5 * len(pool_blocks(to)), "miners": 15 * WINDOW + round(9_700 * share),
-             "wallets": round(MINER_CALLS * share) + 1_000, "days": DAY_CALLS * (WINDOW - 1), "locks": LOCK_CALLS, "first and check": DAY_CALLS + 2 * SAMPLE + 300}
+             "wallets": round(MINER_CALLS * share) + 1_000, "days": DAY_CALLS * (min(DAYS_BACK, (to - LOCKS_SINCE) // DAY) - 1), "locks": LOCK_CALLS, "first and check": DAY_CALLS + 2 * SAMPLE + 300}
     rate = calls_s or 20.0
     return {"calls": calls, "hours of requests": round(sum(calls.values()) / rate / 3600, 1), "GB of files": round(2.7 * share, 1), "GB of database": round(15 * share),
             "GB free at the start": round(45 * share), "hours of SQD": "2 with 10 streams (measured), about 7 with 3"}

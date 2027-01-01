@@ -1,10 +1,11 @@
-# The rules, version 7.5 (29 Dec 2026)
+# The rules, version 8.1 (31 Dec 2026)
 
 This file is the authority for the rules. It is valid from release 0.2.9 on.
 **New in 7.1: contracts a payment router pays into, 10.8 "Contracts".** In force from release 0.2.14 on.
 **New in 7.2: we follow a lock, not the wallet, 10.14 "Locks that move", with 10.10 and 10.15 T9.** In force from release 0.2.15 on.
 **New in 7.4: we follow the owner's alpha through any number of wallets, and miner pay has one definition for every check, 10.3, with 10.8, 10.10, 10.12 to 10.17.** In force from release 0.2.16 on. Version 7.3 was never in force.
-**New in 7.5: other limits for the grades of Owner flow, and the limits of all grades are a setting, 10.4.** In force from release 0.2.17 on. No value of a check changes.
+**New in 8.0: the score goes from 0 to 10, with a table of limits for each check, 10.4.** In force from release 0.2.19 on. No value of a check changes.
+**New in 8.1: a lock counts for the alpha kept before it, and the owner side has 30 days to lock: Owner cut lock, 10.32.** In force from release 0.2.19 on. Version 8.0 was never in force alone.
 **Every section says only what is in force.** The code names the sections (for example "RULES 10.15 T9"), so a number whose rule is gone stays, with one line that says where the rule is now.
 The exact chain reads and formulas are in https://dtao.today/agents.md. When the two differ, that is a fault: report it, do not choose.
 **Owner means the whole team behind the subnet.** We don't tell apart who in the team holds a wallet, so the group is called "Controlled by owner".
@@ -37,8 +38,7 @@ The signs are in 10.22. Paying the owner, or sending alpha back to the owner, is
    ones included, − its miner deposit (10.30), floored at 0. Formula with and without open longs: 10.27. Every holder at the score block is tested for W.
 3. **Owner flow** (10.25): Off = K + A. On = K + C (all trades) + A. A counts with its sales of the owner's alpha (10.3). **Owner cut lock**: Off = K, On = K + C: their locks, wherever these lie (10.14); across an owner change without a swap: 10.17. Gamma is part of Owner flow: gamma that comes in counts as a purchase, gamma sent to other
    subnets as a sale. It is not part of the Owner cut (10.15 T6).
-4. **Owner cut** (net) = subnet owner cut + payment router mining + validator take + other mining of the owner side + old locks released − miner pay (10.3.6; what a payout contract sent back is taken off again, 10.8) − recycled, floored at 0 for the score. The card on the page shows the plain sum of its rows, which can be below 0. **Owner cut lock** = new locks ÷ that net alpha, at
-   most 100%. Off counts K only: no router mining and no controlled miners; miner pay sent by a controlled wallet or a payment router counts for the owner's part by its account (10.3.6).
+4. **Owner cut** (net) = subnet owner cut + payment router mining + validator take + other mining of the owner side + old locks released − miner pay (10.3.6; what a payout contract sent back is taken off again, 10.8) − recycled. The card on the page shows the plain sum of its rows, which can be below 0. **Owner cut lock** = of the alpha the owner side kept in the window and the 30 days before it, the share it has locked: 10.32. The Owner cut is of the window alone. Off counts K only: no router mining and no controlled miners; miner pay sent by a controlled wallet or a payment router counts for the owner's part by its account (10.3.6).
 5. A missing input is never replaced: 10.24.
 6. The file also has the Tracing-on score without the large holders that have no account (information only).
 7. Every number a page shows is an amount that counts (section 5).
@@ -83,10 +83,10 @@ A dash means that no check counts the number. It never means zero and never "not
     (k) **Alpha from the owner that another wallet puts into a payout contract** is not followed out of it: it is no miner pay, since the sender is not owner side, and when the contract pays it out it counts nowhere, in either view. With Tracing off it stands on the sum line as "let go by a payout contract";
     with Tracing on it stands there as "came home" at the contract and then leaves it uncounted.
 20. **Locks that move (10.14).** (a) An old lock that the owner pays to its own miner, that the miner unlocks and the owner locks again, counts as new: a payout ends our hold on that lock.
-    (b) When the chain itself takes a part of a pledged lock (`LendingBuyLongLockReduced`; none so far), that part counts as released, and a new lock after it counts as new. (c) A block in which several wallets of a subnet send locked alpha to each other in a circle may
+    (b) When the chain itself takes a part of a pledged lock (`LendingBuyLongLockReduced`; none so far), that part counts as unlocked in Owner cut lock (10.32). (c) A block in which several wallets of a subnet send locked alpha to each other in a circle may
     not say who got which lock. Then the owner side whose lock it was has no Owner cut lock on that subnet; no other subnet is touched. No such block so far.
 21. **Alpha from the owner (10.3).** (a) **A friend or a buyer:** we cannot tell them apart. A buyer's later sale of the owner's alpha counts for the owner. (b) **A wallet where many people's alpha is mixed** (a vault, a desk, an exchange that is not on the list) gives the owner clean alpha back: others carry the
-    owner's alpha away, and the debit comes when, and if, they sell. (c) **A listed exchange:** a deposit counts in full once, also when the alpha is stock for a listing and is never sold; after its window it is gone from the score, though the alpha may still be the owner's. (d) **Miner pay has no limit of amount and is never in Owner flow.** Whatever the owner side sends a miner, and whatever goes out through a payment router or into a payout contract, counts as sold in Core flow, which is shown and not graded. An owner can make a miner of his own: one registration and one miner reward from a validator he runs, ready after one epoch, on most subnets about 72 minutes. Or he runs the payment router (limit 8). Then any amount of his alpha goes out this way, and Owner flow, Owner cut lock and Rug risk read clean; Owner alpha lock can't be made up this way. A reader still sees it: in Core flow as "Miner rewards, paid by the owner", in Owner cut as "Paid out to miners", and payment by payment, with the receiver, on the tracing page. (e) **Kept alpha:** miner pay comes off the kept alpha, so the same owner can read "0% cut", grade 5, in Owner cut lock. Alpha that a miner sends back to the owner side is not added to the kept alpha again, and paid out once more it comes off again; it then shows as unlocked alpha of the owner side in Rug risk, and locked again it counts as a new lock. (f) **A payment router with Tracing on:** what it buys counts as a buy of the owner side in Owner flow, and what it pays out never as a sale there, also when it pays out alpha the owner put in or alpha it bought. **A new payment router:** its sign needs two payments of the owner 30 days apart. Until then it is a miner like any other: what the owner sends it is miner pay if the chain paid it a reward in the 30 days before, and that alpha counts once more when the router pays it out (10.3.6). What it got from the owner without a reward in the 30 days before is followed, also through its payouts before the sign. (g) **Miner pay before block 8,576,000** goes by the UID alone: our reward events do not reach further back. (h) **An owner change to a second key of one's own:** the
+    owner's alpha away, and the debit comes when, and if, they sell. (c) **A listed exchange:** a deposit counts in full once, also when the alpha is stock for a listing and is never sold; after its window it is gone from the score, though the alpha may still be the owner's. (d) **Miner pay has no limit of amount and is never in Owner flow.** Whatever the owner side sends a miner, and whatever goes out through a payment router or into a payout contract, counts as sold in Core flow, which is shown and not graded. An owner can make a miner of his own: one registration and one miner reward from a validator he runs, ready after one epoch, on most subnets about 72 minutes. Or he runs the payment router (limit 8). Then any amount of his alpha goes out this way, and Owner flow, Owner cut lock and Rug risk read clean; Owner alpha lock can't be made up this way. A reader still sees it: in Core flow as "Miner rewards, paid by the owner", in Owner cut as "Paid out to miners", and payment by payment, with the receiver, on the tracing page. (e) **Kept alpha:** miner pay comes off the kept alpha, so the same owner can read "0% cut", grade 10, in Owner cut lock. Alpha that a miner sends back to the owner side is not added to the kept alpha again, and paid out once more it comes off again; it then shows as unlocked alpha of the owner side in Rug risk, and locked again it counts as a new lock. (f) **A payment router with Tracing on:** what it buys counts as a buy of the owner side in Owner flow, and what it pays out never as a sale there, also when it pays out alpha the owner put in or alpha it bought. **A new payment router:** its sign needs two payments of the owner 30 days apart. Until then it is a miner like any other: what the owner sends it is miner pay if the chain paid it a reward in the 30 days before, and that alpha counts once more when the router pays it out (10.3.6). What it got from the owner without a reward in the 30 days before is followed, also through its payouts before the sign. (g) **Miner pay before block 8,576,000** goes by the UID alone: our reward events do not reach further back. (h) **An owner change to a second key of one's own:** the
     trail goes on, but Rug risk and Owner alpha lock stop counting the old wallets that day, and what they mine or earn in fees after the change is no longer kept alpha. (i) **Waiting:** a window is a window. (j) **TAO through an exchange** to a wallet that buys and sells on its own is not seen. (k) **Longs and shorts** of the owner side enter no flow, from the opening trade to a default (10.21). (l) **Sell first,
     pay later,** and its quiet form: a partner who holds stock gives the owner clean alpha for the owner's and never sells. The owner's alpha then waits at the partner, and the clean alpha is not followed. (m) **A payout contract:** alpha sent into it is miner pay at that moment, whoever gets it later (19 (a)); what lies in it is in Rug risk with Tracing on only (10.8). (n) **The buyer of a subnet** is charged with the seller's later sales and with what the seller's locks release; locks
     the buyer made before he became owner do not count in Owner cut lock (they count in Owner alpha lock). (o) **In a wallet that also has alpha of its own,** the owner's alpha counts as the first to leave: its sales count as the owner's until that amount is used up, also when it meant to sell its own.
@@ -106,7 +106,7 @@ The test for any rule: a reader must be able to trace a number from the page to 
 
 ### 10.1 The rule (one paragraph)
 We score only what anyone can check on chain. With Tracing off we count the owner's wallets: how much alpha they locked, plus alpha anyone else locked on the owner's hotkey (Owner alpha lock); how far the price would fall if they sold all
-their unlocked alpha (Rug risk); what their net buying or selling would do to the price in today's pool (Owner flow); and how much of the owner's cut they locked (Owner cut lock). Alpha that leaves them is followed through any number of wallets: its sales count in Owner flow, and a lock the owner made stays its lock (Owner cut lock). What the owner side pays a miner, and what its payment router pays out, is miner pay: it counts as sold when it is sent, in Core flow, and comes off the owner's cut (10.3.6). Tracing on adds two things. Wallets the owner controls count like the
+their unlocked alpha (Rug risk); what their net buying or selling would do to the price in today's pool (Owner flow); and how much of the alpha they kept they have locked (Owner cut lock). Alpha that leaves them is followed through any number of wallets: its sales count in Owner flow, and a lock the owner made stays its lock (Owner cut lock). What the owner side pays a miner, and what its payment router pays out, is miner pay: it counts as sold when it is sent, in Core flow, and comes off the owner's cut (10.3.6). Tracing on adds two things. Wallets the owner controls count like the
 owner's own, in every check. Rug risk also counts the unlocked alpha of every large holder: any other wallet with more than 10% of circulating alpha, whoever owns it.
 
 ### 10.2 Scope and names
@@ -197,20 +197,27 @@ Words: **free** = not locked. **Other wallet** = a wallet outside the owner side
 - "Owner side bought"; "Owner side sold"; "Owner's alpha sold by other wallets"; "Alpha sold by the former owner" (only when there is one, 10.16); "Sent to exchanges, counted as sold"; then Gamma.
 
 ### 10.4 Grades
-| Grade | Owner alpha lock | Rug risk | Owner cut lock | Owner flow |
+| Grade | Rug risk | Owner flow | Owner alpha lock | Owner cut lock |
 |---|---|---|---|---|
-| 5 | 15% or more | under 5% | 90% or more | −1% or better |
-| 4 | 10% or more | under 10% | 75% or more | −3% or better |
-| 3 | 5% or more | under 15% | 50% or more | −5% or better |
-| 2 | 3% or more | under 25% | 25% or more | −10% or better |
-| 1 | 1% or more | under 50% | under 25% | −15% or better |
-| 0 | otherwise | otherwise | not possible | otherwise |
+| 10 | under 3% | 0% or better | 20% or more | 95% or more, or nothing kept |
+| 9 | under 5% | −1% or better | 15% or more | 90% or more |
+| 8 | under 10% | −3% or better | 10% or more | 75% or more |
+| 7 | under 15% | −5% or better | 5% or more | 50% or more |
+| 6 | under 20% | not possible | not possible | not possible |
+| 5 | under 25% | −10% or better | 3% or more | 25% or more |
+| 4 | under 33% | −15% or better | everything below | everything below |
+| 3 | under 50% | −20% or better | not possible | not possible |
+| 2 | under 66% | −30% or better | not possible | not possible |
+| 1 | under 80% | −50% or better | not possible | not possible |
+| 0 | otherwise | otherwise | not possible | not possible |
 
-**These are the built-in limits. The host can set others.** For each check the limits of the grades go from grade 1 to grade 5, each one stricter than the one before; Owner cut lock has none for grade 1. Everything that shows or uses a limit takes the ones in force: the grades, the colours, the gauges, the hints, the methodology. live.json names them.
-**One score, one set of limits.** Every score carries the version of the rules, and with other limits than the built-in ones a short mark of them ("7.5-3fa2"). A value does not depend on the limits. So a stored score with other limits is graded again from its stored values when it is used: the grades of the four checks first, then the score, and in the same way the score without unlinked large holders. A score graded again was tested for open links with the limits it was made with (10.24); it stands until the next scoring, which asks again with the limits in force. When a check without a value could now decide the score, there is no score until the next one is worked out (10.15 T3). A stored result without a score stays without one until the next scoring. A score of the rules 7.4 is graded again in the same way, because 7.5 changed only limits. A score of older rules keeps its values, its date and the version of its rules; only its grades follow the limits in force, the score from the grades as always.
-**A set of limits that can't be used** (a number is missing, has the wrong sign or is out of order) is not used: the last good ones stay in force.
+The score is the weakest check. **8 to 10 is Aligned, 5 to 7 Mixed, 0 to 4 At risk.** So without locks a subnet has at most a 4, and only Rug risk or Owner flow can bring it below 4.
 
-The score is the weakest check. Grades use unrounded values (10.13 L9). On the 180-day view Owner flow is graded on the net of an average month (10.25). Core flow is shown the same way and is not graded.
+**These are the built-in limits. The host can set others.** For each check the limits of its grades go from the lowest to the highest, each one stricter than the one before. The grades themselves, the 4 of the two locks and the three groups are fixed. Everything that shows or uses a limit takes the ones in force: the grades, the colours, the gauges, the hints, the methodology. live.json names them.
+**One score, one set of limits.** Every score carries the version of the rules, and with other limits than the built-in ones a short mark of them ("8.1-3fa2"). A value does not depend on the limits. So a stored score with other limits is graded again from its stored values when it is used: the grades of the four checks first, then the score, and in the same way the score without unlinked large holders. A score graded again was tested for open links with the limits it was made with (10.24); it stands until the next scoring, which asks again with the limits in force. When a check without a value could now decide the score, there is no score until the next one is worked out (10.15 T3). A stored result without a score stays without one until the next scoring. Owner cut lock of the rules before 8.1 is another number: it is never graded or shown as one of 8.1. After the update every value is worked out again before the first new score.
+**A set of limits that can't be used** (a grade or a limit is missing, has the wrong sign or is out of order) is not used: the last good ones stay in force.
+
+Grades use unrounded values (10.13 L9). A flow of less than 0.000000001% is what is left of a sum of floats that is 0, and is 0. On the 180-day view Owner flow is graded on the net of an average month (10.25). Core flow is shown the same way and is not graded.
 Display: the lines under "Owner flow" and "Core flow" read "price impact 30d" and "price impact monthly". On the 180-day view the TAO in the table is a month of the total too (from 30 trading days on), and so are the rows of the cards.
 
 ### 10.5 Statements the methodology must carry
@@ -274,7 +281,7 @@ No rule. A row on the page can carry the flag "wallet with alpha from the owner 
 - **Read scope is not a rule.** The engine may read exactly only the wallets near the 10% line; the test itself is always on exact reads. A wallet the holder list puts at 80% of the line or more is read exactly.
 
 ### 10.14 Clarifications of Owner flow and Owner cut lock
-- **Locks that move: we follow the lock, not the wallet.** This decides new locks and old locks released in Owner cut lock.
+- **Locks that move: we follow the lock, not the wallet.** This decides whose locks count in Owner cut lock, and the new locks and released locks in the card Owner cut.
   1. A lock the owner side made stays its lock wherever it goes with its alpha, through any wallet, linked or not, with Tracing on and off. What is still locked counts as locked; what its holder releases or unlocks is the owner side's own release.
   2. The maker of a lock is the wallet that locked it, by its last key after coldkey swaps. The maker counts as owner side if it is owner side now. Across an owner change without a swap: only if it was owner side at the block of the lock, so a former owner's lock made in its time counts (10.16, 10.17), and a lock that today's
      owner made before that change is not a new lock; it counts in Owner alpha lock as any lock of the owner side. A wallet whose link ended without an owner change is no maker of the owner side, for the whole window.
@@ -284,14 +291,13 @@ No rule. A row on the page can carry the flag "wallet with alpha from the owner 
      new ones. When a wallet sends alpha several times in one block, its unlocked alpha goes first.
   6. **Payout:** locked alpha that is miner pay (10.3.6) comes off the new locks and, as any miner pay, off the kept alpha. The same holds for locked alpha sent to the all-zero address: it comes off the new locks, and off the kept alpha as recycled (10.8). From then on its release counts for nobody, in the
      window and after it. When it comes back to the owner side, the payout is not undone: the lock comes back as a part made by others (4).
-  7. What the owner side unlocked in the window and locked again is not new: it comes off the new locks and the release. The daily release of a releasing lock is not an unlock: alpha that locks
-     such a lock up again is a new lock.
-  8. **No value** when a move is not known or not read, or when the lock of a wallet that holds a part the owner side made is not the one read from the chain. A lock that became smaller without an event counts as unlocked at the block where that was seen, but not under 7.
+  7. What opened and is locked again within 30 days is no new lock: 10.32 (d).
+  8. **No value** when a move is not known or not read, or when the lock of a wallet that holds a part the owner side made is not the one read from the chain. A lock that became smaller without an event counts as unlocked at the block where that was seen.
 - **Controlled wallets count like the owner's wallets: all their trades in the window.**
 - **A wallet that changes class is treated by its final class only,** for the whole window. Alpha such a wallet bought before it joined is followed from the purchase (10.3.1). For a wallet that is owner side at the score block, the events of an account it once had are not counted beside its own trades. For every other wallet a sale counts by its account at that block; while a former owner's wallet was owner side, its account was all it held.
 - **The account runs over the wallet's life:** sales before the window use it up.
 - **Wallets with alpha from the owner are never in Rug risk** (unless a large holder on their own) and never in Owner alpha lock except as backers.
-- **Nothing kept** (net owner cut under 1% of new alpha): Owner cut lock shows grade 5, "0% cut", and the share is not graded.
+- **Nothing kept** (what the owner side kept in the period of 10.32 is under 1% of the new alpha of that period): Owner cut lock has grade 10 and shows "0% cut"; the share is not graded.
 - **Exact inputs.** No holding, feed or reserve is replaced by an older value or by zero. A data run made by hand stops and lists what is missing; the live service follows 10.24.
 - **Tracing off counts the owner's wallets, the locks these wallets made, wherever they are, the sales of alpha that left these wallets (10.3), and the backers.** Any other wallet counting there is a defect. The miner pay test alone uses the links (10.3.6).
 
@@ -299,7 +305,7 @@ No rule. A row on the page can carry the flag "wallet with alpha from the owner 
 
 ### 10.15 Details of the engine (T1 to T12)
 - **T1, T2.** No rule.
-- **T3, a check without a value.** The subnet has no score, unless another check is already at grade 0: then the score is 0. A new subnet has no score in any case (10.26). Nothing kept is not a missing value (10.14).
+- **T3, a check without a value.** The subnet has no score, unless another check is already at grade 0: then the score is 0. Only Rug risk and Owner flow can be at 0. A new subnet has no score in any case (10.26). Nothing kept is not a missing value (10.14).
 - **T4, recycled.** The Recycled line counts up to the view's gross owner cut, so recycling alone never takes the net below zero. The events' full amount is stored beside it.
 - **T5.** Nothing kept: 10.14.
 - **T6, gamma.** Gamma paid out is not part of the Owner cut: it is not in the kept alpha that Owner cut lock divides by. It counts in Owner flow.
@@ -482,3 +488,72 @@ No rule. A row on the page can carry the flag "wallet with alpha from the owner 
 - When the weights at the end of a day do not follow from those at its start and the events between, the day is not measured.
 - **Not known** (longs do not add up, pledged locks not read): circulating alpha is not known, never an estimate (10.24).
 
+### 10.32 Owner cut lock (rules 8.1)
+**Owner cut lock** = of the alpha the owner side kept in the period, the share it has locked. Period: the window and the 30 days before it. Only locks of the owner side count (the owner's keys; with Tracing on also the wallets it controls). Backers' locks count in Owner alpha lock, not here.
+(a) **A lock counts for alpha kept before it.** A new lock covers the newest kept alpha that is not covered yet, of its own day and the days before, back to the start of the period. What is left of the lock is a lock of old stock: it counts in Owner alpha lock and in Rug risk, not here, and gives no credit for alpha kept later.
+(b) **30 days to lock.** Kept alpha of the last 30 days that is not covered is not due: it is left out. Covered alpha counts from the day it is covered.
+(c) **What opens is open again.** Alpha that leaves a lock of the owner side comes off that lock's old stock first, then off the oldest day it covers; that day loses the cover and the kept alpha. The opened alpha is kept alpha of the day it opened. Unlocked by the owner side: due at once. Released by a releasing lock: due after 30 days, like any kept alpha. A release takes the lock in the same order as an unlock: old stock first, then the oldest covered day. So a lock holds only what is still locked, and a later unlock, release or miner pay can open only that.
+(d) **Alpha that opened less than 30 days ago and is locked again is no new lock.** A lock first takes back what opened less than 30 days ago, the newest opened first: the old cover and its kept alpha are back on their day, old stock is old stock again, and the opened alpha is gone from the kept alpha of the day it opened. Only what is left of the lock is a new lock (a). What is not locked again before it is 30 days old stays open kept alpha of the day it opened for good: no later lock covers it.
+Late cut can still be covered by a later lock. Alpha that opened and was not locked again in time can't: it counts as uncovered until its day leaves the period.
+(e) **A lock that moves.** A lock that changes wallets inside the owner side is no event. A lock that leaves the owner side still locked (sold or sent on with its lock) keeps its cover, as 10.14. **What its holder unlocks there is an unlock of the owner side, and what it releases there is a release of the owner side (c). The same for the locks a former owner made while it was the owner (10.17).** A lock that arrives already locked is no new lock: all of it is old stock.
+(f) **Miner pay out of a lock.** The part that was cover: the days it covered lose that cover and that kept alpha, oldest first, and the pay is left out of the day's kept alpha. The part that was old stock lowers the day's kept alpha like any miner pay.
+Value = covered ÷ (covered + uncovered and due), in %. **0% cut:** as before, when what the owner side kept in the period (plain sum, days below 0 and all miner pay included, plus what is open of the alpha that opened in the period) is under 1% of the new alpha of the period. **Nothing due yet:** when nothing is covered and nothing is due; not judged, like 0% cut.
+
+**Rows.**
+One row per day point d (7,200 blocks, the host's day parts, the grid that ends at the last day point before the score) and per state (Tracing on; Tracing off with K only, as today). **The matching starts at S = the latest of: 210 day points before the score day T (the first row is T − 209), the day point after block 8,283,809 (first row ends at block 8,291,009), the subnet's first day. One start for both windows. It is made anew for every score; nothing is carried from one score to the next.**
+Per row: k_d = cut + validator take + own mining + router mining − miner pay − recycled (may be below 0); a_d = new alpha; and the lock events of the day of the owner side: made (m), unlocked (u), released by decay (r), paid out as miner pay or sent to the all-zero address (p). Moves of (e) are no events. **Whose events:** the events of every lock the owner side made, wherever it lies now: with a wallet of the side, with a holder outside it (e), or with a former owner for the locks it made as owner. Switching a lock between releasing and permanent is no event. A lock that got smaller without an event, and a lock the chain itself takes (for example a pledged one), count as unlocked at the block where it is seen (due at once).
+**m is the gross amount of the day's lock events.** A release is never taken off it. What was unlocked or paid out today of alpha locked today comes off m. If the walk has only the change of the locked amount: m = change + released + unlocked + paid out of that day.
+**Everything is counted in blocks.** A day is 7,200 blocks, 30 days are 216,000, 210 days are 1,512,000; H is the block up to which the score has read the rows and lock events: the last block of the last row (at most about an hour behind the newest prices). Age is always counted from H. The rows used are the day parts whose last block is less than 1,512,000 blocks before H (and after block 8,283,809, and of this subnet); S is the first of them. Rows off the 7,200 grid are taken as they are: what counts is the last block of a row and the block of an event, never the number of rows.
+**Before S nothing is read.** No row and no lock event from before the first row is used, and nothing is carried from one score to the next. A lock from before S is old stock. So alpha that was unlocked or released before S and is locked again inside the rows is a new lock.
+**What a lock is.** The chain has one locked amount per wallet. Here **lock i = all that the owner side locked on day i** (one lock per day and state; what was taken back on that day lies in it too). Each wallet's amount is a list of parts, one per day it locked, as lock_walk.py keeps them today (`Part.row`). **When a wallet unlocks or pays out alpha (u, p), the parts leave in today's order of lock_walk.py (`rank`, `take`). In a wallet of the owner side: other people's parts first (parts the side did not make, and parts that were miner pay), then the side's own; in each group parts from before the window first, then by the block at which they came to the wallet. With a holder outside the side: the parts the owner side made first, then other parts that came with a transfer, then the rest; inside each group the same order. A release (r) takes every part of the wallet by the same share, as lock_walk.py does.** A part that came from outside the side, and a part from before S, is old stock of no day. From the part of day i the amount comes off lock i as the order below says (stock_i first, then cover_i).
+**Matching, in the order of the rows.**
+State: `lots[j]` = open (uncovered) kept alpha of day j. `kept[j]`, `cov[j]`. Per lock i: `stock_i`; `cover_i` = list of [day j, amount], oldest first. `opened` = stack of pieces {day d it opened, amount s, day j it covered or none (old stock), kind u or r}, last on top. `open_for_good` = pieces that are 30 days old or more. A lock made before S has stock only: all of it.
+```
+day d, in this order:
+ 0. a piece is 30 days old when the block it opened at is 216,000 blocks or more before the block of the lock event that would take it back.
+    From then on it is on `open_for_good`: nothing takes it back or covers it any more.
+    A release opened at the last block of its day, so a lock during the 30th day after that day still takes it back; a lock on the 31st day does not.
+ 1. losses of the day from locks of EARLIER days. First the unlocks and payouts (u, p), in the order of the chain's events (block, then index
+    in the block). Then the day's release (r): it has no event of its own; it stands after all u and p of the day and before the day's locks, and
+    the block it opened at is the last block of its day. Each of amount t from lock i:
+      x = min(t, stock_i): stock_i −= x.                 u, r: push {d, x, i, none, kind} on `opened`.
+      the rest off cover_i, oldest day j first, s each:  cov[j] −= s; kept[j] −= s.
+                                                         u, r: push {d, s, i, j, kind} on `opened`.
+                                                         p:    paycov += s.
+ 2. k = k_d + paycov.                                    # (f): pay out of cover is not taken off twice
+      k > 0: kept[d] += k; lots[d] += k.
+      k < 0: take −k off the lots, newest day first (lots[j] and kept[j] fall); what is left is dropped.
+ 3. the lock of day d: each amount locked today (m, gross, less what was unlocked or paid out today of alpha locked today), in the order of the chain's events:
+      first take back from `opened`, last on top first, as far as the amount reaches, s each:
+          piece of cover (j given): cov[j] += s; kept[j] += s; [j, s] into cover_d, the lock that holds it now, in day order.
+          piece of old stock (also from before S): stock_d of the lock that holds it now += s.
+          the piece shrinks by s; an empty piece is dropped.
+      then the rest x covers the lots, newest day first (days ≤ d): lots[j] −= s; cov[j] += s; [j, s] into cover_d. What is left of x is stock_d.
+ 4. a release of today out of the lock of day d (its own day) is applied now, as r in step 1.
+```
+A lock of day d may cover the kept alpha of day d. Losses come before locks on the same day, so what is opened and locked on one day is netted, whichever wallet of the side does it. Alpha taken back goes into the lock that holds it now (the lock of day d), as on the chain, not back into the lock it left.
+**Two losses on one day:** the piece of the later event lies on top and is taken back first; the pieces of the day's release lie above those of its unlocks. **One lock, one pool:** lock i is one pool, also when its alpha lies in several wallets of which one releases and one does not: whatever leaves a part of day i comes off stock_i first, then off the oldest day of cover_i.
+**Check at every score:** Σ over the locks of (stock_i + cover_i) + the parts from before S and from outside = what the chain still has locked for the owner side. A difference is a fault: no value.
+**Value at score day T, window W (30 or 180 day points).**
+```
+in blocks; H = score block, e(d) = last block of row d, D = 7,200
+P     = rows d from S on with e(d) > H − (W + 30) × D            (at a day point T: T − W − 30 < d ≤ T)
+due   = rows of P with e(d) ≤ H − 30 × D                         (at a day point: d ≤ T − 30)
+C     = Σ over P of cov[d]
+U     = Σ over due of (kept[d] − cov[d])
+        + Σ of the pieces on `opened` and `open_for_good` that opened on a day of P: kind u always; kind r when its day is due
+keptP = Σ over P of k_d (plain, with all miner pay) + Σ of the pieces on `opened` and `open_for_good` that opened on a day of P
+if keptP < 1% of Σ over P of a_d:   "0% cut"            top grade
+elif C + U = 0:                     "nothing due yet"   not judged, graded like 0% cut
+else:                               value = 100 × C ÷ (C + U)
+```
+**Between two day points.**
+The running day is a row as it stands; it is never due. A day is due when its last block is 30 days old or more. A day leaves the period when its last block is W + 30 days old or more.
+**Edges.**
+- **Young subnet:** S is its first day. In its first 30 days nothing uncovered is due. No score before 60 days of trading anyway (10.26).
+- **Before 28 May:** no rows. Alpha kept then is old stock.
+- **A wallet linked later, or a link that ended:** by its class at the score block for the whole 210 days (10.14, T11); the matching is made anew for every score anyway.
+- **Owner change without a swap:** as 10.17, by who was owner side at each block, for kept alpha and for lock events.
+- **Auto-lock:** each day's cut is covered on its day. That is 100% with a permanent lock. **A releasing lock frees alpha every day, and that alpha counts as kept again:** a daily locker with a releasing lock stands under 100% unless it locks the release again, and of a day's locks only what is more than the release still open that is less than 30 days old counts as new.
+- **A check input not read** (a row without kept alpha, a lock event not read): no value, as 10.14 point 8.
+- **The host keeps 210 day points** of rows and all lock events since 28 May.

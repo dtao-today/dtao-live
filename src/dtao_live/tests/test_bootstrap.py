@@ -14,7 +14,9 @@ from dtao_live import cut as C
 from dtao_live import cut_days as CD
 from dtao_live import miner_lists as ML
 from dtao_live import cycle, miner_facts, nodes, past, reads, sign_inputs, slow_price
-from dtao_live.cut_reads import HOUR, Values, hour_point
+from dtao_live.cut import period_start
+from dtao_live import cut_reads as CR
+from dtao_live.cut_reads import HOUR, Values, day_point, hour_point
 from dtao_live.cut_trim import HOURS
 from dtao_live.db.codec import encode
 from dtao_live.follower import ThreadFetch, fetch_block
@@ -101,7 +103,7 @@ def test_a_registration_soon_after_the_first_tao():
 # ---------------------------------------------------------------- days of older runtimes
 class Old(B.OldEvents):
     def __init__(self):
-        self.switched = {}
+        self.switched, self.old_epochs, self.starts, self.world = {}, {}, {}, None
 
 
 def split(days, off):
@@ -134,6 +136,81 @@ def test_an_owner_cut_switched_off_inside_a_day_counts_up_to_that_block():
     day = CD.Day.__new__(CD.Day)
     day.w, day.v, day.nu, day.a, day.b = SimpleNamespace(events=ev), v, n, a, a + 7200
     assert C.mean_weights(day.slots(), a, a + 7200)[2] / C.U64 == pytest.approx(11_796 / 65_535 * 11 / 7200)
+
+
+def paid(ev, *events):
+    """the store has these payouts alone: (block, netuid, alpha per UID)"""
+    rows = [SimpleNamespace(block=b, netuid=n, extra={"emissions": [str(x) for x in alpha]}, name=B.PAYOUT) for b, n, alpha in events]
+    ev._kept, ev.hi = {}, 10**9
+    ev.source = SimpleNamespace(store=SimpleNamespace(named_rows=lambda names, lo, hi: [r for r in rows if r.name in names and lo < r.block <= hi]), swaps=lambda _hi: [], moves=lambda *_a: [])
+    return ev
+
+
+def old_day(a, *events, born=0, off=()):
+    """SN5 from block a on: 2 alpha a block, and a second mechanism without incentive that has a quarter"""
+    v, ends = Values(), (a, max(a, born), a + 7200)
+    for x in ends:
+        v.by[x] = {"AO|5": (2_000).to_bytes(8, "little"), "INC|5": bytes([2 << 2]) + b"\1\0\3\0", "INC|4101": b"", "MC|5": b"\2", "MS|5": bytes([2 << 2]) + (49_151).to_bytes(2, "little") + (16_384).to_bytes(2, "little")}
+    ev = paid(Old(), *events)
+    B.old_split(lambda _x, nets: {n: n not in off for n in nets}, v, ev, [(SubnetId(5, 1), max(a, born), a + 7200)])
+    ev.world = CD.World(v, ev, {5: CD.Who(frozenset(), frozenset())}, {})
+    ev.starts = {5: max(a, born)}
+    return ev
+
+
+@pytest.mark.parametrize(("events", "born", "off", "want"), [
+    ((), 0, (), 14_400_000 * .41 * .75), ((), 0, (5,), 14_400_000 * .5 * .75), ((), 8_334_209 + 7_000, (), 400_000 * .41 * .75),                # no event yet; no owner cut; a subnet of this day
+    (((8_334_209 + 7_100, 5, [7]),), 0, (), 14_400_000 * .41 * .75),                                                                             # the day in which the events begin is whole too
+    (((8_334_209 - 60, 9, [1]), (8_334_209 + 300, 5, [7, 0])), 0, (), 7)])                                                                       # the day before had payouts: then the events say it
+def test_what_the_miners_got_before_the_chain_wrote_it_down(events, born, off, want):
+    got = old_day(8_334_209, *events, born=born, off=off).emitted(5, 8_334_209, 8_334_209 + 7200)
+    assert got == pytest.approx(want, rel=2e-5)
+
+
+def test_a_short_test_has_no_days_before_the_payouts(monkeypatch):
+    monkeypatch.setattr(past, "_doc", {"first_block": 1, "days": 14, "to": 2})
+    assert not old_day(8_334_209).silent(8_334_209)
+
+
+def test_the_epochs_of_a_short_tempo_on_a_day_without_payout_events(monkeypatch):
+    """SN1 had one every 100 blocks, its tempo and one, SN7 one every 360, which the grid sees by itself. A change of the tempo leaves one gap"""
+    a, asked = 8_334_209, []
+    last = {1: lambda x: x // 100 * 100, 7: lambda x: x // 360 * 360}
+    keys = {**{reads.key_netuid("SubtensorModule", "Tempo", n): (t,) for n, t in ((1, 99), (7, 360))}, CR.key("E|1"): 1, CR.key("E|7"): 7}
+
+    def twice(r, ks):
+        asked.append((r, len(ks)))
+        return {k: (v[0] if isinstance(v := keys[k], tuple) else last[v](r)).to_bytes(8, "little") for k in ks}
+    monkeypatch.setattr(B, "twice", twice)
+    monkeypatch.setattr(B, "hashes", lambda _l, _x: {})
+    monkeypatch.setattr(B, "pin_older", lambda _l, x: x)
+    monkeypatch.setattr(B, "PinnedReader", lambda _l, x: x)
+    link = SimpleNamespace(each=lambda f, xs: [f(None, x) for x in xs])
+    assert B.short_epochs(link, a, a + 7200, [1, 7]) == {1: list(range(8_334_300, a + 7200, 100))} and [n for _x, n in asked] == [2] + [1] * len(CR.grid(a, a + 7200))
+    ev = paid(Old(), (a + 91, 1, [1]), (a + 100, 1, [1]))
+    ev.old_epochs = {1: [8_334_300, 8_334_400]}
+    assert ev.epochs(1, a, a + 120) == [8_334_300, 8_334_309] and ev.epochs(7, a, a + 120) == []
+    assert B.short_epochs(link, a, a + 7200, [7]) == {}
+
+
+def test_a_stake_share_that_was_not_moved_yet_comes_from_the_older_map(monkeypatch):
+    hk, ck = TR.ck(1), TR.ck(2)
+    here, there = Values(), CR.OLD_SHARES_TO
+    new = {CR.key(f"TS|5|{hk}"): (900).to_bytes(16, "little") + bytes(8)}
+    old = {CR.old_share_key(f"SH|5|{hk}|{ck}"): ((70 << 64) + 5).to_bytes(16, "little"), CR.old_share_key(f"TS|5|{hk}"): (1 << 64).to_bytes(16, "little")}
+    monkeypatch.setattr(CR, "twice", lambda _r, keys: {k: (new | old).get(k) for k in keys})
+    monkeypatch.setattr(CR, "hashes", lambda _l, blocks: dict.fromkeys(blocks, "0x1"))
+    link = SimpleNamespace(each=lambda f, xs: [f(None, x) for x in xs])
+    labels = [f"TS|5|{hk}", f"SH|5|{hk}|{ck}", f"SH|5|{ck}|{hk}", "MC|5"]
+    assert CR.read_plan(link, {there - 1: labels, there: labels}, here, lambda _b: None, lambda *_a: None)
+    assert [here.share(there - 1, x) for x in labels[:3]] == [900, 70, 0] and [here.share(there, x) for x in labels[:3]] == [900, 0, 0], "the newer map counts first, and later the older one is not asked"
+
+
+def test_before_the_first_lock_there_is_none():
+    empty = lambda x: SimpleNamespace(pin=SimpleNamespace(block=x), keys=lambda *_a: [])  # noqa: E731
+    assert CR.read_lock_map(empty(B.LOCKS_SINCE)) == {"locks": {}, "modes": {}, "pledged": {}}
+    with pytest.raises(ReadError, match="lock maps empty"):
+        CR.read_lock_map(empty(CR.FIRST_LOCK + 1))
 
 
 def test_what_the_chain_sold_for_root_before_the_baskets():
@@ -241,6 +318,17 @@ def test_the_needs_of_a_run_are_told_before_it():
     assert 150_000 < sum(x["calls"].values()) < 300_000 and x["hours of requests"] == round(sum(x["calls"].values()) / 5 / 3600, 1)
 
 
+def test_the_days_begin_where_owner_cut_lock_needs_them():
+    """30 days before the window of 180 days, but never before the locks or before the subnet itself. The checks ask for the same first day (cut.period_start)"""
+    to, old, grown, young = day_point(10_000_000), SubnetId(1, 5), SubnetId(2, 6), SubnetId(3, 7)
+    window = to - B.WINDOW * B.DAY
+    born = {1: 100, 2: window - 15 * B.DAY + 77}                                     # of the third only its window is known
+    got = B.first_days({old: window, grown: window, young: to - 9 * B.DAY + 5}, born, to)
+    assert got == {old: to - 210 * B.DAY, grown: born[2], young: to - 9 * B.DAY + 5} and got[old] == period_start(to) and B.DAYS_BACK == 210 <= B.EVENT_DAYS
+    soon = B.LOCKS_SINCE + 185 * B.DAY
+    assert B.first_days({old: soon - B.WINDOW * B.DAY}, born, soon) == {old: B.LOCKS_SINCE} and period_start(soon) == B.LOCKS_SINCE == day_point(B.LOCKS_SINCE)
+
+
 # ---------------------------------------------------------------- the steps, on the small chain of test_cut_live.py
 class Start(CutWorld):
     """the same chain, and a database with nothing in it but the old events"""
@@ -300,7 +388,8 @@ def test_from_an_empty_database_to_the_scores(b, tmp_path, capsys, monkeypatch):
 
     for _ in range(3):                                              # the service goes on from there: first the blocks since, then a score
         w.step()
-    assert w.view(1)[3] == 0.0 and w.show(1)["v"] is not None
+    cut = next(r.cut for r in w.svc.shown.results if (r.sid.netuid, r.view.value) == (1, "L30"))
+    assert cut.value is None and cut.parts["nothing_due"] and w.show(1)["v"]["L"]["ct"][0] == "not due", "all it kept is a day old, and the owner side has 30 days to lock"
 
     days = sorted(b.miner_days.glob("*.json"))
     seen = [p.stat().st_mtime_ns for p in days]
@@ -438,6 +527,19 @@ def test_a_day_of_an_older_runtime_gets_both_from_the_chain_of_then(b, monkeypat
         assert p.parts["root_sells_tao"] == pytest.approx(was[0].parts["root_sells_tao"] + 4 * (D - p.from_block))
         assert p.parts["owner_slot"] == pytest.approx(0 if n == 1 else p.parts["new_alpha"] * 11_796 / 65_535, rel=1e-9)
     assert set(asked) == {ACTIVE, D}
+
+
+def test_a_day_without_any_payout_event_has_its_miner_rewards(b, monkeypatch):
+    """as the days before June 2026: `mined` was missing on them, and with it Owner cut lock and the score of every older subnet"""
+    b.w.chain.events.clear()
+    everything(b, B.STEPS[:5])
+    b.book.doc["to"] = D + 7200                                                    # so the day up to D is one of the old ones
+    state = b.points.load_state
+    monkeypatch.setattr(b.points, "load_state", lambda x: state(min(x, D)))
+    B.days(b)
+    p, = b.points.day_parts(SID, ACTIVE - 7200, D)
+    assert p.parts["mined"] == pytest.approx(p.parts["new_alpha"] * .41, rel=1e-3) and p.parts["mined_linked"] == 1
+    assert p.parts["mined_unknown"] > 0 and None not in [p.parts[k] for k in ("owner_slot", "take", "miner_tao")]
 
 
 def test_an_old_event_that_is_kept_raw_is_compared_by_what_it_says():

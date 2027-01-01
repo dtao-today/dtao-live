@@ -40,7 +40,7 @@ PAID_S = 120                                 # at least so long between two step
 TELL_S = 900                                 # so long without prices, then the owner is told
 BASIS_MAX = 600                              # blocks (2 h): window starts older than this give no price change
 LATE_S = 300                                 # so long after the last whole set it is still named; the page calls numbers a snapshot after 15 minutes, and live.json is newer by then
-NAMED = ("live", "set", "packs", "trail", "hold", "charts", "usd")          # what is said anew when the last prices go up once more
+NAMED = ("live", "set", "packs", "trail", "hold", "charts", "trends", "usd")          # what is said anew when the last prices go up once more
 JOIN_S = 5                                   # a stop waits so long for a step in work; the thread cannot keep the process alive
 NOW = prefix("Timestamp", "Now")
 
@@ -148,6 +148,7 @@ class PriceStep:
     stop: threading.Event = field(default_factory=threading.Event)
     packs: dict[str, int] | None = None                    # the same: the packs of subnet files that are online (packs.py)
     charts: dict[str, int] | None = None                   # the same: the packs of price charts that are online (price_chart.py)
+    trends: dict[str, int] | None = None                   # and those of the alignment trends (trends.py)
     trail: dict[str, list[Any]] | None = None              # the same: the trail files that are online (trail_files.py)
     record: Record | None = None                           # the last whole files (file_sets.py), handed over in one piece; None = there are no sets, and the three above say what is online
     short: bool = False                                    # the same: the uploads of the month run short, no set is named
@@ -219,6 +220,9 @@ class PriceStep:
         """the price charts are new: the next step says it, that is soon enough"""
         self.charts = {"block": block, "n": n}
 
+    def tell_trends(self, block: int, n: int) -> None:
+        self.trends = {"block": block, "n": n}
+
     def _files(self, points: Points, holds: Collection[str]) -> dict[str, Any]:
         """the files the page is told of, all from one record. A set is named until there was no new one for LATE_S, not counted while the scores are on hold; `live` is its block then"""
         r, live, rules = self.record, self.live, self.older_rules                 # each read once: other threads set them
@@ -245,7 +249,7 @@ class PriceStep:
 
     def _signs(self, points: Points, holds: Collection[str]) -> dict[str, Any]:
         """what the page is told beside the prices. While scores are on hold no new packs are made and the last good ones stay named"""
-        return self.usd() | ({"ask": self.ask_s} if self.ask_s else {}) | ({"charts": self.charts} if self.charts else {}) | self._files(points, holds)
+        return self.usd() | ({"ask": self.ask_s} if self.ask_s else {}) | ({"charts": self.charts} if self.charts else {}) | ({"trends": self.trends} if self.trends else {}) | self._files(points, holds)
 
     def _again(self, told: bool) -> None:
         """no new prices, but the page has to hear of new files: the last prices with their own time, and the new names. Before that the holds are looked at again. Not when the store has just refused a file, and

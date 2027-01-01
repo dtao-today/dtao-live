@@ -30,7 +30,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from . import audit, disks, first_prices, hung, limits, lock_maps, miner_lists, old_data, owner_positions, owner_trail, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
+from . import trends as trend_days
+from . import audit, day_rows, disks, first_prices, hung, limits, lock_maps, miner_lists, old_data, owner_positions, owner_trail, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
 from .held import COLUMN, Shown, shown, stamp
 from .alert_texts import GOOD, NAME, Tag
 from .alerts import Alerts, InTable, Telegram, Teller, ping
@@ -51,6 +52,7 @@ from .latency import Latency
 from .ledger_feed import LedgerFeed
 from .ledger_reads import LedgerReads
 from .lock_moves import bring as bring_locks
+from .lock_moves import right_modes
 from .miner_lists import MinerLists
 from .model import Cls, SubnetId, View
 from .names import Names
@@ -59,6 +61,7 @@ from .nodes import Nodes, Stop
 from .owner_positions import OwnerPositions
 from .packs import SLOW_S as PACKS_SLOW_S, Packs, names_file
 from .price_chart import Charts
+from .trends import Trends
 from .pgsource import PgSource
 from .price_step import PriceStep, basis_of
 from .publish import SCORES_ONLY
@@ -213,6 +216,9 @@ class Service:
     positions: OwnerPositions | None = None                  # the owner side's longs and shorts; None = off
     trails: TrailFiles | None = None                         # the files of the tracing page; None = off and nothing left of them
     chart_packs: Packs | None = None                         # and these are their files, or what is left of them when charts are off
+    trends: Trends | None = None                             # the values of every day for the card "Alignment trends"; None = off
+    trend_packs: Packs | None = None                         # their files, or what is left of them
+    _trend_run: trend_days.Made | None = None                # a finished run that could not go up yet: nothing may be sent then
     old_packs: Packs | None = None                           # packs of before are still in the store, and none are made now
     set_at: float = float("-inf")                            # when the last set was offered
     sets: Sender | None = None                               # scores, pages and wallet files of a block go up as one set (file_sets.py); None = each for itself
@@ -775,13 +781,31 @@ class Service:
                     self.charts.good = self.clock()
                     if self.prices is not None:
                         self.prices.tell_charts(self.chart_packs.online or made.block, self.chart_packs.online_n)
-            if self.outcome is not None and self.settled and not self.outdated():
+            if self.outcome is not None and self.settled and not self.outdated() and not (self.trends is not None and self.trends.running):              # one of the two at a time
                 self.charts.start(self.outcome.block)
             why = self.charts.problem()
             self.alerts("charts", why and f"{why.rstrip('.')}." + (f" {self.chart_packs.note}." if "could not be uploaded" in self.chart_packs.note else ""))
         except Exception as e:  # noqa: BLE001 - a chart is no reason to stop scores and prices
             log.exception("price charts")
             self.alerts("charts", f"The price charts could not be made: {clean(f'{type(e).__name__}: {e}')[:200]}.")
+
+    # ---- the alignment trends
+    def daily_trends(self) -> None:
+        """asked in every round: what a finished run made goes up, the packs first and then their name in prices.json; the next run begins behind the first score of a UTC day. Nothing waits for it"""
+        if self.trends is None or self.trend_packs is None:
+            return
+        try:
+            self._trend_run = self.trends.ready() or self._trend_run
+            if self.outcome is not None and self.settled and not self.outdated():
+                if self.sends():
+                    made, self._trend_run = self._trend_run, None
+                    if self.trends.put(self.trend_packs, self.outcome.block, stamp(self.points.block_time(self.outcome.block) or datetime.fromtimestamp(self.clock(), UTC)), made) and self.prices is not None:
+                        self.prices.tell_trends(self.trend_packs.online or self.outcome.block, self.trend_packs.online_n)
+                self.trends.start(busy=self.charts is not None and self.charts.running)
+            self.alerts("trends", self.trends.problem())
+        except Exception as e:  # noqa: BLE001 - no reason to stop scores and prices
+            log.exception("alignment trends")
+            self.alerts("trends", f"The alignment trends could not be made: {clean(f'{type(e).__name__}: {e}')[:200]}.")
 
     # ---- the files of the tracing page
     def trail_files(self) -> None:
@@ -947,7 +971,7 @@ class Service:
         for name, fn in () if self.full else (("repair", self.repair_one), ("comparison with SQD", self.compare_sqd), ("list of hotkeys", self.hotkeys), ("holds", self.holds), ("old payouts", self.older_payouts),
                          ("audit", self.daily), ("blocks to repair", self.mend_some), ("missing blocks", self.fill_holes), ("unread blocks", self.read_unread), ("clean-up", self.clean),
                          ("table sizes", lambda: self.sizes and self.sizes.step(self.points.conn, self.alerts)), ("look at the chain", lambda: self.chain and self.chain.step(self.spec(), self.alerts)),
-                         ("lists of miners", lambda: self.miners and self.miners.step()), ("names of the subnets", self.read_names), ("news of the chain", lambda: self.news and self.news.step()), ("price charts", self.price_charts), ("trail files", self.trail_files),
+                         ("lists of miners", lambda: self.miners and self.miners.step()), ("names of the subnets", self.read_names), ("news of the chain", lambda: self.news and self.news.step()), ("price charts", self.price_charts), ("alignment trends", self.daily_trends), ("trail files", self.trail_files),
                          ("old files", self.old_files), ("resources", self.resources)):
             self.part(name, fn)
         self.start_again()
@@ -1059,6 +1083,8 @@ class Service:
             self.prices.packs = {"block": self.packs.online, "n": self.packs.online_n}
         if self.charts is not None and self.chart_packs is not None and self.chart_packs.adopt() and self.prices is not None:
             self.prices.charts = {"block": self.chart_packs.online, "n": self.chart_packs.online_n}
+        if self.trends is not None and self.trend_packs is not None and self.trend_packs.adopt() and self.prices is not None:
+            self.prices.trends = {"block": self.trend_packs.online, "n": self.trend_packs.online_n}
         if (packs := self.packs or self.old_packs) is not None:
             if self.sets is None and packs.tidy() and self.packs is None:         # with sets the sender does it
                 self.old_packs = None
@@ -1067,6 +1093,10 @@ class Service:
             if packs.tidy() and self.charts is None:
                 self.chart_packs = None
             self.alerts("charts:old", f"{packs.problem('price charts')}." if packs.problem() else None)
+        if (packs := self.trend_packs) is not None:
+            if packs.tidy() and self.trends is None:
+                self.trend_packs = None
+            self.alerts("trends:old", f"{packs.problem('alignment trends')}." if packs.problem() else None)
         if self.sets is None and self.trails is not None and self.trails.tidy() and not self.trails.on:
             self.trails = None
 
@@ -1269,6 +1299,8 @@ class Service:
             self.parts.stop()
         if self.charts is not None:
             self.charts.stop()
+        if self.trends is not None:
+            self.trends.stop()
 
 
 def build(s: Settings, run: bool = False) -> Service:
@@ -1306,6 +1338,12 @@ def build(s: Settings, run: bool = False) -> Service:
         log.info("the locks of %s day points stored", n)
     if n := svc.at_start("transfers of the release", lambda: bring_locks(source)):
         log.info("%s transfers of the release stored, with the locked alpha that went along", n)
+    if n := svc.at_start("days of the trends", lambda: trend_days.bring(points)):
+        log.info("%s days of the release for the alignment trends stored", n)
+    if done := svc.at_start("kind of the locks after a key swap", lambda: right_modes(points)):
+        log.info("the kind of a lock after a key swap is set right on %s", ", ".join(done))
+    if run and (n := svc.at_start("first days of the release", lambda: day_rows.bring(points))):                # before all that puts something into stored days. bootstrap.py works all of its days out itself
+        log.info("%s days before the first stored ones came with the release", n)
     if n := svc.at_start("stake of the routers", lambda: router_ends.bring(points)):
         log.info("%s days have the stake of their routers now", n)
     if n := svc.at_start("pools of the score blocks", lambda: points.fill_grid()):
@@ -1352,6 +1390,11 @@ def build(s: Settings, run: bool = False) -> Service:
         svc.chart_packs.adopt()
     if svc.charts is not None and svc.chart_packs is not None and svc.chart_packs.online is not None:
         svc.prices.charts = {"block": svc.chart_packs.online, "n": svc.chart_packs.online_n}
+    svc.trends, svc.trend_packs = make_trends(s, publisher)
+    if svc.trends is not None and svc.trend_packs is not None:
+        svc.trend_packs.adopt()
+    if svc.trend_packs is not None and svc.trend_packs.online is not None:
+        svc.prices.trends = {"block": svc.trend_packs.online, "n": svc.trend_packs.online_n}
     svc.trails = make_trails(s, publisher)
     if svc.trails is not None:
         svc.prices.trail = svc.trails.sign()
@@ -1405,6 +1448,18 @@ def make_charts(s: Settings, publisher: publish.Publisher) -> tuple[Charts | Non
     if s.charts and (s.publish_prices or publisher.sink.mode == "dry"):
         return Charts(s, folder / "run"), chart_files(publisher, folder, CHART_PACKS)
     return None, chart_files(publisher, folder, 0) if (folder / names_file(publisher.sink.mode)).is_file() else None
+
+
+def make_trends(s: Settings, publisher: publish.Publisher) -> tuple[Trends | None, Packs | None]:
+    """(what makes the alignment trends, their files); (None, files) = switched off, and the files of before must go"""
+    folder = Path(s.data_dir) / "trends"
+    if s.trends and (s.publish_scores or publisher.sink.mode == "dry"):
+        return Trends(s, folder / "run"), trend_files(publisher, folder, CHART_PACKS)
+    return None, trend_files(publisher, folder, 0) if (folder / names_file(publisher.sink.mode)).is_file() else None
+
+
+def trend_files(publisher: publish.Publisher, folder: Path, n: int) -> Packs:
+    return Packs(publisher, folder, n, time.time, top="trend", keep_s=CHART_KEEP_S)
 
 
 def chart_files(publisher: publish.Publisher, folder: Path, n: int) -> Packs:
@@ -1560,7 +1615,7 @@ def summary(svc: Service, out: Outcome) -> str:
 
 def cmd_check(s: Settings) -> int:
     print("This changes nothing and shows no key.", past.words())
-    print(f"rules {limits.mark()}, limits of the grades 1 to 5 (Owner cut lock 2 to 5):", *limits.lines(), sep="\n  ")
+    print(f"rules {limits.mark()}, limits of the grades, each as [grade, limit]:", *limits.lines(), sep="\n  ")
     if limits.fault:
         print(f"MISTAKE in the limits of the grades, so those above are used: {limits.fault}")
     return preflight.show(preflight.run(s, connect))
@@ -1620,6 +1675,12 @@ def cmd_small(s: Settings, command: str, rest: list[str]) -> int:
                 print("deleted:", chart_files(publisher, folder, 0).off(), "files of price charts")
             except publish.PublishError as e:
                 print(f"The page is off, but the price charts could not be deleted ({e}). Delete the folder chart on the store's page")
+                return 1
+        if (folder := Path(s.data_dir) / "trends").is_dir():
+            try:
+                print("deleted:", trend_files(publisher, folder, 0).off(), "files of the alignment trends")
+            except publish.PublishError as e:
+                print(f"The page is off, but the alignment trends could not be deleted ({e}). Delete the folder trend on the store's page")
                 return 1
         try:
             if n := TrailFiles(publisher, Path(s.data_dir) / "trail", time.time, False).off():

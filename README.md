@@ -34,16 +34,17 @@ Limits.
 | **Rug risk** | How far would the price fall if the owner side sold everything it can? |
 | **Owner flow** | Is the owner's alpha being sold? |
 | **Owner alpha lock** | How much alpha did the owner side and backers lock? |
-| **Owner cut lock** | Does the owner side lock the new alpha it earns? |
+| **Owner cut lock** | Does the owner side lock the new alpha it earns, within 30 days? |
 
-Each check gets a grade from 0 to 5. The score is the weakest one. Every score exists for 30 and for 180 days, and in two views:
+Each check gets a grade from 0 to 10. The score is the weakest one: 8 to 10 is Aligned, 5 to 7 Mixed, 0 to 4 At risk. Without locks a
+subnet has at most a 4, and only Rug risk or Owner flow can bring it below 4. Every score exists for 30 and for 180 days, and in two views:
 with Linked wallet tracing on or off. With Tracing on, wallets linked to the owner and large holders count too. With Tracing off, only the
 owner's wallets and backers count. Alpha that leaves the owner's wallets is followed either way, through any number of wallets, until it is
 sold: its sale counts in Owner flow. Alpha sent to a listed exchange counts as sold; what the owner pays a miner counts as sold in Core flow.
 
 ## Run it
 
-**State (December 2026):** the scoring code is that of release 0.2.18 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
+**State (January 2027):** the scoring code is that of release 0.2.19 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
 The short test ran through twice, on 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15 ([what came out](INSTALL.md#a-short-test-first)). The
 steps for the whole past ran one by one on 27 December, some of them with helper scripts and parts of them with earlier code
 ([what ran how](INSTALL.md#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet.
@@ -98,7 +99,8 @@ Paths are inside `src/dtao_live/`, except `rules/`.
 | Grades and the weakest check (10.4) | `rules/dc_rules.py`: `LADDER` (all limits), `check_grade`, `grade`; `score.py`: `final_grade`; limits of your own: `limits.py`; stored scores graded again: `regrade.py` |
 | Owner alpha lock (4.1) | `score.py`: `lock_check`; what a releasing lock still holds: `rules/dc_rules.py`: `lock_now` |
 | Rug risk (4.2, 10.27) | `score.py`: `rug_check`, `rug_pct`, `large_holders`; finding all holders near 10%: `holders.py` |
-| Owner cut and its lock (4.4, 10.8, 10.14) | `cut.py`: `owner_cut_lock`, `owner_locks`, `mined_parts`, `take_parts`; each day's parts: `cut_days.py` |
+| Owner cut (4.4, 10.8, 10.14) | `cut.py`: `owner_cut_lock`, `mined_parts`, `take_parts`; each day's parts: `cut_days.py` |
+| Owner cut lock: which lock counts for which alpha (10.32) | `cut_match.py`: `Match`; its rows, one a day: `cut.py`: `judged`, `_rows`; what was locked and what left a lock on each day: `lock_walk.py`: `Days` |
 | Owner flow (10.25) | `score.py`: `flow_check`, `net_pct` |
 | Core flow (10.25), shown but not graded | `cut.py`: `core_flow` |
 | The owner's alpha in other wallets, and its sales (10.3) | `ledger.py`: `walk`; a wallet's account: `Account`, one sale: `Sold`. A wallet with all its swapped keys (10.3.2): `one_wallet.py` |
@@ -111,6 +113,7 @@ Paths are inside `src/dtao_live/`, except `rules/`.
 | Signs that the owner controls a wallet (10.22) | `signs.py`: `repeat_transfers`, `first_tao`, `payment_router`; together: `detect_signs.py`: `controlled`, `routers_of` |
 | When a wallet belongs to another owner (10.22) | `detect_signs.py`: `shared` |
 | Who got the owner's alpha (10.3, 10.9) | `ledger.py`: `Ledger.accounts`, `Ledger.trail` (one `Hop` for each transfer), `way_to`; as a file: `trail_file.py` |
+| One value a day of each check, for the card Alignment trends of the site | `trends.py` |
 | What happens when an input can't be read (10.24) | `score.py`: `Missing`; `held.py` |
 | From events to purchases, sales and transfers | `db/codec.py`, `events.py` |
 
@@ -147,7 +150,7 @@ Paths are inside `src/dtao_live/`, except `rules/`.
   - 40 old proxy accounts that an earlier version wrongly counted as owner keys
     ([old_proxies.json](src/dtao_live/old_proxies.json)). This list can only take a link away.
   - The text of the rules speaks of one list (10.9, 10.23), the exchanges. It is frozen; these two lists are what the code has.
-- One file with facts from the chain comes with this repository: `owner_trail.json.xz`. For transfers up to block 9,818,417 it says what the
+- Three files with facts from the chain come with this repository. The first is `owner_trail.json.xz`. For transfers up to block 9,818,417 it says what the
   receiving wallet had mined in the 30 days before and whether it had a UID, so that your installation doesn't have to read all that anew. For
   subnets that changed their owner without a key swap it has what the former owner held and earned, and the 45 wallets linked to him, on 7
   subnets: SN3, 18, 20, 24, 72, 74 and 81. A search from today finds only the wallets of the present owner. The entries name subnet, wallet and
@@ -159,6 +162,14 @@ Paths are inside `src/dtao_live/`, except `rules/`.
   - For later blocks the test looks at the hotkeys the wallet owns at the transfer. After a hotkey swap on all subnets at once, or when a wallet gave
     up a hotkey, the old one is no longer on that list. If the wallet's only rewards of the 30 days before came with it, the answer is "no miner".
     No such case after a hotkey swap up to block 9,826,168. Hotkeys that were given up aren't stored, so we couldn't count those.
+- The second file is `day_rows.json.xz`: what each owner side earned, paid out and locked on each day from 28 May to 28 August 2026. It is for
+  installations from before release 0.2.19, which had deleted these days. A new installation works out its days itself. It takes from this
+  file only what former owners had in the days from 28 May to 30 June, on 8 subnets: SN3, 18, 20, 24, 39, 72, 74 and 81.
+- The third file is `trend_days.json.xz`: the values of the checks of each subnet at the end of each day from 14 August to 28 December 2026,
+  as the site worked them out. They fill the card Alignment trends and are in no score. Every later day comes from the scores of your
+  installation. `trends = false` in `config/config.toml` switches this off.
+- Owner cut lock looks at the window and the 30 days before it, but never further back than 28 May 2026, when locks came to the chain. Alpha
+  kept before that is old stock: a lock of it counts in Owner alpha lock, not here.
 - An address that is used again after its coldkey was swapped counts as part of the new key's wallet: for the owner's alpha, for miner pay and
   for the line of 10%. In the search for links it doesn't yet. An owner who pays the old address then isn't seen as paying the new key.
 - A miner that an owner pays again and again is a payment router only if it got 10% or more of what reached the subnet's miners in the

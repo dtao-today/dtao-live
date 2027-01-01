@@ -26,7 +26,7 @@ from .checks import REKEYED
 from .class_change import WAS, WAS_LOCK, as_before, class_before, lacking
 from .cut_days import AGAIN, NEW, Day, Events, Who, World, divided, edges, extend_day, make_day, outdated, piece_starts, uncovered, unpriced
 from .cut_gone import MARK, WAIT_S, Gone, StandIns, gone
-from .cut_reads import DAY, G0, LOCKS, STAKE, NotRead, Plan, Values, day_point, mids, parent_labels, read_plan, share_labels, subnet_labels, take_labels
+from .cut_reads import DAY, G0, LOCKS, STAKE, NotRead, Plan, Values, day_point, mids, parent_labels, read_plan, rows_from, share_labels, subnet_labels, take_labels
 from .ledger_feed import NOT_READ
 from .bundles import pairs_needed
 from .cut_values import read_stake_rows, read_wallet_locks
@@ -94,6 +94,13 @@ class DbEvents(Events):
         by = self._rows((S + "IncentiveAlphaEmittedToMiners",), a - 1, b - 1)
         rows = [r for n, rs in by.items() if n is not None and n % 4096 == netuid for r in rs]
         return sum(int(x) for r in rows for x in (r.extra or {})["emissions"]) if rows else None
+
+    def rewards(self, netuid: int, a: int, b: int) -> Sequence[tuple[int, Sequence[int]]]:
+        by = self._rows((S + "IncentiveAlphaEmittedToMiners",), a - 1, b - 1)
+        return [(r.block, [int(x) for x in (r.extra or {})["emissions"]]) for n in (netuid, 4096 + netuid) for r in by.get(n, ())]
+
+    def registered(self, netuid: int, a: int, b: int) -> Sequence[tuple[int, int, str]]:
+        return [(r.block, int((r.extra or {})["uid"]), address(r.hk)) for r in self._rows((S + "NeuronRegistered",), a, b).get(netuid, ()) if r.hk]
 
     def epochs(self, netuid: int, a: int, b: int) -> Sequence[int]:
         by = self._rows((S + "IncentiveAlphaEmittedToMiners",), a, b)
@@ -279,7 +286,7 @@ class DailyChecks:
                 self.no_read[a] = self.no_read.get(a, 0) + 1
         new += again
         whole = {x[:2] for x in new}                                # the hours stopped inside a day: what they had of it must not come after the whole day
-        late = [(s, p.from_block, p.to_block) for s in sids for p in self._late(w, s, start[s] or 0, d) if (s, p.from_block) not in whole]
+        late = [(s, p.from_block, p.to_block) for s in sids for p in self._late(w, s, rows_from(start[s] or 0) - DAY, d) if (s, p.from_block) not in whole]
         self.note = f"day point {d}: reading ({len(new)} days, {len(late)} again)"
         if not self._open_days(w, {s: [x for x in new if x[0] == s] for s in sids}, {x for s, a, b in new for x in (a, b) if x != w.born.get(s.netuid)} | {d}, go_on):
             return False

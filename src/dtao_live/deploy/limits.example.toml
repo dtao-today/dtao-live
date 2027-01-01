@@ -1,9 +1,12 @@
 # config/limits.toml: the limits of the grades, if you want others than those of the release. A check without a line keeps the built-in ones.
+# Each line has pairs [grade, limit], from the lowest grade to the highest. These are the built-in ones, in percent:
 #
-#   owner_flow = [GRADE1, GRADE2, GRADE3, GRADE4, GRADE5]          in percent, with a minus; at least so much
-#   rug_risk = [GRADE1, ..., GRADE5]                               in percent; the drop has to be smaller
-#   owner_alpha_lock = [GRADE1, ..., GRADE5]                       in percent; at least so much
-#   owner_cut_lock = [GRADE2, ..., GRADE5]                         in percent; at least so much. Grade 1 is everything below
+#   rug_risk = [[1, 80], [2, 66], [3, 50], [4, 33], [5, 25], [6, 20], [7, 15], [8, 10], [9, 5], [10, 3]]
+#   owner_flow = [[1, -50], [2, -30], [3, -20], [4, -15], [5, -10], [7, -5], [8, -3], [9, -1], [10, 0]]
+#   owner_alpha_lock = [[5, 3], [7, 5], [8, 10], [9, 15], [10, 20]]
+#   owner_cut_lock = [[5, 25], [7, 50], [8, 75], [9, 90], [10, 95]]
 #
-# "docker/dtao.sh check" prints the limits in force in this form, to copy a line from. After a change: docker/dtao.sh check, then docker/dtao.sh restart. The grades, also
-# of the scores that are stored, follow with the next score. With a mistake in this file the service goes on with the limits it had before and sends a message that names the line.
+# Rug risk has to be under the limit, the others at least so much. Below the first limit: grade 0, for the two locks grade 4.
+# To change a limit: copy its line without the #, change the second number of a pair and leave the grades. Then: docker/dtao.sh check, and docker/dtao.sh restart. The grades, also of
+# the scores that are stored, follow with the next score. "docker/dtao.sh check" prints the limits in force in this form.
+# With a mistake in this file the service goes on with the limits it had before and sends a message that names the line. Lines from before 0.2.19 (five numbers) are such a mistake.

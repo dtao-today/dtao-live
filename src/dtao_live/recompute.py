@@ -82,12 +82,12 @@ def listed(rows: Iterable[Sequence[str]]) -> list[tuple[str, str]]:
 
 def amount(check: str, part: str, x: float) -> str:
     """a part of a check in words: with its unit. The parts of Owner alpha lock are kept in rao, all others in whole alpha or TAO"""
-    if part == "nothing_kept":
+    if part in ("nothing_kept", "nothing_due"):
         return "yes"
     if part.startswith("grade_"):
         return f"{x:.0f}"
-    if part == "days" or part.endswith("_pct"):
-        return f"{x:,.2f} {'days' if part == 'days' else '%'}"
+    if part.endswith(("days", "_pct")):
+        return f"{x:,.2f} {'%' if part.endswith('_pct') else 'days'}"
     if check in ("Owner flow", "Core flow") or part in ("tao", "tao_in", "borrowed_tao"):
         return f"{x:,.4f} TAO"
     return f"{x / RAO if check == 'Owner alpha lock' else x:,.4f} alpha"

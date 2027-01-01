@@ -8,6 +8,7 @@ What cannot be worked out is None with the reason in `gaps`, never 0. Every loop
 from __future__ import annotations
 
 import bisect
+import math
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
@@ -21,6 +22,7 @@ from .cut_trim import HOURS, trim_day
 from .old_keys import former_keys, held_at, lock_acts
 from .model import RAO, Cls, DayPart, Kind, Member, Move, SubnetId
 
+Rewards = list[tuple[int, C.Mechanism]]         # payout by payout: (block, alpha per UID with its holders of that block)
 ZERO = C.ZERO
 MARK = "router_contract"                         # router_contract:<ck> = 1 on a day that was made with it as a payout contract
 AGAIN = "payouts_again"                          # = 1 on a stored day whose payouts are to be worked out again (paid_miners.py)
@@ -73,6 +75,8 @@ class Events(Protocol):
     def swaps(self) -> Sequence[tuple[int, str, str]]: ...
     def burned(self, netuid: int, a: int, b: int) -> Sequence[tuple[str, int]]: ...                                # (coldkey, alpha) of AlphaBurned / AlphaRecycled
     def emitted(self, netuid: int, a: int, b: int) -> int | None: ...                                              # alpha to miners in [a, b), every mechanism
+    def rewards(self, netuid: int, a: int, b: int) -> Sequence[tuple[int, Sequence[int]]]: ...                    # (block, alpha per UID) of every payout to miners in [a, b), both mechanisms
+    def registered(self, netuid: int, a: int, b: int) -> Sequence[tuple[int, int, str]]: ...                       # (block, UID, hotkey) of the registrations in (a, b]
     def epochs(self, netuid: int, a: int, b: int) -> Sequence[int]: ...                                            # blocks of its epochs in (a, b]
     def lock_events(self, netuid: int, wallets: Iterable[str], a: int, b: int) -> Sequence[C.LockEvent]: ...       # add, unlock, mode, move between own hotkeys
     def transfer_tao(self, m: Move) -> Sequence[float]: ...                                                        # TAO values the chain wrote for this transfer
@@ -226,20 +230,38 @@ class Day:
         part = [y / C.U16 for y in split] if len(split) == n else [1 / n] * n
         return [C.Mechanism(part[0], first, uids), C.Mechanism(part[1], self.v.vector(x, f"INC|{4096 + self.nu}"), uids)]
 
-    def incentive(self, block: int) -> tuple[float, dict[int, float]]:
-        """(the part of the miner slot that is paid out: a mechanism without incentive pays nobody, UID -> its share of what is paid)"""
-        ms = [(m.share, sum(m.incentive), m.incentive) for m in self.mechanisms({}, block)]
-        paid = sum(s for s, total, _i in ms if total)
-        out: Counter[int] = Counter()
-        for s, total, inc in ms:
-            for u, i in enumerate(inc):
-                if i and s:
-                    out[u] += s / paid * i / total
-        return paid, dict(out)
+    def rewards(self) -> Rewards:
+        """what the chain itself says it paid each UID, epoch by epoch, with who held the UID then. The incentive at a point of the day is a sample: a miner that wins an epoch, falls or
+        registers between two points is missed by it. Nothing for a day whose events we do not have"""
+        nu, first = self.nu, day_point(self.a)
+        paid = self.w.events.rewards(nu, first, min(first + DAY, self.b))
+        uids = self.uids() if paid else {}
+        new = sorted(self.w.events.registered(nu, self.a, self.b)) if paid else []
+        owner = {hk: ck for x in (self.a, self.b) for ck in sorted(self.who.everyone) for hk in self.v.owned(x, ck)} if new else {}
+        out: Rewards = []
+        for block, alpha in sorted(paid, key=lambda x: x[0]):
+            while new and new[0][0] < block:                                                            # an epoch runs before the calls of its block
+                _x, uid, hk = new.pop(0)
+                uids = {**uids, uid: (hk, owner.get(hk))}
+            out.append((block, C.Mechanism(float(sum(alpha)), alpha, uids)))
+        return out
 
-    def mined(self, emitted: float) -> C.Parts:
-        ms = self.mechanisms(self.uids())
-        return C.mined_parts(ms, emitted, self.v.account(self.a, f"SOH|{self.nu}"), self.v.account(self.a, f"SO|{self.nu}")) | {"mined_linked": 1}
+    def mined(self, emitted: float, rewards: Rewards | None = None) -> C.Parts:
+        paid = [m for _b, m in (self.rewards() if rewards is None else rewards)]
+        return C.mined_parts(paid or self.mechanisms(self.uids()), emitted, self.v.account(self.a, f"SOH|{self.nu}"), self.v.account(self.a, f"SO|{self.nu}")) | {"mined_linked": 2 if paid else 1}
+
+    def shares(self, x: int, y: int, rewards: Rewards, block: int) -> Counter[str]:
+        """inc:<ck> and inc_owner_hotkey of what miners were paid in [x, y); without an epoch in it by the incentive at `block`"""
+        own, out = self.v.account(self.a, f"SOH|{self.nu}"), Counter[str]()
+        ms = [m for b, m in rewards if x <= b < y and m.share] or [m for m in self.mechanisms(self.uids(), block) if m.share and sum(m.incentive)]
+        whole = sum(m.share for m in ms)
+        for m in ms:
+            total = sum(m.incentive)
+            for u, i in enumerate(m.incentive):
+                if i:
+                    hk, ck = m.uids.get(u, (None, None))
+                    out["inc_owner_hotkey" if hk is not None and hk == own else f"inc:{ck}"] += m.share / whole * i / total
+        return out
 
     # ---------------------------------------------------------------- validator take
     def looked(self) -> list[int]:
@@ -513,13 +535,13 @@ class Day:
         if self.a not in at or self.b not in at:
             self.gap(f"pool of SN{self.nu} at {self.a} or {self.b}")
             return out
-        uids, own = self.uids(), self.v.account(self.a, f"SOH|{self.nu}")
         try:
             slots = self.slots()
         except NotRead:                                        # make_day names it
             return out
         try:
-            paid = {x: self.incentive(x) for x in at[:-1]}
+            rewards = self.rewards()
+            paid = {x: (sum(m.share for m in self.mechanisms({}, x) if sum(m.incentive)), self.shares(x, y, rewards, x)) for x, y in zip(at, at[1:], strict=False)}      # a mechanism without incentive pays nobody
         except NotRead as why:
             self.gap(why)
             return out
@@ -528,11 +550,7 @@ class Day:
             p = (self._price_at(x) + self._price_at(y)) / 2
             buys += (self.v.num(y, f"PA|{self.nu}") - self.v.num(x, f"PA|{self.nu}")) * p
             end = f"@{n}" if n else ""
-            part, inc = paid[x]
-            shares = Counter[str]()
-            for u, i in inc.items():
-                hk, ck = uids.get(u, (None, None))
-                shares["inc_owner_hotkey" if hk is not None and hk == own else f"inc:{ck}"] += i
+            part, shares = paid[x]
             issued = (self.v.num(x, f"AO|{self.nu}") + self.v.num(y, f"AO|{self.nu}")) / 2 * (y - x)
             out |= {f"miner_tao{end}": issued * C.mean_weights(slots, x, y)[4] / C.U64 * p * part, f"inc_owner_hotkey{end}": shares.pop("inc_owner_hotkey", 0.0),
                     f"withheld{end}": (self.v.num(x, f"MB|{self.nu}") + self.v.num(y, f"MB|{self.nu}")) / 2 / 2**32}
@@ -714,25 +732,28 @@ def extend_day(w: World, old: DayPart) -> DayPart:
 
 def _more_miners(d: Day, p: Mapping[str, float | int | None], new: frozenset[str]) -> C.Parts:
     """mined alpha and incentive shares of the new wallets. A wallet whose UIDs were read when it was a paid one has its mined alpha already; where the UIDs say otherwise, they are
-    right: up to release 0.2.13 a few days had rewards of the second mechanism under the name of another wallet. Each piece of the day has the shares of its own start; where those were not read, of the day's."""
+    right: up to release 0.2.13 a few days had rewards of the second mechanism under the name of another wallet. A day is worked out in one way only: from the payout events when it was made from them
+    (since 0.2.19), else each piece has the shares of its own start, and where those were not read, of the day's. In no case do the wallets get more than was mined."""
     if (mined := p.get("mined")) is None:
         return {}
-    got = _try(d, d.mined, mined)
+    rewards = _try(d, d.rewards) or [] if p.get("mined_linked") == 2 else []
+    if not math.isclose(sum(m.share for _b, m in rewards), mined, rel_tol=1e-9):
+        rewards = []
+    got = _try(d, d.mined, mined, rewards)
     if got is None:
         return {"mined": None}
     add = {k: got.get(k) or 0.0 for ck in sorted(new) if got.get(k := f"mined:{ck}") or k in p}
     others = sum(x or 0.0 for k, x in p.items() if k.startswith("mined:") and k not in add)
+    if (total := sum(add.values())) > (room := max(mined - others, 0.0)):                      # the events of the day are not here any more, or an older release added a wallet in between
+        add = {k: x * room / total for k, x in add.items()}
     unknown = (p.get("mined_unknown") or 0.0) - (sum(add.values()) - sum(p.get(k) or 0.0 for k in add))
     out: C.Parts = add | {"mined_unknown": max(min(unknown, mined - others - sum(add.values())), 0.0)}
-    uids, own, pieces = d.uids(), d.v.account(d.a, f"SOH|{d.nu}"), int(p.get("pieces") or 1)
+    pieces = int(p.get("pieces") or 1)
     starts = piece_starts(d.a, d.b, pieces)
-    for n in range(pieces):
-        at = starts[n] if all(d.v.has(starts[n], lb) for lb in share_labels(d.nu)) else d.a
-        _part, inc = d.incentive(at)
-        for u, (hk, ck) in uids.items():
-            if ck in new and hk != own and inc.get(u):
-                name = f"inc:{ck}@{n}" if n else f"inc:{ck}"
-                out[name] = (out.get(name) or 0.0) + inc[u]
+    for n, (x, y) in enumerate(zip(starts, [*starts[1:], d.b], strict=True)):
+        at = x if all(d.v.has(x, lb) for lb in share_labels(d.nu)) else d.a
+        got = d.shares(x, y if y > x else d.b, rewards, at)
+        out |= {f"inc:{ck}@{n}" if n else f"inc:{ck}": s for ck in sorted(new) if (s := got.get(f"inc:{ck}"))}
     return out
 
 

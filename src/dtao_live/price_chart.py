@@ -230,6 +230,10 @@ class Charts:
         self._run, self._hour = (p, block, self.clock()), block // HOUR
         return True
 
+    @property
+    def running(self) -> bool:
+        return self._run is not None
+
     def ready(self) -> Made | None:
         if self._run is None:
             return None

@@ -12,6 +12,7 @@ Doc = dict[str, Any]
 NOT_SCORED = "Not scored"
 NEXT = "The value comes with the next one."
 DAYS = "some days of this window are not read yet"            # publish.REASONS of the service names it
+LATER = "The value could not be read just now. It comes with a later update."
 SAID = {
     "a wallet is still being checked": "A wallet is being checked. The value comes when that is done.",
     "the owner changed inside this window": "The subnet changed owner in this period, so there is no value.",
@@ -25,7 +26,8 @@ SAID = {
     "new subnet": "New subnets have no score yet.",
     DAYS: "Some days of this period are still being read. The value comes when that is done.",
     "an open long of a kind we do not count yet": "An open loan here is of a new kind. We don't know yet whose alpha it is, so there is no value.",
-    "not available at this block": "The value could not be read just now. It comes with a later update.",
+    "the locks of a wallet do not add up": LATER,
+    "not available at this block": LATER,
 }
 BY_RULE = ("the owner changed inside this window", "not trading yet", "no new alpha in this window", "under 1% of new alpha is kept as owner cut", "new subnet")
 ONLY_CUT = "Owner cut lock has no value here, and without it we cannot give a score."        # HINTS.UI["unscored_nc"]

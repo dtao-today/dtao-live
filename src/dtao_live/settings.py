@@ -47,7 +47,7 @@ class Settings:
     publish_mode: str = "dry"          # dry = files in publish_dir; blob = Vercel Blob
     publish_prices: bool = False
     publish_scores: bool = False
-    publish_details: bool = False      # sn/<netuid>.json, the live subnet pages; up to 1,000,000 uploads a month (about 5 dollars)
+    publish_details: bool = False      # sn/<netuid>.json, the live subnet pages; up to 2,000,000 uploads a month (at most 10 dollars), see uploads_month
     publish_dir: str = "/data/out"
     blob_api: str = "https://vercel.com/api/blob"
     live_min_s: int = 60               # live.json never more often than this: up to 43,200 uploads a month
@@ -59,6 +59,7 @@ class Settings:
     packs: int = 0                     # [8..30] the subnet files in so many packs, all new every pack_every_s (packs.py); 0 = single files, the older way. The site must know them first
     publish_trail: bool = True         # trail/<netuid>-<version>.json, the whole trail of the owner's alpha for the tracing page; goes with publish_scores
     charts: bool = False               # price charts of the subnet pages and the table, new every hour (price_chart.py)
+    trends: bool = True                # the values of every day for the card "Alignment trends", new once a day (trends.py); goes with publish_scores. A site that does not know them ignores them
     owner_positions: bool = False      # the open longs and shorts of the owner side in the subnet files (owner_positions.py). The site must know them first
     subnet_names: bool = True          # the chain's name of each subnet in live.json (names.py). A site that does not know the field ignores it
     pack_every_s: int = 60             # [60..900] 15 packs a minute are 657,000 uploads a month

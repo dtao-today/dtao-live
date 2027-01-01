@@ -9,8 +9,9 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from . import old_proxies
+from . import day_rows, old_proxies
 from .bundles import Reads
+from .cut_reads import DAY, rows_from
 from .db.codec import Row, decode, pubkey
 from .db.points import Points
 from .db.store import EventStore
@@ -442,14 +443,14 @@ class PgSource(Source):
         return [] if self.trail is None else self.trail.changes(sid, block, self._subnets)
 
     def former_days(self, sid: SubnetId) -> Sequence[DayPart]:
-        return () if self.trail is None else self.trail.trail.former.get(sid, ())
+        return () if self.trail is None else (*day_rows.former().get(sid, ()), *self.trail.trail.former.get(sid, ()))
 
     def bundle(self, sid: SubnetId, block: int, days: bool = False) -> Bundle:
         """`block` must be a score block: its chain reads are stored (service.py reads them first). days: with the day parts, which only a day point has
         up to its end (cut_live.py)"""
         reads = self.reads(block)
         starts = [per[str(sid.netuid)] for per in reads.doc["starts"].values() if per.get(str(sid.netuid)) is not None]
-        parts = self.points.day_parts(sid, min(starts, default=sid.reg_block), block) if days else ()
+        parts = self.points.day_parts(sid, rows_from(min(starts, default=sid.reg_block)) - DAY, block) if days else ()
         b = reads.bundle(sid, self.members(sid, block), [(s.block, s.old, s.new) for s in self.swaps(block)], self.moves, parts)
         b.lock_life = self.locks.life(sid, block, self.subnets(block))
         if self.trail is not None:

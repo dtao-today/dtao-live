@@ -83,13 +83,13 @@ WHO = Member(SID, CTRL, Cls.PENDING, B - 5000)
 def test_06_a_pending_link_blocks_the_grade_because_it_can_change_the_cut_lock() -> None:
     b = bundle([key(), WHO], [wallet(KEY, 20_000, 20_000), wallet(CTRL, 0)])
     assert score(b, OPEN)[View.L30].grade is None
-    assert score(b, OPEN)[View.K30].grade == 5
+    assert score(b, OPEN)[View.K30].grade == 10
     asked = []
 
     def cut_of(x, view):
         asked.append((view, CTRL in sets_of(x).side))
         return CheckValue(100.0, 5)
-    assert score(b, OPEN, cut_of=cut_of)[View.L30].grade == 5
+    assert score(b, OPEN, cut_of=cut_of)[View.L30].grade == 10
     assert {side for v, side in asked if v is View.L30} == {True, False}
     assert score(b, OPEN, cut_of=lambda x, v: CheckValue(100.0 if CTRL in sets_of(x).side else 0.0, None))[View.L30].grade is None
 

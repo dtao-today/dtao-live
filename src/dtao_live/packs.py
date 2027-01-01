@@ -39,7 +39,7 @@ TELL_S = 3600                                   # so long nothing could be delet
 AGAIN_S = 60                                    # between two tries after a failure, and between two looks at prices.json
 MOST = 200                                      # files deleted in one go
 PASS = 1000                                     # and in one pass, about 30 s: the scores and the watcher of hanging programs wait for it
-SIGNS = {"sn": "packs", "chart": "charts"}       # how prices.json calls the files of these folders
+SIGNS = {"sn": "packs", "chart": "charts", "trend": "trends"}       # how prices.json calls the files of these folders
 TOP = "sn"                                      # the subnet pages; the price charts have a folder and a list of their own (price_chart.py)
 NAME = re.compile(r"[a-z]+/(\d+)-(\d+)\.bin")
 

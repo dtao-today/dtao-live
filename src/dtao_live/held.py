@@ -11,7 +11,8 @@ Not held:
   the pool was not read              there is no price either; the next cycle reads it again
   a new subnet's check               it has no score, but its last values of the last two hours stay in place of a check that could not be read
 
-There is no time limit: the last settled score stays, with the date it is from, until there is a new one, also one made with other rules than those of today.
+There is no time limit: the last settled score stays, with the date it is from, until there is a new one. Only Owner cut lock of the rules before 8.1 is
+never shown again (regrade.py): a score that needs it does not stand.
 Its grades follow the limits in force (regrade.py), so that a value, its grade and the hint beside it always agree. When such a score needs a check it does not have, it does not stand any more."""
 from __future__ import annotations
 
@@ -165,12 +166,12 @@ def _checks(out: Shown, block: int, r: Result, store: Store, unrated: bool = Fal
     for k in CHECKS:
         c: CheckValue = getattr(r, k)
         if c.value is None and not by_rule(c.why_null) and (old := store.last_with(r.sid, r.view, r.block, k, unrated)) is not None \
-                and not (unrated and block - old.block > YOUNG_MAX):
+                and not (unrated and block - old.block > YOUNG_MAX) and getattr(now := graded_now(old), k).value is not None:               # Owner cut lock of older rules is none of today
             out.used.add(old.block)
             had = out.held.get((r.sid, r.view))
             out.held[r.sid, r.view] = Held((*(had.what if had else ()), k), min(old.block, had.block if had else old.block), had.why if had else public(c.why_null))
             out.raw.setdefault((r.sid, r.view), c.why_null or "")
-            r = replace(r, **{k: getattr(graded_now(old), k)})
+            r = replace(r, **{k: getattr(now, k)})
     return r
 
 

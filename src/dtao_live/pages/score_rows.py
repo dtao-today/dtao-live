@@ -9,6 +9,7 @@ from typing import Any
 
 from ..limits import mark
 from ..model import BLOCKS_PER_DAY, RAO, View
+from ..regrade import not_judged
 from ..score import RULES, rug_pct
 from . import scaling
 from .inputs import circulating, supply
@@ -18,7 +19,6 @@ Doc = dict[str, Any]
 CHECKS = (("size", "lock"), ("rug", "rug"), ("nc", "cut"), ("imp", "flow"))      # name on the page data, field of Result
 SIDE = ("owner_key", "controlled")
 GOT = ("from_owner", "former_owner")               # set A of the rules: wallets outside the owner side with alpha from the owner (10.3), and those of a former owner (10.16)
-SHOWN = 0.005                                                                    # %, half of the last decimal the page shows
 BLOCKED = {"size": "size", "rug": "rug", "nc": "received_locked", "imp": "impact"}
 TAKE_PARTS = {"cut": "owner_slot", "router": "router_mining", "self_mine": "self_mining", "validator": "validator_take"}
 
@@ -79,8 +79,8 @@ def values(res: Doc, c: Ctx) -> Doc:
     flow, cut = res["flow"], res["cut"]
     window = flow["value"] if c.days == 30 else flow["parts"].get("window_pct") if flow["value"] is not None else None
     v: Doc = {"size": res["lock"]["value"], "rug": res["rug"]["value"], "nc": cut["value"], "imp": window, "imp_raw": window}
-    if window is not None and abs(window) < SHOWN:
-        v["imp"] = v["imp_raw"] = 0.0                               # the page then prints the sign of the net TAO, "+0.00%", never a bare 0%
+    if window is not None and abs(window) < RULES.DUST:
+        v["imp"] = v["imp_raw"] = 0.0
     if c.days == 180 and scaling.scaled(c.used, c.young, c.traded):
         v["imp_monthly"] = flow["value"]
     if not c.traded:
@@ -88,6 +88,9 @@ def values(res: Doc, c: Ctx) -> Doc:
     elif cut["parts"].get("nothing_kept"):
         v["nothing_kept"] = True
         v["nc"], v["nc_null_reason"] = None, RULES.NOTHING_KEPT_REASON
+    elif cut["parts"].get("nothing_due"):
+        v["nothing_due"] = True
+        v["nc"], v["nc_null_reason"] = None, RULES.NOTHING_DUE_REASON
     elif cut["value"] is None:
         v["nc_null_reason"] = cut["why_null"] or "no value"
     return v
@@ -99,13 +102,15 @@ def check_grades(res: Doc, traded: bool = True, plain: float | None = None) -> D
     if plain is not None:
         g["imp"] = RULES.check_grade("imp", plain)
     if res["cut"]["parts"].get("nothing_kept") or not traded:
-        g["nc"], g["nc_label"] = 5, "nothing kept"
+        g["nc"], g["nc_label"] = RULES.BEST, "nothing kept"
+    elif res["cut"]["parts"].get("nothing_due"):
+        g["nc"], g["nc_label"] = RULES.BEST, "nothing due"
     return g
 
 
 def next_blocked_by(grade: int | None, res: Doc) -> list[str]:
-    """the checks that stand below the next grade; a grade of 5 or no grade has none"""
-    if grade is None or grade >= 5:
+    """the checks that stand below the next grade; the best grade or none has none"""
+    if grade is None or grade >= RULES.BEST:
         return []
     g = check_grades(res)
     return [BLOCKED[k] for k, _ in CHECKS if g[k] is not None and g[k] < grade + 1]
@@ -122,7 +127,7 @@ def rug_without_unpaid(res: Doc, got: frozenset[str]) -> tuple[float | None, flo
     owed = [p.get(k, 0.0) - total(away, k) / RAO for k in ("borrowed_tao", "lent_alpha")]
     value = rug_pct(p["alpha_in"], p["unlocked"] - loose, p.get("tao_in", 0.0), *(max(x, 0.0) for x in owed))
     nums = {"size": res["lock"]["value"], "rug": value, "nc": res["cut"]["value"], "imp": res["flow"]["value"],
-            "nothing_kept": bool(res["cut"]["parts"].get("nothing_kept"))}
+            "nothing_kept": not_judged(res["cut"]["parts"])}
     return value, loose, RULES.grade(nums) if res["grade"] is not None else None
 
 
@@ -184,9 +189,9 @@ def unlock_schedule(res: Doc) -> Doc:
 
 
 def unread_cut(res: Doc, c: Ctx) -> str | None:
-    """why the Owner cut has no value; None when it has one, nothing was kept, or trading is not open. Without it the page says 'nothing kept'"""
+    """why the Owner cut has no value; None when it has one, is not judged, or trading is not open. Without it the page says 'nothing kept'"""
     cut = res["cut"]
-    if cut["value"] is not None or cut["parts"].get("nothing_kept") or not c.traded:
+    if cut["value"] is not None or not_judged(cut["parts"]) or not c.traded:
         return None
     return cut["why_null"] or "no value"
 
@@ -201,8 +206,6 @@ def take(res: Doc, c: Ctx) -> Doc:
     out: Doc = {k: share(name) for k, name in TAKE_PARTS.items()}
     known = e > 0 and all(v is not None for v in out.values())
     net = max(p["net_kept"], 0.0) if known and p.get("net_kept") is not None else None
-    nc = None if p.get("nothing_kept") else res["cut"]["value"]
-    locked = None if net is None else net * (nc or 0.0) / 100
     gamma = res["flow"]["parts"].get("gamma_out_alpha")
     out |= {
         "cut_setting": c.cut_setting, "e_alpha_window": e, "gross_total": math.fsum(v or 0.0 for v in out.values()) if known else None,
@@ -211,11 +214,12 @@ def take(res: Doc, c: Ctx) -> Doc:
         "paid_out_router": share("router_paid"), "paid_out_router_alpha": p.get("router_paid"), "paid_out_payroll": share("payroll"),
         "paid_out_payroll_alpha": p.get("payroll"), "recycled": share("recycled"), "recycled_alpha": p.get("recycled"),
         "recycled_alpha_counted": p.get("recycled"), "net_real": share_of(net, e), "total": share_of(net, e),
-        "split_locked_alpha": locked, "split_unlocked_alpha": None if net is None else net - (locked or 0.0),
-        "split_locked_pct": _pct(locked, e), "split_unlocked_pct": _pct(None if net is None else net - (locked or 0.0), e),
         "not_measured_reason": unread_cut(res, c)}
     if p.get("nothing_kept"):
         out["noise_floor_applied"] = True
+    if p.get("nothing_due"):
+        out["nothing_due"] = True
+    out |= {k: p[k] for k in DUE_PARTS if p.get(k) is not None}
     out |= {f"{k}_alpha": p[k] for k in FORMER_PARTS if p.get(k)}
     return out | as_of(res["cut"], c)
 
@@ -230,6 +234,8 @@ def share_of(x: float | None, e: float) -> float | None:
     return None if x is None or not e else x / e
 
 
+DUE_PARTS = ("kept_due", "locked", "not_locked", "not_due", "period_kept", "period_new_alpha", "period_days")          # what Owner cut lock is made of, in alpha (rules 8.1): kept_due = locked + not_locked. The two sums
+#   decide "0% cut": it is when their ratio is under 1%
 FORMER_PARTS = ("lock_release_former_owner", "new_locks_former_owner")      # after a change of owner without a key swap: what of these two is the former owner's (rules 10.17)
 
 

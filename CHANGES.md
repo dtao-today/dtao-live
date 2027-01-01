@@ -1,14 +1,52 @@
 # Differences from the backend of dtao.today
 
-The backend of the site, release 0.2.18, has the same code for rules, scores, chain reads, events and the service as this repository,
+The backend of the site, release 0.2.19, has the same code for rules, scores, chain reads, events and the service as this repository,
 together with the parts that belong to the site alone. The differences:
 
 - **Installation:** `bootstrap.py` makes the whole past from public sources, and `docker/` runs everything in containers. The
   lists of miners are made on your machine and not shipped.
 - **Added:** `sqd.py`, `recompute.py`, `report.py`, the local page, a limit for requests a second (`calls_s`), and the short test
   (`past.py`, `docker/dtao.sh start --short`).
+- **The step "days" of `bootstrap.py` works out 210 days,** because Owner cut lock looks 30 days further back since rules 8.1. The site took the days it lacked from a
+  file. This repository has the file too (`day_rows.json.xz`), for installations from before; while a new past is made it isn't used.
+  For the oldest of these days the program has three more things to do. It works out what miners earned from the new alpha and the weights, where the chain has no payout event yet, and
+  the epochs of a subnet with a short tempo (SN1) from the chain's count (`bootstrap.py`: `OldEvents`, `short_epochs`). It reads a stake share that the chain hadn't moved yet from the older map (`cut_reads.py`).
 - **Removed:** unused code for manual decisions, since all links come from the rules. Also the page builder and the design of the
   site, and the installer of its host.
+
+## Release 0.2.19, January 2027
+
+In the scoring code (rule book 8.1):
+
+- **The score goes from 0 to 10** (10.4). Each check has its own table of limits, and the score is the weakest check, as before. 8 to 10 is Aligned, 5 to 7
+  Mixed, 0 to 4 At risk. Without locks a subnet has at most a 4; only Rug risk or Owner flow can bring it lower. All limits stand in
+  `rules/dc_rules.py`: `LADDER`.
+- **Owner cut lock has a new rule** (10.32, `cut_match.py`). A lock counts only for alpha the owner side kept before it, and the owner side has 30 days to lock what it
+  keeps. What an unlock or a releasing lock frees is open again. The value looks at the window and the 30 days before it. On many subnets it is another number than before.
+  "Not due" is new: nothing is locked yet, and nothing that was kept is 30 days old. Like "0% cut" it isn't judged and doesn't lower the score. The other three checks keep their values.
+- **A missing value:** when the value of a check isn't known, a 0 stays only when Rug risk is 80% or more or Owner flow is below −50%. Otherwise the subnet has no score until the value is known.
+- **What miners earned on a new day comes from the chain's payout events,** payout by payout, with the wallet that held the UID then. Before, own mining in Owner cut lock used the
+  incentive at the start of the day, and Core flow the incentive at four points of it. Days that are stored already stay as they are.
+- **The kind of a lock after a coldkey swap,** permanent or releasing, was wrong on two stored days, because a node gave an empty answer (SN66 and SN112). Such an answer isn't
+  taken any more, and the service corrects such days at its start.
+- **Numbers on the page have up to three decimals** where a value would otherwise seem to have reached a limit that it hasn't, or would show as 0. A value that can't exist yet,
+  because the subnet doesn't trade, is a "–".
+
+In the service:
+
+- **Alignment trends:** once a day the service stores one value of each check for each subnet (`trends.py`) and writes them to the folder `trend/`. The site shows them on the
+  subnet pages; the local page doesn't. The days from 14 August to 28 December 2026 come with the release. A later day is the first score after midnight UTC, up to 6:00. A day
+  without one is a gap. It works for some minutes a day beside the scores and asks no node. `trends = false` switches it off.
+- **The limits in `config/limits.toml` have another form:** pairs of grade and limit. The grades themselves are fixed. A line with five numbers, from before, isn't used: the log names it, and the limits of the release count.
+- **Days are kept for 212 days** instead of 181.
+- **An installation from before:** `git pull`, then `docker/dtao.sh start`. This changes the table of the scores, which takes 0 to 10 now, and makes a small new table. Then:
+  - **The scores wait once,** until Owner cut lock of every subnet is worked out by the new rule. On the site that took about 15 minutes. Until then the last scores stay, with their time.
+    An Owner cut lock of the older rules is never shown as one of the new. A subnet whose new value can't be made has no score until it can.
+  - **The days the older version has deleted come with the release** (`day_rows.json.xz`, 28 May to 28 August 2026). This fits until about 27 February 2027. Later: `docker/dtao.sh remove`, then `start`.
+  - **If its past isn't finished yet** (`start` has not come to its end once): `docker/dtao.sh remove`, then `start`. The older version read some kinds of events for 200 days only.
+  - **There is no way back** to 0.2.18 on the same database in this repository. If you may want one, copy the database first.
+- **Not tested:** the update of an installation in containers, and the 30 more days of the step "days" on the real chain. The step itself is tested on a small made-up chain. The miners' part and the
+  epochs of SN1 agree with values that we had read from the chain for some of these days.
 
 ## Release 0.2.18, December 2026
 

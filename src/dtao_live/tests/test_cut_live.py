@@ -2,6 +2,7 @@
 with the kept values. """
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -15,6 +16,7 @@ from dtao_live import reads
 from dtao_live import service as SV
 from dtao_live.cut_days import Who
 from dtao_live.cut_live import DailyChecks, DbEvents, covers_of
+from dtao_live import cut_values as CV
 from dtao_live.cut_values import read_wallet_locks
 from dtao_live.db.codec import encode
 from dtao_live.db.store import EVENTS_AGAIN
@@ -128,7 +130,7 @@ def test_a_day_point_gives_both_checks_and_the_cycle_uses_them(w):
     assert f"mined:{owner}" not in p and p["mined_unknown"] == pytest.approx(300 * RAO, rel=1e-3) and p[f"take:{owner}"] > 0 and p["pieces"] == 3        # 9,770,609, 9,772,409 and both ends
     assert p[f"lock:{owner}"] == p[f"lock_start_perm:{owner}"] == 50_000 * RAO and f"covers:{W}" not in p
     got = w.checks_at()
-    assert got["cut"]["L30"].value == 0.0 and got["cut"]["L30"].grade == 1 and got["core_flow"]["K180"].value is not None
+    assert got["cut"]["L30"].value == 0.0 and got["cut"]["L30"].grade == 4 and got["core_flow"]["K180"].value is not None
     assert w.view(1)[3] == 0.0 and w.svc.outcome.results[0].cut.as_of == D
     assert w.svc.audit().ok and w.source.store.conn.execute("SELECT min(block) FROM cut_read").fetchone()[0] == D
 
@@ -181,6 +183,22 @@ def emissions(*alpha):
     for n, x in enumerate(e, 1):
         x["event"]["attributes"] = {"netuid": n, "emissions": [a * RAO for a in alpha]}
     return e
+
+
+def test_own_mining_is_what_the_payouts_of_the_day_say(w):
+    """not the incentive at the start of the day, by which a miner that came or won during it had nothing"""
+    w.to(D + 6, deep=True)
+    link(w)
+    came = [event("NeuronRegistered") | {"extrinsic_idx": None}]
+    came[0]["event"]["attributes"] = [1, 0, acc(7001)]                      # the linked wallet takes UID 0 too
+    w.chain.events |= {D + 100: emissions(100, 300), D + 3000: came, D + 7000: emissions(400, 0)}
+    w.to(D + 7206)
+    assert w.source.points.cut_cursor() == D + 7200, w.svc.checks.note
+    p = w.source.points.day_parts(SID, D, D + 7200)[0].parts
+    assert (p["mined"], p[f"mined:{W}"]) == (800 * RAO, 700 * RAO)
+    assert (p[f"inc:{W}"], p[f"inc:{W}@3"]) == (0.75, 1.0)
+    ev = CL.DbEvents(w.source, D + 7200)
+    assert ev.registered(1, D, D + 7200) == [(D + 3000, 0, TR.ck(7001))] and [b for b, _x in ev.rewards(1, D, D + 7000)] == [D + 100], "a payout counts in [from, to)"
 
 
 @pytest.mark.parametrize("near_days", [7, 0])
@@ -452,6 +470,36 @@ def test_a_wallet_whose_whole_lock_is_pledged_is_found_at_the_start_and_at_the_e
     assert CR.Values({5: got}).doc(5, f"LOCKS|1|{W}") == {"at": [7_000 * RAO, 7_000 * RAO], "permanent": True}
 
 
+class Says:
+    """a node behind read_wallet_locks: the keys of the locks and the values, for each of its two connections"""
+
+    def __init__(self, keys, values, second=None):
+        self.keys, self.values, self.other = keys, values, second
+
+    def each(self, one, items):
+        return [one(self, x) for x in items]
+
+    def second(self):
+        return self.other or self
+
+    def rpc(self, _what, _method, _params, _bad):
+        return self.keys
+
+
+def test_an_empty_answer_about_a_lock_is_no_answer(monkeypatch):
+    """a lock whose kind comes as nothing was read as permanent, and a node that lost the block says that there is no lock (30 Dec, SN66)"""
+    lock = (7_000 * RAO).to_bytes(8, "little") + bytes(16) + D.to_bytes(8, "little")
+    monkeypatch.setattr(CV, "twice", lambda r, keys: {k: r.link.values.get(k, lock if k in r.link.keys else None) for k in keys})
+    ask = lambda node: json.loads(read_wallet_locks(node, [(1, W, D)], lambda _b: "0x1")[D][f"LOCKS|1|{W}"])  # noqa: E731
+    flag = CR.key(f"DL|{W}|1")
+    assert ask(Says(["k"], {flag: b"\0"}))["permanent"] is True and ask(Says(["k"], {flag: b"\1"}))["permanent"] is False and ask(Says(["k"], {}))["permanent"] is False
+    with pytest.raises(CV.ReadError, match="is an empty answer"):
+        ask(Says(["k"], {flag: b""}))
+    assert ask(Says([], {}))["at"] == [0.0, 0.0]                                    # both connections say that there is none
+    with pytest.raises(CV.ReadError, match="differ"):
+        ask(Says([], {}, Says(["k"], {})))
+
+
 def test_the_mode_of_an_empty_lock_at_the_window_start_is_read_when_the_day_lacks_it(w):
     """the days of our start folder know the amounts at their start and not the mode. SN106 got no value, SN9 18.2 instead of 14.2 (replay of 23 Dec)"""
     node = w.state
@@ -593,7 +641,7 @@ def test_a_lock_that_left_a_paid_wallet_with_a_transfer_is_known(w, late):
     p = paid_lock_leaves(w, late)
     assert {k: v for k, v in p.items() if k.startswith("lock_ev:")} == {f"lock_ev:{D - 4}:0:move:{W}": pytest.approx(reads.rules().lock_now(7_000 * RAO, False, D - 4 - D0 + 10) / 2, rel=1e-6)}
     cut = w.checks_at()["cut"]["L30"]
-    assert p[f"payroll:{TR.ck(1001)}"] == 5_000 * RAO and cut.grade == 1 and cut.parts["payroll"] == 0, "judged: the 5,000 alpha went to a wallet with a UID and no miner reward, linked or not"
+    assert p[f"payroll:{TR.ck(1001)}"] == 5_000 * RAO and cut.grade == 4 and cut.parts["payroll"] == 0, "judged: the 5,000 alpha went to a wallet with a UID and no miner reward, linked or not"
 
 
 def test_a_paid_wallet_that_never_locked_asks_for_nothing(w):

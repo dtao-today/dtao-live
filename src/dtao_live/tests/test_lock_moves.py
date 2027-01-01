@@ -13,7 +13,7 @@ from dtao_live import cut_reads as CR
 from dtao_live import lock_moves as LM
 from dtao_live.lock_moves import FOUND, LESS, MORE, MOVE, SWAP, Sent, shares, split
 from dtao_live.lock_walk import walk
-from dtao_live.model import SubnetId
+from dtao_live.model import DayPart, LockMove, SubnetId
 from dtao_live.reads import ReadError
 from dtao_live.tests import test_db_reads as TR
 from dtao_live.tests.pgtest import BOTH, connect
@@ -716,3 +716,18 @@ def test_a_transfer_we_do_not_know_of_gives_no_value_and_never_a_wrong_one(h):
     assert {(m.kind, m.src, m.alpha // RAO) for m in h.points.lock_moves(D + 299, D + 300, 1)} >= {(LESS, A, 30_000), (MORE, C, 30_000)}
     for view in ("K30", "L30"):
         assert got[view][1].value is None and "without a known transfer" in got[view][1].why_null, got[view][1].why_null
+
+
+def test_a_stored_day_with_the_wrong_kind_of_a_lock_after_a_key_swap_is_set_right(w):
+    """SN66 and SN112, 30 Dec: the day said releasing, the row of the swap permanent"""
+    p, at = w.source.points, START + 5
+    name = f"lock_ev:{at}:1:mode:{C}"
+    days = [DayPart(SID, START - 7200, START, {"a": 1}), DayPart(SID, START, START + 7200, {name: 0, f"lock_ev:{at}:0:swap:{B}:{C}": None, f"lock_ev:{at}:7:mode:{B}": 0})]
+    p.add_day_parts(days)
+    assert LM.right_modes(p) == []                                                   # without a row of the swap nothing is known better
+    p.add_lock_moves([LockMove(at, 5, 1, SWAP, B, C, 900 * RAO, None), LockMove(at, 6, 2, SWAP, B, C, 900 * RAO, True), LockMove(START + 9, 1, 1, MOVE, B, C, 900 * RAO, True)])
+    assert LM.right_modes(p) == []                                                   # the kind is not known; another subnet; a transfer
+    p.add_lock_moves([LockMove(at, 8, 1, SWAP, B, C, 900 * RAO, True)])
+    assert LM.right_modes(p) == [f"SN1 at {at}"] and LM.right_modes(p) == []
+    got = p.day_parts(SID, 0, 2**31 - 1)
+    assert got[0].parts == days[0].parts and got[1].parts == {**days[1].parts, name: 1}

@@ -19,6 +19,7 @@ from dtao_live.tests.test_cut_live import routers  # noqa: F401 - a fixture
 
 END = D + DAY
 RULES_BEFORE = "7.0"
+NOW = {value_mark.RULES: value_mark.RULES_VERSION}
 
 
 @pytest.fixture(params=BOTH)
@@ -200,7 +201,7 @@ def test_other_limits_are_no_difference(monkeypatch):
     was = {"cut": {View.L30: x}, "core_flow": {View.L30: CheckValue(1.0, None)}}
     old = limits.now()
     try:
-        limits.use(old | {"nc": [None, 10, 20, 30, 40]})
+        limits.use(old | {"nc": [[4, None], [5, 10], [7, 20], [8, 30], [9, 40], [10, 50]]})
         now = {"cut": {View.L30: CheckValue(60.0, limits.RULES.check_grade("nc", 60.0))}, "core_flow": {View.L30: CheckValue(1.5, None)}}
         assert now["cut"][View.L30].grade != x.grade and VD.checks(was, now) == {"core_flow L30": (1.0, 1.5)}
     finally:
@@ -231,12 +232,12 @@ def test_the_first_look_counts_and_old_rows_go(w):
 @pytest.mark.parametrize(("args", "first"), [
     (({"side": [["a"], []]}, None, True, {"reads": ["x"], "n": 1}, True), VD.LINK),
     (({}, {value_mark.RULES: RULES_BEFORE}, True, {"reads": ["x"], "n": 1}, True), VD.RULES),
-    (({}, {}, True, {"reads": ["x"], "n": 1}), VD.NEAR),
-    (({}, {value_mark.RELEASE: value_mark.OURS}, False, {"reads": ["x"], "n": 1}, True), VD.READ),
-    (({}, {value_mark.RELEASE: "0.2.99"}, False, {}, True), VD.RELEASE),
-    (({}, {value_mark.RELEASE: value_mark.OURS}, False, {}, True, [5]), VD.DAY_),
-    (({}, {value_mark.RELEASE: value_mark.OURS}, False, {}, False, [5]), VD.OLDER),
-    (({}, {value_mark.RELEASE: value_mark.OURS}, False, {}), VD.UNKNOWN)])
+    (({}, NOW, True, {"reads": ["x"], "n": 1}), VD.NEAR),
+    (({}, NOW | {value_mark.RELEASE: value_mark.OURS}, False, {"reads": ["x"], "n": 1}, True), VD.READ),
+    (({}, NOW | {value_mark.RELEASE: "0.2.99"}, False, {}, True), VD.RELEASE),
+    (({}, NOW | {value_mark.RELEASE: value_mark.OURS}, False, {}, True, [5]), VD.DAY_),
+    (({}, NOW | {value_mark.RELEASE: value_mark.OURS}, False, {}, False, [5]), VD.OLDER),
+    (({}, NOW | {value_mark.RELEASE: value_mark.OURS}, False, {}), VD.UNKNOWN)])
 def test_the_first_input_that_fits_is_named_and_all_are_kept(args, first):
     got, detail = VD.input_of(*args)
     assert got == first and ("reads" in detail) == bool(args[3]) and json.dumps(detail)
@@ -274,7 +275,7 @@ def test_every_stored_value_says_the_rules_and_an_older_release_takes_the_mark_a
     w.begin()
     marks = {(c or {}).get(value_mark.RULES) for _b, _x, c in w.points.kept_checks(SID, "cut", D).values()}
     assert marks == {value_mark.RULES_VERSION} and w.svc.hourly.of_older_rules() == set()
-    assert value_mark.ours({}) and value_mark.ours(None) and not value_mark.ours({value_mark.RULES: RULES_BEFORE}) and value_mark.marked(None) is None
+    assert value_mark.ours(NOW) and not any(value_mark.ours(x) for x in ({}, None, {value_mark.RULES: RULES_BEFORE}, {value_mark.RULES: "7.5"})) and value_mark.marked(None) is None
 
 
 def test_after_an_update_with_other_rules_no_new_score_goes_up_before_the_hour_is_made_again(w):
@@ -334,17 +335,19 @@ def test_an_hour_that_goes_on_after_the_daily_check_makes_the_corrected_subnets_
     assert w.svc.hourly._hour(D + HOUR, lambda: True) and seen == [1] and w.svc.hourly.redo == set()
 
 
-def test_same_rules_no_wait(w):
-    """0.2.16 (rules 7.4, no mark) to 0.2.17: the values are the same, so the scores go on at once"""
+def test_same_rules_no_wait_and_without_a_mark_all_values_are_made_again(w):
+    """a new start with the values of these rules: the scores go on at once. 0.2.16 wrote no mark, and Owner cut lock is another number since: they wait"""
     w.begin()
     w.hour(D + HOUR)
+    new_process(w)
+    w.step(blocks=5)
+    assert not w.svc.older_rules() and w.svc.scores_go() and w.svc.score_hold() is None and w.svc.kept is None and "hold" not in w.live()
     conn = w.source.store.conn
     for n, view, name, block, covers in conn.execute("SELECT netuid, view, name, block, covers FROM kept_check WHERE covers IS NOT NULL").fetchall():
         old = {k: v for k, v in covers.items() if k not in (value_mark.RULES, value_mark.RELEASE)}
         conn.execute("UPDATE kept_check SET covers = %s WHERE netuid = %s AND view = %s AND name = %s AND block = %s", (json.dumps(old), n, view, name, block))
     new_process(w)
-    w.step(blocks=5)
-    assert not w.svc.older_rules() and w.svc.scores_go() and w.svc.score_hold() is None and w.svc.kept is None and "hold" not in w.live()
+    assert w.svc.older_rules() and not w.svc.scores_go()
 
 
 def test_a_subnet_whose_values_cannot_be_made_does_not_hold_the_others(w):

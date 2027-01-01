@@ -5,22 +5,22 @@ The number formats are those of the site.
 One subnet:
   {"pr": price text, "mc": market cap text, "d": the amounts in their hints (detail), "ch": {"30": [text, "up"|"dn"] | null, "180": ...},
    "v": {"L"|"K"|"L180"|"K180": {"al": [score|null, tier], "rug", "pi", "bf": [text, class, the TAO under it (tao_lines)],
-         "lk": [text, class, second line, 0 or 1, the share that is releasing], "ct": [text, class, second line, "nokept"|"ncy"|"", auto-lock off 0/1/null, self-mines],
+         "lk": [text, class, second line, 0 or 1, the share that is releasing], "ct": [text, class, second line, "nokept"|"notdue"|"ncy"|"", auto-lock off 0/1/null, self-mines],
          "sm": self-mines line, "ch": [Rug, Owner flow, Lock, Cut grade] | null}},
    "s": {"30"|"180"|"30k"|"180k": [score rank, Owner flow, Rug, Lock, Mcap, Cut lock, Core flow, price change]}}   (sort keys)
-A value that was not read is the text "pending", as on the site."""
+A value that was not read is the text "pending", as on the site; one that does not exist yet (not trading, no owner cut yet) is "–"."""
 from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from .. import limits
 from ..score import RULES
 from . import releasing
 
 Doc = dict[str, Any]
-MINUS, PENDING = "−", "pending"
-BAR = {"size": 0, "rug": 1, "nc": 2, "imp": 3}
+MINUS, PENDING, NONE = "−", "pending", "–"
 VIEW = {"L": "on_30d", "K": "off_30d", "L180": "on_180d", "K180": "off_180d"}
 SORT = {"L": "30", "K": "30k", "L180": "180", "K180": "180k"}
 NEUTRAL = "ncy"
@@ -79,20 +79,18 @@ def _side(x: float, bar: float, check: str) -> bool:
 
 
 def pct(x: float, signed: bool = False, check: str | None = None) -> str:
-    """a %; with `check`, rounding never carries a value over one of that check's bars"""
-    if x == 0:
+    """a %, with one decimal, or two under 1. Up to three, so that the shown value never stands on or behind a limit of `check` that the value itself has not reached, and what is not zero never shows as 0. When
+    three are not enough it is cut off instead of rounded: 9.99996% of Rug risk is 9.999%, a sale of 0.0000001% is −0.001%, a lock of so much 0.001%. Only a purchase in Owner flow that rounds to 0
+    is a plain 0%"""
+    if abs(x) < RULES.DUST:
         return "0%"
-    dec = 2 if abs(x) < 1 else 1
-    y = round(x, dec)
-    bars = [] if check is None else [row[BAR[check]] for row in RULES.LADDER.values()]
-    for bar in bars:
-        if bar is None or _side(x, bar, check or "") == _side(y, bar, check or ""):
-            continue
-        dec += 1
+    bars = [] if check is None else [limit for _, limit in RULES.LADDER[check] if limit is not None]
+    for dec in range(2 if abs(x) < 1 else 1, 4):
         y = round(x, dec)
-        if _side(y, bar, check or "") != _side(x, bar, check or ""):
-            y = (math.ceil if check == "rug" else math.floor)(x * 10 ** dec) / 10 ** dec
-        break
+        if all(_side(x, bar, check or "") == _side(y, bar, check or "") for bar in bars) and (y or check == "imp" and x > 0):
+            break
+    else:
+        y = math.floor(x * 1000) / 1000 or .001
     v = abs(y)
     never = v >= 99.95 and abs(x) < 100 and (x < 0 or check == "rug")      # a sale can't take the price down by 100%: the lowest shown is −99.9%
     t = "99.9%" if never else "0%" if v == 0 else (f"{math.floor(abs(x) + 0.5):.0f}%" if v >= 99.95 else f"{v:.{dec}f}%")
@@ -100,13 +98,13 @@ def pct(x: float, signed: bool = False, check: str | None = None) -> str:
 
 
 def tone(grade: int | None) -> str:
-    return "" if grade is None else "good" if grade >= 4 else "watch" if grade == 3 else "risk"
+    return "" if grade is None else {"A": "good", "M": "watch", "R": "risk"}[limits.tier(grade)]
 
 
 def _rug(s: Doc, traded: bool) -> list[Any]:
     x = s["values"]["rug"]
     if not traded:
-        return ["0%", NEUTRAL]
+        return [NONE, NEUTRAL]
     if x is None:
         return [PENDING, NEUTRAL]
     t = pct(x, False, "rug")
@@ -116,19 +114,22 @@ def _rug(s: Doc, traded: bool) -> list[Any]:
 def _flow(s: Doc, traded: bool) -> list[Any]:
     v = s["values"]
     x = v["imp_monthly"] if v.get("imp_monthly") is not None else v.get("imp_raw")
+    if not traded:
+        return [NONE, NEUTRAL]
     if v["imp"] is None or x is None:
         return [PENDING, NEUTRAL]
     text = pct(x, True, "imp")
     grade = s["check_grades"]["imp"]
-    return [text, NEUTRAL if not traded else tone(grade) if grade is not None or abs(x) >= 1e-9 else "quiet"]
+    return [text, tone(grade) if grade is not None or abs(x) >= RULES.DUST else "quiet"]
 
 
 def _core(b: Doc, traded: bool) -> list[Any]:
     x = b["bflow_monthly"] if b.get("bflow_monthly") is not None else b["imp_pct"]
+    if not traded:
+        return [NONE, NEUTRAL]
     if x is None:
         return [PENDING, NEUTRAL]
-    up = x >= 0 or abs(x) < .005
-    return ["0%" if abs(x) < .005 else pct(x, True), NEUTRAL if not traded else "good" if up else "risk"]
+    return [pct(x, True), "good" if x > -RULES.DUST else "risk"]
 
 
 def unlocked_share(parts: Doc, circulating: float, who: str = "owner_side") -> float:
@@ -140,35 +141,51 @@ def unlocked_share(parts: Doc, circulating: float, who: str = "owner_side") -> f
 def _lock(s: Doc, traded: bool) -> list[Any]:
     x, circ = s["values"]["size"], s["circulating"]
     if not traded:
-        return ["0%", NEUTRAL, "0% unlocked", 0]
+        return [NONE, NEUTRAL, "0% unlocked", 0]
     if x is None:
         return [PENDING, NEUTRAL, "", 0]
     parts = s["v6"].get("rug_parts") or {}
     free = parts.get("owner_side_unlocked_alpha", s["free_alpha"])
     loose = PENDING if free is None or not circ or s["mcap"]["value_tau"] is None else pct(unlocked_share({"owner_side_unlocked_alpha": free} | parts, circ))
     shown = s["releasing_flag"] == "red" and s["releasing_counted_alpha"] >= releasing.FROM * s["releasing_scope_alpha"]
-    return ["0%" if x < .005 else pct(x, False, "size"), tone(s["check_grades"]["size"]), f"{'' if loose == '0%' else '+ '}{loose} unlocked", *([1, pct(100 * s["releasing_share"])] if shown else [0])]
+    return [pct(x, False, "size"), tone(s["check_grades"]["size"]), f"{'' if loose == '0%' else '+ '}{loose} unlocked", *([1, pct(100 * s["releasing_share"])] if shown else [0])]
+
+
+def judged(t: Doc) -> float | None:
+    """the share of new alpha that Owner cut lock judges (rules 8.1): kept over the window and the 30 days before it; of alpha that came out of a lock only what is still open; under 1% = 0% cut. Not the Owner cut of the window. A row without it: that one"""
+    kept, new = t.get("period_kept"), t.get("period_new_alpha")
+    return t["total"] if kept is None or not new else kept / new
+
+
+def judged_line(t: Doc) -> str:
+    """the line under Owner cut lock: "of 18% kept, 60d", what it judges and how many days it looks back; a row of before rules 8.1: "of 18% cut" """
+    x, days = fp(judged(t) or 0.0), t.get("period_days")
+    return f"of {x} cut" if t.get("period_kept") is None or not days else f"of {x} kept, {days:.0f}d"
 
 
 def _cut(s: Doc, on: bool, auto_lock: bool | None, traded: bool) -> list[Any]:
     t, x, off = s["take"], s["values"]["nc"], None if auto_lock is None else int(not auto_lock)
     if s.get("no_cut_yet"):
         share = t["cut_setting"]
-        return ["0%", NEUTRAL, f"of {fp(share)} cut" if share is not None and traded else "", "ncy", 0, ""]
+        return [NONE, NEUTRAL, f"of {fp(share)} cut" if share is not None and traded else "", "ncy", 0, ""]
     if s.get("nc_not_measured_reason"):
         return [PENDING, NEUTRAL, "", "", 0, ""]
+    later = t.get("nothing_due")                          # nothing has to be locked yet: no value, grey, and it does not lower the score
     total, mine = t["total"], fpc(t["self_mine"] or 0) if on else "0%"
-    if not total or total <= 1e-9 or t.get("noise_floor_applied") or x is None:
+    of = judged(t) or 0.0
+    if t.get("noise_floor_applied") or (x is None and not later):
         flags = [0 if x is None else off, "" if mine == "0%" or not total or total <= 1e-9 else mine]
-        return [f"{'0%' if not total or total <= 1e-9 else fp(total)} cut", "good nk", "", "nokept", *flags]
-    return [pct(x, False, "nc"), tone(s["check_grades"]["nc"]), f"of {fp(total)} cut", "", off, "" if mine == "0%" else mine]
+        return [f"{fp(max(of, 0.0))} cut", "good nk", "", "nokept", *flags]
+    if later:
+        return ["not due", NEUTRAL, judged_line(t), "notdue", off, "" if mine == "0%" else mine]
+    return [pct(x, False, "nc"), tone(s["check_grades"]["nc"]), judged_line(t), "", off, "" if mine == "0%" else mine]
 
 
 def view(row: Doc, auto_lock: bool | None, traded: bool, young: bool) -> Doc:
     """the cells of one contract row (subnets.json rows[])"""
     s, b, on = row["score"], row["business_flow"], row["view"].startswith("on")
     g = None if young else s["grade"]
-    tier = "N" if young else "x" if g is None else "A" if g >= 4 else "M" if g == 3 else "R"
+    tier = "N" if young else "x" if g is None else limits.tier(g)
     cut, checks = _cut(s, on, auto_lock, traded), s["check_grades"]
     mine = fpc(s["take"]["self_mine"] or 0) if on and not s.get("nc_not_measured_reason") else "0%"
     return {"al": [g, tier], "rug": _rug(s, traded), "pi": _flow(s, traded), "bf": _core(b, traded), "lk": _lock(s, traded),

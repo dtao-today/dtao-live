@@ -20,6 +20,7 @@ select{font:inherit}
 <h1>Alignment scores of subnet owners</h1>
 <p id="short" role="note" hidden></p>
 <p id="head">Reading live.json ...</p>
+<p>Scores go from 0 to 10, the weakest check counts: 8 to 10 is Aligned, 5 to 7 Mixed, 0 to 4 At risk.</p>
 <p><a href="/status/">Status of the service</a></p>
 <p><label>View <select id="view"><option value="L">30 days, with linked wallets<option value="K">30 days, owner keys only<option value="L180">180 days, with linked wallets<option value="K180">180 days, owner keys only</select></label></p>
 <div class="wide"><table><thead><tr id="cols"></tr></thead><tbody id="rows"></tbody></table></div>
@@ -31,6 +32,7 @@ const COLS = [["Subnet", (n) => +n], ["Score", (n, s, v) => v && v.al[0]], ["Own
 let doc, by = 1, down = true;
 const $ = (id) => document.getElementById(id);
 const el = (tag, text, more) => Object.assign(document.createElement(tag), {textContent: text ?? ""}, more || {});
+const value = (c) => c.value != null ? (+c.value).toFixed(2) : (c.parts || {}).nothing_due ? "not due" : (c.parts || {}).nothing_kept ? "0% cut" : "not known";
 const cell = (v, k) => v && v[k] ? v[k][0] : "no value";
 function draw() {
   const view = $("view").value;
@@ -57,7 +59,7 @@ async function one() {
   for (const [k, name] of [["lock", "Owner alpha lock"], ["rug", "Rug risk"], ["cut", "Owner cut lock"], ["flow", "Owner flow"], ["core_flow", "Core flow"]]) {
     const c = v[k], t = el("table");
     if (!c) continue;
-    box.append(el("h3", name + ": " + (c.value == null ? "not known" : (+c.value).toFixed(2)) + (c.grade == null ? "" : ", grade " + c.grade)));
+    box.append(el("h3", name + ": " + value(c) + (c.grade == null ? "" : ", grade " + c.grade)));
     for (const row of c.rows || []) { const tr = el("tr"); tr.append(...Object.entries(row).map(([a, b]) => el("td", a + ": " + (b !== null && typeof b === "object" ? JSON.stringify(b) : b)))); t.append(tr); }
     box.append(t);
   }

@@ -15,8 +15,13 @@ from .uids import twice
 Held = dict[str, bytes | None]
 
 
+def _keys(link: Link, block: int, asks: list[object]) -> list[str]:
+    got: list[str] = link.rpc(f"locks of one wallet at {block}", "state_getKeysPaged", asks, lambda x: None if isinstance(x, list) else "not a list")
+    return got
+
+
 def read_wallet_locks(link: Link, asks: Iterable[tuple[int, str, int]], hash_of: Callable[[int], str | None]) -> dict[int, Held]:
-    """(netuid, coldkey, block) -> "LOCKS|netuid|coldkey": {"at": [lock at the block, the same one block later], "permanent": bool}"""
+    """(netuid, coldkey, block) -> "LOCKS|netuid|coldkey": {"at": [lock at the block, the same one block later], "permanent": bool}. No lock counts only when a second connection says the same"""
     by: dict[int, list[tuple[int, str]]] = defaultdict(list)
     for nu, ck, b in sorted(asks):
         by[b].append((nu, ck))
@@ -30,8 +35,12 @@ def read_wallet_locks(link: Link, asks: Iterable[tuple[int, str, int]], hash_of:
             flag = key(f"DL|{ck}|{nu}")
             head = prefix(SM, "Lock") + flag.removeprefix(prefix(SM, "DecayingLock"))        # both maps begin with coldkey and netuid
             pledge = None if block < PLEDGE_FROM else key_netuid("Lending", "BuyLongLockedCollateral", nu) + flag.removeprefix(prefix(SM, "DecayingLock"))[:96]
-            keys = r.link.rpc(f"locks of one wallet at {block}", "state_getKeysPaged", [head, 100, None, r.pin.hash], lambda x: None if isinstance(x, list) else "not a list")
+            keys = _keys(r.link, block, [head, 100, None, r.pin.hash])
+            if not keys and _keys(r.link.second(), block, [head, 100, None, r.pin.hash]):
+                raise ReadError(f"two reads of the locks of {ck} on {nu} at {block} differ")
             got = twice(r, [flag, *([pledge] if pledge else ()), *keys])
+            if got[flag] == b"":
+                raise ReadError(f"the kind of the lock of {ck} on {nu} at {block} is an empty answer")
             permanent = got[flag] is not None and not any(got[flag] or b"")
             now = [0.0, 0.0]
             for k in (*keys, *([pledge] if pledge and got[pledge] is not None else ())):

@@ -2,7 +2,7 @@
 split at the block of the change (cut_days.Day.slots). Here the old ones are set right from SubnetEmissionWeightsSet events: those of our table, and for the time before it those the
 release brings. No chain read. A day whose change has no known block stays as it is.
 
-And six netuids were registered anew after the weights had come to the chain (block 9,276,925): their first days carried the weights that the subnet BEFORE them had set. A new subnet
+And six netuids were registered anew after the weights had come to the chain (block 9,319,004): their first days carried the weights that the subnet BEFORE them had set. A new subnet
 begins with 18 / 41 / 41; what miners were paid on those days says the same.
 
 One line of the packed file is no such event: SN74 switched its owner share off (OwnerCutEnabled) at block 9,270,220, before the weights existed."""
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 PACKED = Path(__file__).with_name("slot_changes.json.gz")          # [[block, netuid, weights]]
 MINER = 4
 EVENT = "SubtensorModule.SubnetEmissionWeightsSet"
-WEIGHTS_FROM = 9_276_925                         # the runtime that made SubnetEmissionWeights; before it the owner's share was 18% or nothing
+WEIGHTS_FROM = 9_319_004                         # the chain has SubnetEmissionWeights since then (read on 31 Dec: nothing at 9,276,925); before it the owner's share was 18% or nothing
 CUT = 11_796 / 65_535
 FIRST = (0, 0, round(CUT * U64), round((1 - CUT) / 2 * U64), round((1 - CUT) / 2 * U64))
 ANOTHERS = frozenset({16, 35, 36, 47, 70, 103})  # their days before the block below have the weights of the subnet that had the netuid before

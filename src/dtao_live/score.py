@@ -16,7 +16,7 @@ import itertools
 import math
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 from scalecodec.utils.ss58 import ss58_decode
@@ -26,10 +26,11 @@ from .events import GAMMA_KEY
 from .ledger import MINER, REWARDS_FROM, Account, Hop, Ledger, Line, Sold, way_to
 from .model import BLOCKS_PER_DAY, LENT_CASH, LENT_UNKNOWN, RAO, Bundle, CheckValue, Cls, Kind, LockPoint, Member, Move, Result, SubnetId, View, WalletPoint
 from .one_wallet import joined_points
-from .regrade import again
+from .regrade import again, not_judged
 from .rule_code import RULES
 
 LINE_NUM, LINE_DEN = 10, 100           # RULES 2 / 10.1: a large holder has MORE than 10% of circulating alpha
+NO_NUMBER = "the value came out as no number"        # never seen: nothing that is stored can hold one, and a division by 0 stops. The rules would give it the lowest grade
 NEW_DAYS = 60                          # under 60 days since the start of trading (not of the registration) = "new", values but no grade
 MAX_PENDING = 4                        # up to this many unsettled links every combination is tried
 TAO_ONLY = "owner_tao_payment"         # sign of a wallet paid in TAO alone: cap 0, it counts nothing (RULES 10.12)
@@ -51,6 +52,7 @@ class Sets:
     pending: frozenset[str]
     routers: frozenset[str] = frozenset()         # payment routers, controlled wallets too
     contracts: frozenset[str] = frozenset()       # payout contracts (contracts.py), controlled wallets too
+    judged: dict[bool, Any] = field(default_factory=dict, compare=False)          # Tracing on or off -> what cut.judged found: one matching serves both windows
 
     @property
     def side(self) -> frozenset[str]:
@@ -430,13 +432,15 @@ def net_pct(net: float, pool: float) -> float:
 
 def flow_figures(net: float, days: float, monthly: bool, pool: float | None, why: str = NOT_SUPPLIED) -> dict[str, float | None]:
     """value: the figure that is graded, for the net TAO of the window; monthly (180-day view) for that of an average month, from 30 trading days on. window_pct: the net
-    TAO of the whole window at once. pool: TAO in the pool at the score block. Nothing traded = 0%, whatever the pool holds"""
+    TAO of the whole window at once. pool: TAO in the pool at the score block. Nothing traded = 0%, whatever the pool holds, and so is what is left of a sum of floats that is 0: its sign is chance,
+    and 0 is a limit of the grades"""
     if not net:
         return {"value": 0.0, "window_pct": 0.0, "days": days, "pool_now": pool}
     if not pool or pool <= 0:
         raise Missing(f"TAO in the pool at the score block: {why}")
     n = net * MONTH / days if monthly and days >= MONTH else net
-    return {"value": net_pct(n, pool), "window_pct": net_pct(net, pool), "days": days, "pool_now": pool}
+    value, whole = (0.0 if abs(x) < RULES.DUST else x for x in (net_pct(n, pool), net_pct(net, pool)))
+    return {"value": value, "window_pct": whole, "days": days, "pool_now": pool}
 
 
 def _row_tao(steps: Iterable[Step]) -> dict[str, float | None]:
@@ -490,7 +494,7 @@ SIDE_GROUPS = frozenset({"owner_key", "controlled"})
 def final_grade(lock: CheckValue, rug: CheckValue, cut: CheckValue, flow: CheckValue) -> int | None:
     """the weakest check; a missing check gives no score unless another check is already at 0 (RULES 10.4 / 10.15 T3)"""
     return RULES.grade({"size": lock.value, "rug": rug.value, "nc": cut.value, "imp": flow.value,
-                        "nothing_kept": bool(cut.parts.get("nothing_kept"))})
+                        "nothing_kept": not_judged(cut.parts)})
 
 
 def _why_unrated(bundle: Bundle, grade: int | None, checks: Mapping[str, CheckValue]) -> str | None:
@@ -505,6 +509,7 @@ def _view(bundle: Bundle, view: View, s: Sets, cut: CheckValue, core: CheckValue
     lock, rug = lock_check(bundle, view.tracing, s), rug_check(bundle, view.tracing, s)
     flow = flow_check(bundle, view, s)
     cut = again(cut, "cut")                                             # it can be of an hour before the limits changed
+    lock, rug, cut, flow, core = (c if c.value is None or math.isfinite(c.value) else _null(NO_NUMBER) for c in (lock, rug, cut, flow, core))
     grade = final_grade(lock, rug, cut, flow)
     why = _why_unrated(bundle, grade, {"lock": lock, "rug": rug, "cut": cut, "flow": flow})
     price = bundle.pool.price_rao if bundle.pool else None

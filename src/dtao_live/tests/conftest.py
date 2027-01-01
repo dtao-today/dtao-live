@@ -63,3 +63,17 @@ def keys_of_the_real_chain():
     key_check.wrong.clear()
     yield
     assert not key_check.wrong, f"the chain has no such key: {key_check.wrong[:3]}"
+
+
+SHORT = {"test_cut", "test_cut_hourly", "test_class_change", "test_outage", "test_at_once", "test_cut_epochs", "test_cut_live", "test_day_ship", "test_swapped_keys", "test_value_diff"}
+
+
+@pytest.fixture(autouse=True)
+def no_days_to_lock(request):
+    """The small chains of these files are a few days old: too young for the 30 days to lock (rules 8.1, test_cut_match.py), they would all read "nothing due yet". Here every day is due at once, so the value is
+    the locked share of what these days kept, and the tests see whether days, locks and links reach it"""
+    with pytest.MonkeyPatch.context() as patch:                               # one of its own: a test may undo its own changes in the middle
+        if request.module.__name__.rsplit(".", 1)[-1] in SHORT:
+            from dtao_live.rule_code import RULES
+            patch.setattr(RULES, "DAYS_TO_LOCK", 0)
+        yield

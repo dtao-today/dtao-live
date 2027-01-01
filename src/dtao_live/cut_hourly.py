@@ -22,7 +22,7 @@ from . import cut as C, value_mark
 from .cut_days import AGAIN, Day, Who, World, edges, first_day, outdated, uncovered
 from .cut_gone import Gone
 from .cut_live import WINDOWS, DailyChecks, DbEvents, TrailWaits, covers_of, settled_for, trail_waits, unknown_start
-from .cut_reads import DAY, GRID, HOUR, LOCKS, STAKE, NotRead, Values, day_point, grid, hour_point
+from .cut_reads import DAY, GRID, HOUR, LOCKS, STAKE, NotRead, Values, day_point, grid, hour_point, rows_from
 from .cut_values import read_stake_rows, read_wallet_locks
 from .ledger_feed import NOT_READ
 from .model import Bundle, CheckValue, DayPart, Kind, Member, SubnetId, View
@@ -445,8 +445,8 @@ class HourlyChecks(DailyChecks):
         return sorted(self._window_starts(s, h))
 
     def _past(self, s: SubnetId, starts: Sequence[int], to: int) -> list[DayPart]:
-        """the finished days that a window with one of these starts touches"""
-        lo = min(starts)
+        """the finished days that a window with one of these starts touches, and those Owner cut lock needs before it"""
+        lo = rows_from(min(starts))
         return [p for p in self.points.day_parts(s, lo - DAY, to) if p.to_block > lo]
 
     def _stakes(self, w: World, h: int) -> None:
@@ -588,7 +588,8 @@ class HourlyChecks(DailyChecks):
             w = World(self._held(), self._events, {sid.netuid: who}, self.points.miner_reads(sid.netuid), hubs=self.hubs, before=self._before([sid], b.block))
             first = self.points.first_day(sid) or h
             starts = {n: max(h - n * DAY, first) for n in WINDOWS}
-            past = [p for p in self._rows(sid, min(starts.values()) - DAY, h) if p.to_block > min(starts.values())]
+            lo = rows_from(min(starts.values()))
+            past = [p for p in self._rows(sid, lo - DAY, h) if p.to_block > lo]
             firsts, filled = self._first_days(w, sid, past, sorted(set(starts.values())))
             had = (h, who), starts, self._days_for(w, b, [*(filled.get(p.from_block, p) for p in past), *firsts])
             self._days = {s: x for s, x in self._days.items() if x[0][0] >= h} | {sid: had}

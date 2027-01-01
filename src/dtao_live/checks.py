@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from .db.codec import Row
 from .model import RAO, Kind, Move, Result, View, WalletPoint
+from .rule_code import RULES
 
 SLACK = RAO                          # 1 alpha: rounding of share pools over many legs
 SLACK_PART = 1e-4                    # and 0.01% of the holding
@@ -84,7 +85,7 @@ def totals(results: Mapping[View, Result]) -> list[str]:
                 out.append(f"{view} {name}: rows give {rows}, the total is {want}")
             if name != "flow" and not -1e-9 <= check.value <= 100 + 1e-9:
                 out.append(f"{view} {name}: {check.value} is not a percentage")
-        if r.grade is not None and (r.why_unrated or not 0 <= r.grade <= 5):
+        if r.grade is not None and (r.why_unrated or not 0 <= r.grade <= RULES.BEST):
             out.append(f"{view}: grade {r.grade} with reason {r.why_unrated!r}")
         if r.grade is None and not r.why_unrated:
             out.append(f"{view}: no score and no reason")

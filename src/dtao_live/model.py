@@ -292,7 +292,7 @@ class Bundle:
 @dataclass(slots=True)
 class CheckValue:
     value: float | None
-    grade: int | None                       # 0..5
+    grade: int | None                       # 0..10
     why_null: str | None = None
     as_of: int | None = None                # block, when it is not the bundle's block (H0 parts)
     rows: list[dict] = field(default_factory=list)   # the wallet rows behind it; their sum equals value's numerator

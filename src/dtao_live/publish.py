@@ -112,7 +112,7 @@ REASONS = ((past.WHY, "not known in a short test"), ("not settled", "a wallet is
            ("window has no blocks yet", "not trading yet"), ("no new alpha in the window", "no new alpha in this window"),
            ("nothing kept", "under 1% of new alpha is kept as owner cut"),
            ("not read for blocks", "some days of this window are not read yet"),
-           ("a cash long is open", "an open long of a kind we do not count yet"))
+           ("a cash long is open", "an open long of a kind we do not count yet"), ("do not add up", "the locks of a wallet do not add up"))
 NEW = "new subnet"                               # the whole reason of its views is the word "new" (dc_rules.NEW_VIEW_REASON): too short to look for inside other reasons
 
 

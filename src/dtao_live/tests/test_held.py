@@ -37,6 +37,8 @@ def scored(w):
 def test_a_subnet_that_is_out_shows_its_last_settled_score(scored):
     w = scored
     before = w.show(2)
+    for v in ("L", "L180"):                                                     # the score without unlinked holders is not said beside a held one
+        before["v"][v].pop("wo", None)
     w.state.stake[1002][2] -= 30_000 * RAO                                      # no event explains it
     w.step(seconds=700)
     assert w.states.not_ok() and w.show(2)["v"] == before["v"] and w.show(2)["s"]["30"][0] == before["s"]["30"][0]
@@ -228,24 +230,34 @@ def test_the_age_of_its_daily_value_ends_no_hold(old):
         assert got.held[SID, View.L30].block == old.block and got.results[0].grade == 3
 
 
-@pytest.mark.parametrize("rules", ["7.2", "7.4", None])
+@pytest.mark.parametrize("rules", ["8.1-0f3c", None])
 @pytest.mark.parametrize("age", [300, 1_440_000])
-def test_a_score_never_ends_by_age_also_one_of_older_rules_and_its_grades_have_the_limits_of_now(old, rules, age):
-    """The last values stay with their date. Owner flow −2.5% was a 3 in 7.4 and is a 4 now: a page draws the hint beside it with the limits of now"""
-    seeded = replace(old, rules=rules or old.rules, grade=3 if rules else 4, lock=CheckValue(20.0, 5), rug=CheckValue(1.0, 5), cut=CheckValue(95.0, 5), flow=CheckValue(-2.5, 3 if rules else 4))
-    new = result(old, old.block + age, (5, 5, None, 5))
+def test_a_score_never_ends_by_age_and_its_grades_have_the_limits_of_now(old, rules, age):
+    """The last values stay with their date. Owner flow −2.5% can have been a 3 with other limits and is an 8 now: a page draws the hint beside it with the limits of now"""
+    seeded = replace(old, rules=rules or old.rules, grade=3 if rules else 8, lock=CheckValue(20.0, 5), rug=CheckValue(1.0, 5), cut=CheckValue(95.0, 5 if rules else 10), flow=CheckValue(-2.5, 3 if rules else 8))
+    new = result(old, old.block + age, (10, 10, None, 10))
     got = SV.shown(new.block, [new], {}, {}, Past(seeded))
     r = got.results[0]
     assert got.held[SID, View.L30].block == old.block and got.used == {old.block} and "held:1" in got.problems() and not got.fell
-    assert (r.grade, r.flow.grade, r.flow.value, r.rules) == (4, 4, -2.5, "7.2" if rules == "7.2" else old.rules)
+    assert (r.grade, r.flow.grade, r.flow.value, r.rules) == (8, 8, -2.5, old.rules)
     check = replace(new, grade=1, why_unrated=None)                               # one check that is missing in a score that is there
     got = SV.shown(new.block, [check], {}, {}, Past(seeded))
-    assert (got.results[0].cut.value, got.results[0].cut.grade) == (95.0, 5)
+    assert (got.results[0].cut.value, got.results[0].cut.grade) == (95.0, 10)
+
+
+@pytest.mark.parametrize("rules", ["7.2", "7.4", "7.5", "8.0"])
+def test_an_owner_cut_lock_of_the_rules_before_8_1_is_never_held(old, rules):
+    """it is another number: neither as a check that is missing in a new score, nor in a whole older score. Then the subnet says what is missing"""
+    seeded = replace(old, rules=rules, cut=CheckValue(95.0, 5))
+    got = SV.shown(old.block + 300, [replace(result(old, old.block + 300, (10, 10, None, 10)), grade=1, why_unrated=None)], {}, {}, Past(seeded))
+    assert got.results[0].cut.value is None and not got.held
+    got = SV.shown(old.block + 300, [result(old, old.block + 300, (10, 10, None, 10))], {}, {}, Past(seeded))
+    assert got.results[0].grade is None and not got.held and "fell:1" in got.problems()
 
 
 def test_an_old_score_that_would_need_a_check_it_does_not_have_is_told_as_such(old):
-    """it was a 0 whatever the unread check is; with the limits of now that 0 is a 1"""
-    seeded = replace(old, rules="7.4", grade=0, lock=CheckValue(20.0, 5), rug=CheckValue(1.0, 5), cut=CheckValue(None, None, "x"), flow=CheckValue(-12.0, 0))
+    """it was a 0 whatever the unread check is; with the limits of now that 0 is a 4"""
+    seeded = replace(old, rules="8.1-0f3c", grade=0, lock=CheckValue(20.0, 5), rug=CheckValue(1.0, 5), cut=CheckValue(None, None, "x"), flow=CheckValue(-12.0, 0))
     new = result(old, old.block + 300, (5, 5, None, 5))
     got = SV.shown(new.block, [new], {}, {}, Past(seeded))
     assert got.results[0].grade is None and not got.held and "does not stand with the limits of now" in got.problems()["fell:1"][0]

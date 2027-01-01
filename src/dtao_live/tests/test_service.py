@@ -210,7 +210,7 @@ def test_a_payment_makes_a_paid_wallet_and_its_sale_counts(w):
     w.chain.events[w.chain.head + 1] = [event("StakeRemoved", acc(555), acc(2001), 100 * RAO, 5_000 * RAO, 1, 0)]
     w.state.stake[555][1] -= 5_000 * RAO
     assert w.step() and w.states.not_ok() == {}
-    assert w.view(1)[4] < 0 and w.view(1, "K30")[4] == 0.0       # Tracing on counts it, owner keys only does not
+    assert w.view(1)[4] == w.view(1, "K30")[4] < 0                # a sale of the owner's alpha counts in both views, whoever sold it (RULES 10.3)
     assert [m.kind for m in w.source.moves(SubnetId(1, REG), [TR.ck(555)], REG, w.chain.head)] == [Kind.XFER_IN, Kind.SELL]
 
 

@@ -14,7 +14,7 @@ from typing import Any
 
 from .. import value_mark
 from ..redact import clean
-from ..cut_reads import DAY, Values
+from ..cut_reads import DAY, Values, rows_from
 from ..model import CheckValue, Cls, DayPart, Hour, LockMove, LockPoint, Member, PoolPoint, Result, SubnetId, View, WalletPoint
 from ..owner_links import Seen
 from ..reads import State, Subnet, ss58
@@ -346,12 +346,15 @@ class Points:
             pass
 
     def prune_steps(self, before: int) -> Iterator[None]:
-        """Removes points and scores of score blocks below `before`. The first block of each UTC day stays for ever, with the pools at its window starts.
+        """Removes points and scores of score blocks below `before`. The first block of each UTC day stays for ever, with the pools at its window starts: the first that has scores, because the
+        alignment trends are made from it, else the first of all.
         In small parts, each stored by itself, so that scores and prices go on in between and a stop loses nothing: the next run takes what is left.
         Until 0.2.9 it was one transaction with NOT IN over all points; from about 2,430 score blocks on that list did not fit the memory of the database, which then
         compared every row with every row, for hours."""
         with self._part():
-            self.conn.execute("UPDATE score_read SET keep = true WHERE NOT keep AND block IN (SELECT min(block) FROM score_read GROUP BY (ts AT TIME ZONE 'UTC')::date)")
+            self.conn.execute("UPDATE score_read SET keep = true WHERE NOT keep AND block IN (SELECT coalesce(min(r.block) FILTER (WHERE EXISTS (SELECT 1 FROM score s WHERE s.block = r.block)), min(r.block)) "
+                              "FROM score_read r WHERE r.ts >= (SELECT date_trunc('day', min(ts) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' FROM score_read WHERE NOT keep) "
+                              "GROUP BY (r.ts AT TIME ZONE 'UTC')::date)")           # the days before the oldest one that can go have theirs. It never reads all scores: they can be 1.5 million
         yield
         while old := [r[0] for r in self.conn.execute("SELECT block FROM score_read WHERE block < %s AND NOT keep ORDER BY block LIMIT %s", (before, CLEAN_BLOCKS)).fetchall()]:
             with self._part():
@@ -918,7 +921,7 @@ class Points:
     def drop_cut_values(self, before: int) -> None:
         """the day is done: its last point stays for the next day. Days no window reaches any more go too."""
         self.conn.execute("DELETE FROM cut_read WHERE block < %s", (before,))
-        self.conn.execute("DELETE FROM day_part WHERE to_block <= %s", (before - 181 * DAY,))
+        self.conn.execute("DELETE FROM day_part WHERE to_block <= %s", (rows_from(before - 182 * DAY),))
         self.conn.execute("DELETE FROM lock_map WHERE block < %s", (before - 181 * DAY,))
         self.conn.execute("DELETE FROM flow_pool WHERE block <= %s", (before - 181 * DAY,))
         self.conn.execute("DELETE FROM flow_day WHERE to_block <= %s", (before - 181 * DAY,))

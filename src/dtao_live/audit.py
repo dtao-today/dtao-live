@@ -24,7 +24,7 @@ from .pgsource import PgSource
 from .locks import pledged_now
 from .reads import PinnedReader, ReadError, pin_older, read_deposits, read_lent, read_longs, read_pools, with_lent, with_repay
 from .regrade import graded_now
-from .score import DEPOSIT_UNREAD
+from .score import DEPOSIT_UNREAD, RULES
 from .stakes import control_in, read_stakes
 
 log = logging.getLogger("dtao.audit")
@@ -115,7 +115,7 @@ def reads_again(source: PgSource, nodes: Nodes, block: int, rng: random.Random) 
 
 
 def _same(a: Result, b: Result) -> bool:
-    pair = [json.loads(json.dumps([x.grade, *((c.value, c.grade) for c in (x.lock, x.rug, x.cut, x.flow, x.core_flow))])) for x in (a, b)]
+    pair = [json.loads(json.dumps([x.grade, *((None if c.value is None else 0.0 if abs(c.value) < RULES.DUST else c.value, c.grade) for c in (x.lock, x.rug, x.cut, x.flow, x.core_flow))])) for x in (a, b)]
     return bool(pair[0] == pair[1])
 
 

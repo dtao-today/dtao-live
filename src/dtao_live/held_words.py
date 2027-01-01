@@ -39,7 +39,7 @@ REASONS: tuple[tuple[str, str], ...] = (
     ("circulating", "the pool could not be read"), ("pool", "the pool could not be read"), ("price", "the pool could not be read"),
     ("unknown event", "the chain sent an event the service does not know"),
     ("wallet classes", "the wallets of the owner could not be worked out"), ("holds less", "the stored trades and the chain do not agree"), ("explain", "the stored trades and the chain do not agree"),
-    ("not scored at this block", "it was not scored"), ("timeout", "our node did not answer in time"), ("timed out", "our node did not answer in time"),
+    ("no number", "a value could not be worked out"), ("not scored at this block", "it was not scored"), ("timeout", "our node did not answer in time"), ("timed out", "our node did not answer in time"),
 )
 PART = re.compile(r"(?:^|; )(lock|rug|cut|flow): ")
 

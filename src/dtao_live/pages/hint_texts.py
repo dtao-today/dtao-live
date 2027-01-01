@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .cells import MINUS, alpha, pct, unlocked_share
+from .cells import MINUS, alpha, fp, pct, unlocked_share
 from .hint_lines import releasing_word
 from .wallets import LINES
 
@@ -117,6 +117,20 @@ def _cut(res: Doc) -> list[str] | None:
 def cuts(views: dict[str, tuple[Doc, Doc]]) -> list[str]:
     """[30 days, 180 days] for the hint of Owner cut lock, each "tracing on|tracing off" """
     return [_pair(_cut(views[on][0]["cut"]), _cut(views[off][0]["cut"])) for on, off in (("L", "K"), ("L180", "K180"))]
+
+
+def _due(res: Doc) -> list[str] | None:
+    """what the value judges (rules 8.1): kept and due, of it locked and not locked, and kept but not due yet, in alpha; the days it looks back. Then the Owner cut of the window, in % of new alpha, for its card: other days, and with all
+    that opened of old locks, so it is not what the value judges"""
+    p = res["parts"]
+    if res["value"] is None and not (p.get("nothing_due") or p.get("nothing_kept")) or any(p.get(k) is None for k in ("kept_due", "locked", "not_locked", "not_due", "period_days", "net_pct")):
+        return None
+    return [alpha(p[k]) if p[k] >= .5 else "0" for k in ("kept_due", "locked", "not_locked", "not_due")] + [f"{p['period_days']:.0f}", fp(max(p["net_pct"], 0.0) / 100)[:-1]]
+
+
+def dues(views: dict[str, tuple[Doc, Doc]]) -> list[str]:
+    """`show.due`, [30 days, 180 days] for the hint of Owner cut lock, each "tracing on|tracing off"; with 0% cut the amounts stand here too, the hint leaves them out"""
+    return [_pair(_due(views[on][0]["cut"]), _due(views[off][0]["cut"])) for on, off in (("L", "K"), ("L180", "K180"))]
 
 
 def _pair(on: list[str] | None, off: list[str] | None) -> str:

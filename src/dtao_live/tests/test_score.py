@@ -1,6 +1,7 @@
 """score.py on hand-made bundles: each test names the rule it guards and fails when the rule is broken."""
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 import pytest
@@ -8,7 +9,7 @@ import pytest
 from dtao_live import ledger as L
 from dtao_live.events import GAMMA_KEY, address
 from dtao_live.model import RAO, Bundle, CheckValue, Cls, Kind, LockLife, LockPoint, Member, Move, PoolPoint, SubnetId, View, WalletPoint
-from dtao_live.score import flow_check, lock_check, net_pct, rug_check, rug_parts, rug_pct, score, wallet_rows
+from dtao_live.score import RULES, flow_check, flow_figures, lock_check, net_pct, rug_check, rug_parts, rug_pct, score, wallet_rows
 
 KEY, CTRL, OTHER, HOP, BIG, BACK, EXCHANGE = (address("0x" + c * 64) for c in "1234567")
 PAID = OTHER                                              # the name the tests of contracts and of the reviews import
@@ -281,11 +282,34 @@ def test_the_net_is_one_trade_in_the_pool_of_now() -> None:
     """whatever the pool held before, and whenever the trades were; sold and bought back = 0%; the sign of the % is that of the TAO"""
     ms = [move(KEY, Kind.SELL, 1, 10, B - 900), move(KEY, Kind.BUY, 1, 10, B - 100)]
     c = flow_check(bundle(moves=ms, pool_start={30: None, 180: None}), View.K30)
-    assert (c.parts["tao"], c.value, c.parts["window_pct"], c.grade) == (0, 0, 0, 5)
+    assert (c.parts["tao"], c.value, c.parts["window_pct"], c.grade) == (0, 0, 0, 10)
     for tao in (250, 1000):
         for kind, net in ((Kind.SELL, -30), (Kind.BUY, 30)):
             c = flow_check(bundle(moves=[move(KEY, kind, 1, 30)], pool=pool(tao)), View.K30)
             assert c.value == pytest.approx(effect(net, tao)) and c.value * net > 0 and c.parts["pool_now"] == tao
+
+
+@pytest.mark.parametrize("dust", [3e-14, -3e-14, 5e-324, -5e-324])
+def test_what_is_left_of_a_sum_of_floats_is_no_flow(dust: float) -> None:
+    """0.1 + 0.2 - 0.3 is not 0. A sale of nothing would be a 9 instead of a 10, by chance"""
+    got = flow_figures(dust, 180, True, 1000.0)
+    assert (got["value"], got["window_pct"]) == (0.0, 0.0) and RULES.check_grade("imp", got["value"]) == 10
+    real = flow_figures(-1e-6, 30, False, 1000.0)["value"]                       # a sale of 1,000 rao is one
+    assert real is not None and real < 0 and RULES.check_grade("imp", real) == 9
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("check", ["lock_check", "rug_check", "flow_check", "cut", "core"])
+def test_what_is_no_number_is_a_missing_value_and_never_a_grade(monkeypatch, bad: float, check: str) -> None:
+    from dtao_live import score as S
+    b, odd = bundle(wallets=[wallet(KEY, 20_000, 20_000)]), CheckValue(bad, 0)
+    if check in ("cut", "core"):
+        r = score(b, dict.fromkeys(View, odd) if check == "cut" else OPEN, dict.fromkeys(View, odd) if check == "core" else None)[View.L30]
+    else:
+        monkeypatch.setattr(S, check, lambda *_a: odd)
+        r = score(b, OPEN)[View.L30]
+    got = {"lock_check": r.lock, "rug_check": r.rug, "flow_check": r.flow, "cut": r.cut, "core": r.core_flow}[check]
+    assert (got.value, got.grade, got.why_null) == (None, None, S.NO_NUMBER) and r.grade == (10 if check == "core" else None)
 
 
 # (netuid, TAO in the pool, net TAO, % the price moved): what the chain's own sim_swap answered at block 9,799,102; it takes its fee of 0.05%
@@ -386,10 +410,12 @@ def test_only_the_longs_of_counted_wallets_are_closed() -> None:
 # ---------------------------------------------------------------- the grade
 def test_final_grade_is_the_weakest_check_and_needs_every_check() -> None:
     b = bundle(wallets=[wallet(KEY, 20_000, 20_000)])
-    assert score(b, OPEN)[View.L30].grade == 5
-    assert score(b, dict.fromkeys(View, CheckValue(60.0, 3)))[View.L30].grade == 3
+    assert score(b, OPEN)[View.L30].grade == 10
+    assert score(b, dict.fromkeys(View, CheckValue(60.0, None)))[View.L30].grade == 7
     r = score(b)[View.L30]
     assert r.grade is None and "cut" in (r.why_unrated or "")
+    for wallets, want in (([wallet(KEY, 0)], None), ([wallet(KEY, 20_000)], 0)):          # no lock is a 4, and the cut can be anything: not known. All of it can be sold: Rug risk 0 decides alone
+        assert score(bundle(wallets=wallets))[View.L30].grade == want
 
 
 @pytest.mark.parametrize(("registered", "trading", "is_new"), [(59, 59, True), (60, 59, True), (300, 59, True), (61, 60, False), (300, 60, False), (59, None, True), (61, None, False)])
@@ -400,7 +426,7 @@ def test_a_subnet_is_new_for_60_days_of_trading(registered: int, trading: int | 
     b = bundle(wallets=[wallet(KEY, 20_000, 20_000)], window_start={30: B - min(since, 30) * 7200, 180: B - min(since, 180) * 7200})
     b.sid, b.members = sid, [Member(sid, KEY, Cls.OWNER_KEY, sid.reg_block)]
     r = score(b, OPEN)[View.K30]
-    assert (r.why_unrated == "new") is is_new and r.lock.grade == 5 and (r.grade is None) is is_new
+    assert (r.why_unrated == "new") is is_new and r.lock.grade == 10 and (r.grade is None) is is_new
 
 
 def test_rows_of_another_registration_or_closed_rows_do_not_count() -> None:
@@ -423,20 +449,20 @@ def test_a_pending_link_whose_trail_cannot_be_worked_out_blocks_the_grade(trail)
     b = bundle([key(), who], [wallet(KEY, 20_000, 20_000), wallet(CTRL, 0)], retrace=trail)
     got = score(b, OPEN, cut_of=lambda _b, v: OPEN[v])
     assert got[View.L30].grade is None and "not settled" in (got[View.L30].why_unrated or "")
-    assert got[View.K30].grade == 5                                      # Tracing off: a possible controlled wallet is in no set
+    assert got[View.K30].grade == 10                                     # Tracing off: a possible controlled wallet is in no set
 
 
 def test_a_pending_wallet_that_got_alpha_from_the_owner_is_scored_both_ways() -> None:
     """100 alpha from the owner, sold for 100 TAO in a pool of 1,000: counted through his account or as the owner side's own sale, the same -17.4%. Bought alpha sold for
-    100 TAO: counts only as the owner side's own sale, so the link decides between 5 and 0"""
+    100 TAO: counts only as the owner side's own sale, so the link decides between 10 and 3"""
     who = Member(SID, CTRL, Cls.PENDING, B - 5000)
-    for ms, grade in (([*sent(KEY, CTRL, 100, B - 5000, 1), move(CTRL, Kind.SELL, 100, 100, B - 50)], 0), ([move(CTRL, Kind.SELL, 100, 100, B - 50)], None)):
+    for ms, grade in (([*sent(KEY, CTRL, 100, B - 5000, 1), move(CTRL, Kind.SELL, 100, 100, B - 50)], 3), ([move(CTRL, Kind.SELL, 100, 100, B - 50)], None)):
         assert score(followed([key(), who], ms, [wallet(KEY, 20_000, 20_000), wallet(CTRL, 0)]), OPEN, cut_of=lambda _b, v: OPEN[v])[View.L30].grade == grade
 
 
-@pytest.mark.parametrize(("sale", "grade"), [(100, 0), (0.001, 5)])
+@pytest.mark.parametrize(("sale", "grade"), [(100, 3), (0.001, 9)])
 def test_an_open_question_about_a_payment_blocks_no_view(sale: float, grade: int) -> None:
-    """whether the receiver had a UID decides no link any more: its account says what counts. 100 TAO sold in a pool of 1,000 are -17.4%, grade 0"""
+    """whether the receiver had a UID decides no link any more: its account says what counts. 100 TAO sold in a pool of 1,000 are -17.4%, grade 3; any sale at all is a 9"""
     who = Member(SID, OTHER, Cls.PENDING, B - 5000, sign="unsettled_miner_read", evidence=((B - 5000, 1),))
     ms = [*sent(KEY, OTHER, 100, B - 5000, 1), move(OTHER, Kind.SELL, 100, sale, B - 50)]
     got = score(followed([key(), who], ms, [wallet(KEY, 20_000, 20_000)]), OPEN, cut_of=lambda _b, v: OPEN[v])

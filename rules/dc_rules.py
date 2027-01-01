@@ -2,12 +2,15 @@ import math
 from blocks import UNLOCK_RATE  # noqa: E402
 LOCK_TAU = UNLOCK_RATE            # 4.1 / 10.10: releasing locks decay as exp(-blocks / UNLOCK_RATE) (934,866 blocks, rules/blocks.py)
 MONTH_DAYS = 30                   # 10.4: 180d Owner flow graded per month = figure x 30 / window days used
-# 10.4, the grades. Per score: (Owner alpha lock >=, Rug risk <, Owner cut lock >= (None = any), Owner flow >=)
+# 10.4, the grades 0 to 10. Per check its steps [grade, limit], from the lowest to the highest: a value has the highest grade whose limit it reaches (Rug risk: is under), no limit = every value reaches it; none = 0.
 # This is the only place a limit is written. A host may use others: src/dtao_live/limits.py puts them in here, and the site shows those it is told
-LADDER = {5: (15.0, 5.0, 90.0, -1.0), 4: (10.0, 10.0, 75.0, -3.0), 3: (5.0, 15.0, 50.0, -5.0), 2: (3.0, 25.0, 25.0, -10.0),
-          1: (1.0, 50.0, None, -15.0)}
-# rules before these that differ from them in the limits alone, and theirs: 7.5 changed Owner flow. Their stored values are graded again
-OLDER_LIMITS = {"7.4": {g: (*LADDER[g][:3], flow) for g, flow in zip((5, 4, 3, 2, 1), (-1.0, -2.0, -3.0, -5.0, -10.0))}}
+LADDER = {"rug": [[1, 80], [2, 66], [3, 50], [4, 33], [5, 25], [6, 20], [7, 15], [8, 10], [9, 5], [10, 3]],              # Rug risk
+          "imp": [[1, -50], [2, -30], [3, -20], [4, -15], [5, -10], [7, -5], [8, -3], [9, -1], [10, 0]],                # Owner flow
+          "size": [[4, None], [5, 3], [7, 5], [8, 10], [9, 15], [10, 20]],                                              # Owner alpha lock
+          "nc": [[4, None], [5, 25], [7, 50], [8, 75], [9, 90], [10, 95]]}                                              # Owner cut lock
+BEST = 10
+DUST = 1e-9           # % of price: an Owner flow under it is what is left of a sum of floats that is 0. Its sign is chance, and 0 is a limit
+TIERS = {"A": 8, "M": 5, "R": 0}      # the lowest score of Aligned, Mixed and At risk
 FLOAT_EPS_ALPHA = 0.011   # 10.14: float-noise tolerance for alpha identities only (at most 0.011 alpha); never decides a class or a grade
 WALLET_ROWS_TOL = 0.011       # the rows of a table add up to so much (alpha / tau); amounts are stored at 4 decimals
 
@@ -125,19 +128,17 @@ def check_grade(key, v):
     """10.4: the score one check alone allows (size = Owner alpha lock, rug = Rug risk, nc = Owner cut lock, imp = Owner flow)."""
     if v is None:
         return None
-    for n in (5, 4, 3, 2, 1):
-        s, r, c, i = LADDER[n]
-        if {"size": v >= s, "rug": v < r, "nc": c is None or v >= c, "imp": v >= i}[key]:
-            return n
-    return 0
+    if key == "imp" and abs(v) < DUST:
+        v = 0.0
+    return max((g for g, x in LADDER[key] if x is None or (v < x if key == "rug" else v >= x)), default=0)
 
 
 def grade(values):
     """10.4: the score is the weakest check (a null check, 4.4, is shown with its reason and does not grade). Values are UNROUNDED
     (10.13 L9: rounding is for display only). Nothing kept (values['nothing_kept'] True: net owner cut under 1% of new alpha,
-    10.14): Owner cut lock is not judged and shows grade 5; the stored share is not graded. For Owner flow on the 180-day view the
+    10.14): Owner cut lock is not judged and shows grade 10; the stored share is not graded. For Owner flow on the 180-day view the
     caller passes the monthly figure as 'imp' (10.4)."""
-    gs = [5 if (k == "nc" and values.get("nothing_kept")) else check_grade(k, values.get(k)) for k in ("size", "rug", "nc", "imp")]
+    gs = [BEST if (k == "nc" and values.get("nothing_kept")) else check_grade(k, values.get(k)) for k in ("size", "rug", "nc", "imp")]
     known = [g for g in gs if g is not None]
     if len(known) < len(gs):          # 10.15 T3: a null check -> no score, unless another check is already at grade 0
         return 0 if 0 in known else None
@@ -316,6 +317,8 @@ def paid_sales_counted(receipts, returned, sales, window_start):
 
 
 NOTHING_KEPT_FRAC = 0.01          # 10.14 / 10.15 T5 : net owner cut under 1% of new alpha -> nothing kept
+DAYS_TO_LOCK = 30                 # 10.14 (8.1): kept alpha that is younger and not locked is not due yet; the period reaches as far back behind the window
+NOTHING_DUE_REASON = "nothing due yet (what the owner side kept is under 30 days old and not locked, RULES 10.14): Owner cut lock not judged"
 NOTHING_KEPT_REASON = "nothing kept (net owner cut under 1% of new alpha, RULES 10.14): Owner cut lock not judged"
 
 

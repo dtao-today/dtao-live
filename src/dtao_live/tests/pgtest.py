@@ -113,6 +113,7 @@ def duck_schema() -> list[str]:
     text = re.sub(r"\) PARTITION BY RANGE \(block\);", ");", text)
     text = re.sub(r" REFERENCES account\b", "", text)
     text = re.sub(r"(ADD COLUMN \w+ \S+) NOT NULL", r"\1", text)                     # DuckDB adds no column with a rule
+    text = re.sub(r"SET LOCAL [^;]*;|ALTER TABLE score DROP CONSTRAINT [^;]*;", "", text).replace("CHECK (grade BETWEEN 0 AND 5)", "CHECK (grade BETWEEN 0 AND 10)")          # migration 21: DuckDB changes no rule
     out = []
     for st in (s.strip() for s in text.split(";")):
         if not st or st.startswith("CREATE INDEX"):
