@@ -1,18 +1,23 @@
 """trends.py: one value a day, from the file of the release and from our own first scores"""
 from __future__ import annotations
 
+import gzip
 import json
 import random
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from dtao_live import limits
 from dtao_live import packs as K
 from dtao_live import trends as T
+from dtao_live.cut import period_start
+from dtao_live.cut_reads import DAY, G0
 from dtao_live.db.points import Points
 from dtao_live.db.store import EventStore
-from dtao_live.model import SubnetId
+from dtao_live.model import CheckValue, SubnetId
 from dtao_live.publish import FolderSink, Publisher
 from dtao_live.tests.pgtest import BOTH, connect
 from dtao_live.tests.test_publish import History
@@ -273,6 +278,192 @@ def test_a_score_of_before_the_update_waits_for_no_owner_cut_lock(p, quiet, monk
     n, lacks, faults = T.fill(p, NoNode(), at(D + timedelta(days=1), 0, 5))
     assert (n, lacks, faults) == (1, 0, {51: f"Owner cut lock of {D}: ValueError: no days"})
     assert day(p, A).values["on"] == {"rug": 2.0, "imp": -1.0, "size": 20.0, "nc": None, "core": 3.0, "imp180": -1.0, "nc180": None, "core180": 3.0}
+
+
+# ---- own days without Owner cut lock
+NEXT = D + timedelta(days=1)
+POINT = G0 + 1200 * DAY
+
+
+@pytest.fixture
+def host(p, quiet, monkeypatch):
+    """the host on 1 Jan: the day is from a score of 7.5, its Owner cut lock could not be made, the chain values of its day point are there. B is as it should be"""
+    monkeypatch.setattr(T, "cut_at", lambda *_a: {})
+    score(p, POINT, at(D, 23), {A: None, B: None}, scores=False)
+    score(p, POINT + 50, at(NEXT, 0, 1), {A: detail(nc=7.0), B: detail(nc=8.0)}, rules="7.5")
+    T.fill(p, NoNode(), at(NEXT, 0, 5))
+    b = next(g for g in T.gaps(p) if g.sid == B)
+    p.conn.execute("UPDATE trend_day SET body = %s WHERE netuid = %s", (json.dumps({**b.body, "v": {s: [5.0] * 8 for s in T.STATES}}), B.netuid))
+    return p
+
+
+def test_the_days_of_older_rules_get_their_owner_cut_lock_later_and_only_that(host, monkeypatch):
+    before = {s: day(host, s) for s in (A, B)}
+    assert [(g.sid, g.day, g.at) for g in T.gaps(host)] == [(A, D, POINT)] and T.reach(host) == period_start(POINT)
+    asked = []
+    monkeypatch.setattr(T, "cut_at", lambda _p, _s, sid, block: asked.append((sid, block)) or {"L30": 61.0, "K30": "c", "L180": "d", "K180": 3.0})
+    m = T.make(host, NoNode(), at(NEXT, 9))
+    assert (m.filled, m.empty, asked) == (1, "", [(A, POINT + 50)])
+    a = day(host, A)
+    assert [a.values[s][k] for k in ("nc", "nc180") for s in ("on", "off")] == [61.0, "c", "d", 3.0]
+    assert all(a.values[s][k] == before[A].values[s][k] for s in T.STATES for k in T.SERIES if not k.startswith("nc")) and a.none == before[A].none and a.why == before[A].why and day(host, B) == before[B]
+    assert T.make(host, NoNode(), at(NEXT, 10)).filled == 0 and len(asked) == 1 and T.reach(host) is None and day(host, A) == a, "a second run changes nothing"
+
+
+@pytest.mark.parametrize("why, alone", [("cut: no daily value", True), ("rug: no list; cut: no daily value", False), ("a possible link is not settled: x", False), (None, False)])
+def test_a_day_without_a_score_for_want_of_its_owner_cut_lock_alone_has_one_then(p, quiet, monkeypatch, why, alone):
+    """SN66 on 29 Dec: marked "open" over 180 days, and the chart draws no score then even when every value is there. Another reason stays one"""
+    monkeypatch.setattr(T, "cut_at", lambda *_a: {})
+    score(p, POINT, at(D, 23), {A: None}, scores=False)
+    score(p, POINT + 50, at(NEXT, 0, 1), {A: detail() | {"long": {"grade": None, "why": why}}}, rules="7.5")
+    T.fill(p, NoNode(), at(NEXT, 0, 5))
+    both = {"on180": T.OPEN, "off180": T.OPEN}
+    assert {k: m for k, m in day(p, A).none.items() if m} == both
+    monkeypatch.setattr(T, "cut_at", lambda *_a: dict.fromkeys(T.ALL, 50.0))
+    assert T.fill_gaps(p, NoNode(), {}) == 1
+    assert {k: m for k, m in day(p, A).none.items() if m} == ({} if alone else both) and T.without(p, D)[D] == ({} if alone else {"Score": 1})
+
+
+def test_an_open_day_has_no_score_although_every_value_is_there(p):
+    """29 such subnets were told to nobody"""
+    T.keep(p, [(SubnetId(i, 1000), T.Day(D + timedelta(days=k), made(D).values, {"off180": T.OPEN if k else None}, {})) for i in range(29) for k in range(2)])
+    assert T.sudden(p, D + timedelta(days=2)) == "Score on 2026-12-30 (29 subnets)"
+
+
+def test_the_line_of_the_installer_stays_short(host):
+    for i in range(1, 40):
+        T.keep(host, [(A, T.Day(D + timedelta(days=i), dict.fromkeys(T.STATES, dict.fromkeys(T.SERIES, 5.0) | {"nc": None}), {}, {}, ours=True, block=1))])
+    text = T._lack_words(host, D + timedelta(days=40), True)
+    assert "Owner cut lock on 2027-01-08 (1 subnets), 2027-01-09 (1 subnets), 2027-01-10 (1 subnets) and 27 more days" in text and "2026-12-29" not in text and len(text) < 1000
+
+
+def test_a_value_that_is_there_is_never_changed(host, monkeypatch):
+    g = T.gaps(host)[0]
+    v = {s: list(x) for s, x in g.body["v"].items()}
+    v["on"][T.SERIES.index("nc")] = 12.5
+    host.conn.execute("UPDATE trend_day SET body = %s WHERE netuid = %s", (json.dumps({**g.body, "v": v}), A.netuid))
+    monkeypatch.setattr(T, "cut_at", lambda *_a: {"L30": 99.0, "K30": None, "L180": 2.0, "K180": 3.0})
+    T.fill_gaps(host, NoNode(), {})
+    x = day(host, A).values
+    assert (x["on"]["nc"], x["off"]["nc"], x["on"]["nc180"], x["off"]["nc180"]) == (12.5, None, 2.0, 3.0)
+    assert "Owner cut lock on 2026-12-29 (1 subnets)" in T.make(host, NoNode(), at(NEXT, 9)).empty
+
+
+def test_too_late_leaves_the_day_empty_and_says_so(host, monkeypatch):
+    """after the clean-up of the third night the chain values of the day point are gone"""
+    assert "The service works out Owner cut lock of 2026-12-29 within" in T.words(host, at(NEXT, 9)) and "too late" not in T.words(host, at(NEXT, 9))
+    host.conn.execute("DELETE FROM score_read WHERE block = %s", (POINT,))
+    monkeypatch.setattr(T, "cut_at", lambda *_a: {"L30": 1.0})
+    was = day(host, A)
+    m = T.make(host, NoNode(), at(NEXT, 9))
+    assert m.filled == 0 and not m.faults and day(host, A) == was and T.reach(host) is None
+    text = T.words(host, at(NEXT, 9))
+    assert "without a value: Score on 2026-12-29 (1 subnets); Owner cut lock on 2026-12-29 (1 subnets)" in text and "It is too late for Owner cut lock of 2026-12-29" in text and "works out" not in text
+
+
+def test_one_subnet_that_fails_takes_no_day_of_the_others(host, monkeypatch):
+    host.conn.execute("UPDATE trend_day SET body = (SELECT body FROM trend_day WHERE netuid = %s) WHERE netuid = %s", (A.netuid, B.netuid))
+
+    def some(_p, _s, sid, _block):
+        if sid == A:
+            raise ValueError("no days")
+        return dict.fromkeys(T.ALL, 4.0)
+    monkeypatch.setattr(T, "cut_at", some)
+    faults = {}
+    assert T.fill_gaps(host, NoNode(), faults) == 1 and faults == {51: f"Owner cut lock of {D}: ValueError: no days"} and day(host, B).values["on"]["nc"] == 4.0
+
+
+def test_a_day_of_the_rules_of_today_or_of_the_file_is_no_gap(p, quiet):
+    """what is missing in a score of 8.1 was missing then; it is named all the same"""
+    T.keep(p, [(B, made(D, None))])
+    score(p, POINT, at(D, 23), {A: None}, scores=False)
+    score(p, POINT + 50, at(NEXT, 0, 1), {A: detail(nc=None)})
+    T.fill(p, NoNode(), at(NEXT, 8))
+    assert T.gaps(p) == [] and T.without(p, D) == {D: {"Score": 1, "Owner cut lock": 1}} and "on 2026-12-29 (1 subnets)" in T.words(p, at(NEXT, 9)) and "too late" not in T.words(p, at(NEXT, 9))
+
+
+def test_a_subnet_without_trading_is_not_counted(p, quiet):
+    none = detail(rug=None, size=None, nc=None)
+    score(p, 100, at(NEXT, 0, 1), {A: none})
+    T.fill(p, NoNode(), at(NEXT, 8))
+    assert T.without(p, D) == {D: {}} and "without" not in T.words(p, at(NEXT, 9))
+
+
+def january(p, until=31):
+    """the days of the host on 1 Jan 2027: 104 subnets older than 210 days had no Owner cut lock on 29, 30 and 31 Dec"""
+    doc = json.loads(gzip.decompress(Path(__file__).with_name("trend_gaps_1jan.json.gz").read_bytes()))
+    rows = []
+    for n, (reg, spans) in doc["subnets"].items():
+        for lo, hi, (mark, *lack) in spans:
+            v = {k: None if k in lack else 5.0 for k in T.SERIES}
+            rows += [(SubnetId(int(n), reg), T.Day(date(2026, 12, 1) + timedelta(days=i), {"on": v, "off": v}, {"on": mark or None, "off": mark or None}, {}, ours=i > 27, block=i if i > 27 else None))
+                     for i in range(lo, min(hi, until))]
+    T.keep(p, rows)
+    return p
+
+
+def test_the_owner_is_told_of_days_without_values(p):
+    """29 to 31 Dec were empty for 104 subnets, SN40 lacked its 180 days, and nobody was told. Until the 28th there was nothing to tell: new subnets without trading are no fault"""
+    p, today = january(p), date(2027, 1, 1)
+    lack = T.without(p, date(2026, 12, 1), packed=True)
+    assert [lack[date(2026, 12, d)].get("Owner cut lock", 0) for d in (27, 28, 29, 30, 31)] == [0, 0, 105, 105, 104]
+    text = T.sudden(p, today)
+    assert text == T.make(p, NoNode(), at(today, 10)).sudden and "Owner cut lock on 2026-12-29 (105 subnets), 2026-12-30 (105 subnets), 2026-12-31 (104 subnets)" in text and "Rug" not in text
+    assert text.startswith("Score on 2026-12-29 (10")
+
+
+def test_new_subnets_without_trading_are_nothing_to_tell(p):
+    """December until the 28th, as it was"""
+    assert T.sudden(january(p, 28), date(2026, 12, 29)) == ""
+
+
+def test_what_is_still_being_made_is_not_told(p):
+    """right after the update the days wait for their run"""
+    january(p)
+    for day, block, point in ((29, 28, POINT), (30, 29, POINT), (31, 30, POINT + DAY)):
+        p.conn.execute("UPDATE trend_day SET block = %s WHERE day = %s", (point + 50 + block, date(2026, 12, day)))
+        p.conn.execute("INSERT INTO score_read (block, hash, ts, source, calls, missing) VALUES (%s, %s, %s, 'x', 0, '{}')", (point + 50 + block, (block + 1).to_bytes(32, "big"), at(date(2026, 12, day), 23)))
+        for n, reg in p.conn.execute("SELECT netuid, reg_block FROM trend_day WHERE day = %s", (date(2026, 12, day),)).fetchall():
+            p.conn.execute("INSERT INTO score (netuid, reg_block, view, block, rules, detail) VALUES (%s, %s, 'L30', %s, '7.5', '{}')", (n, reg, point + 50 + block))
+    for point in (POINT, POINT + DAY):
+        p.conn.execute("INSERT INTO score_read (block, hash, ts, source, calls, missing) VALUES (%s, %s, %s, 'x', 0, '{}')", (point, point.to_bytes(32, "big"), at(date(2026, 12, 29), 3)))
+    assert len({g.day for g in T.gaps(p) if g.at is not None}) == 3 and T.sudden(p, date(2027, 1, 1)) == ""
+    p.conn.execute("DELETE FROM score_read WHERE block = %s", (POINT,))                                                  # the clean-up took what two of them need
+    assert "2026-12-29" in (text := T.sudden(p, date(2027, 1, 1))) and "2026-12-30" in text and "2026-12-31" not in text
+
+
+@pytest.mark.parametrize("n", [7, 4])
+def test_many_days_are_not_all_named_and_few_subnets_are_not_told(p, n):
+    sids = [SubnetId(i, 1000) for i in range(1, n + 1)]
+    T.keep(p, [(s, made(D + timedelta(days=i), None if i and i != 3 else 5.0)) for s in sids for i in range(8)])
+    assert T.sudden(p, D + timedelta(days=8)) == ("" if n == 4 else "; ".join(f"{k} on 2026-12-30 (7 subnets), 2026-12-31 (7 subnets), 2027-01-02 (7 subnets) and 3 more days" for k in ("Score", *T.WORDS)))
+
+
+def test_a_day_without_any_value_is_told_when_the_day_before_had_them(p):
+    assert T.keep(p, [(SubnetId(i, 1000), made(D + timedelta(days=d), None if d else 5.0)) for i in range(9) for d in range(2)]) == 18
+    assert all(f"{k} on 2026-12-30 (9 subnets)" in T.sudden(p, D + timedelta(days=2)) for k in ("Score", *T.WORDS))
+
+
+def test_a_check_at_0_makes_the_score_without_the_others():
+    x = dict.fromkeys(T.SERIES, 5.0) | {"nc": None}
+    assert T._no_score(x, T.GRADED[""]) and not T._no_score(x, T.GRADED["180"]) and not T._no_score(x | {"rug": 99.0}, T.GRADED[""]) and T._no_score(x | {"size": "c"}, T.GRADED[""])
+
+
+def test_the_value_does_not_need_the_locks_at_the_first_block_of_the_window(p, monkeypatch):
+    """SN40 on 29 and 30 Dec: its packed day at the start of the 180 days has no lock amounts. Only the new locks of the window need them"""
+    from dtao_live import cut, former_days, score as S
+    from dtao_live.cut_match import Judged
+    b = SimpleNamespace(day_parts=(), changes=())
+    monkeypatch.setattr(T, "_day_point", lambda *_a: 5)
+    monkeypatch.setattr(T, "replace", lambda x, **_k: x)
+    monkeypatch.setattr(former_days, "joined", lambda *_a: ())
+    monkeypatch.setattr(S, "sets_of", lambda _b: None)
+    why = {"L30": "lock_start_perm:X not read", "K30": "day parts have a hole after block 5", "L180": "lock_start_rel:X not read", "K180": None}
+    monkeypatch.setattr(cut, "owner_cut_lock", lambda _b, v, _s: CheckValue(7.0, 4) if why[v.value] is None else CheckValue(None, None, why_null=why[v.value]))
+    fields = {f: 0 for f in Judged.__dataclass_fields__}
+    monkeypatch.setattr(cut, "judged", lambda _b, tracing, _s: {n: Judged(**fields | {"value": 30.0 + n, "nothing_kept": n == 180, "nothing_due": False}) for n in (30, 180)})
+    source = SimpleNamespace(subnets=lambda _b: [A], bundle=lambda *_a, **_k: b, former_days=lambda _s: ())
+    assert T.cut_at(p, source, A, 9) == {"L30": 60.0, "K30": None, "L180": "c", "K180": 7.0}
 
 
 def test_nothing_due_yet_has_its_own_letter(p, quiet):

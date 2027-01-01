@@ -54,6 +54,15 @@ def test_only_missing_days_come_and_none_twice(points, tmp_path):
     assert day_rows.bring(points, f) == 2, "an older release has deleted them: they come again"
 
 
+def test_the_days_go_back_to_an_older_value_that_is_to_be_made_too(points, tmp_path):
+    """1 Jan: 29 to 31 Dec had no Owner cut lock on the host, because only the days of the last score had come"""
+    n = (END - period_start(END)) // DAY
+    f = packed(tmp_path / "x", [[A.netuid, A.reg_block, END - (i + 1) * DAY, END - i * DAY, {"mined": 2.0}] for i in range(3, n + 5)])
+    assert day_rows.bring(points, f) == n - 3 and points.day_parts(A, 0, END)[0].from_block == period_start(END)
+    assert day_rows.bring(points, f, since=period_start(END) - 2 * DAY) == 2 and points.day_parts(A, 0, END)[0].from_block == period_start(END) - 2 * DAY
+    assert day_rows.bring(points, f, since=END) == 0 == day_rows.bring(points, f), "a later one takes nothing away from the last score"
+
+
 def test_a_part_of_a_day_that_is_there_is_not_doubled(points, tmp_path):
     f = packed(tmp_path / "x", [[1, 100, END - 4 * DAY, END - 3 * DAY + 100, {"mined": 2.0}]])
     assert day_rows.bring(points, f) == 0

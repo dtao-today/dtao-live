@@ -1,6 +1,6 @@
 # Differences from the backend of dtao.today
 
-The backend of the site, release 0.2.19, has the same code for rules, scores, chain reads, events and the service as this repository,
+The backend of the site, release 0.2.20, has the same code for rules, scores, chain reads, events and the service as this repository,
 together with the parts that belong to the site alone. The differences:
 
 - **Installation:** `bootstrap.py` makes the whole past from public sources, and `docker/` runs everything in containers. The
@@ -13,6 +13,21 @@ together with the parts that belong to the site alone. The differences:
   the epochs of a subnet with a short tempo (SN1) from the chain's count (`bootstrap.py`: `OldEvents`, `short_epochs`). It reads a stake share that the chain hadn't moved yet from the older map (`cut_reads.py`).
 - **Removed:** unused code for manual decisions, since all links come from the rules. Also the page builder and the design of the
   site, and the installer of its host.
+
+## Release 0.2.20, January 2027
+
+The rules, the limits, the settings and the tables of the database stay those of 0.2.19.
+
+- **"Not due" and "0% cut" count as known.** A check in this state has a grade but no number. 0.2.19 took it for a missing value and went on showing the last older number.
+  No score was affected (`held.py`). The log now says when an Owner cut lock is shown in another state than the one just worked out.
+- **No score is stored with an Owner cut lock of older rules** while the values are made again after an update (`cycle.py`).
+- **Alignment trends: days that lack their Owner cut lock are filled in** (`trends.py`). A day whose score was made before rules 8.1 gets its Owner cut lock worked out by today's rule, from the
+  chain values stored on your machine. They are kept for two to three days only. A day that is older stays a gap. A value that is there never changes, and no node is asked.
+- **The line under Owner cut lock** in the table is the Owner cut of the window again, "of 61% cut". 0.2.19 had written there what the value judges, "of 36% kept, 60d". Value, grade and score are unchanged.
+- **The days of the trends that come with the release are corrected** (`trend_days.json.xz`) on 21 subnets, between 14 August and 24 December 2026. They take the place of the older ones at the first start. No score uses them.
+- The log names the days of the last 30 on which clearly more subnets lack a value than on the day before. Without containers, `python -m dtao_live.trends --config FILE` lists the days
+  without a value.
+- **An installation from before:** `git pull`, then `docker/dtao.sh start`. From 0.2.19 there is no new table, and the scores don't wait. From an older version the steps of 0.2.19 below apply too.
 
 ## Release 0.2.19, January 2027
 

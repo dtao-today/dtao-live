@@ -24,15 +24,16 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import trends as trend_days
 from . import audit, day_rows, disks, first_prices, hung, limits, lock_maps, miner_lists, old_data, owner_positions, owner_trail, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
-from .held import COLUMN, Shown, shown, stamp
+from .held import COLUMN, Shown, odd_states, shown, stamp
 from .alert_texts import GOOD, NAME, Tag
 from .alerts import Alerts, InTable, Telegram, Teller, ping
 from .chain_form import ChainForm
@@ -54,7 +55,7 @@ from .ledger_reads import LedgerReads
 from .lock_moves import bring as bring_locks
 from .lock_moves import right_modes
 from .miner_lists import MinerLists
-from .model import Cls, SubnetId, View
+from .model import Cls, Result, SubnetId, View
 from .names import Names
 from . import nodes as nodes_
 from .nodes import Nodes, Stop
@@ -218,6 +219,7 @@ class Service:
     chart_packs: Packs | None = None                         # and these are their files, or what is left of them when charts are off
     trends: Trends | None = None                             # the values of every day for the card "Alignment trends"; None = off
     trend_packs: Packs | None = None                         # their files, or what is left of them
+    odd_before: set[SubnetId] = field(default_factory=set)    # other_state() at the score before
     _trend_run: trend_days.Made | None = None                # a finished run that could not go up yet: nothing may be sent then
     old_packs: Packs | None = None                           # packs of before are still in the store, and none are made now
     set_at: float = float("-inf")                            # when the last set was offered
@@ -367,6 +369,7 @@ class Service:
         self.part("linked wallets", lambda: self.links(block))
         self.shown = shown(block, self.outcome.results, self.outcome.withheld, self.outcome.state.pools, self.points, self.outcome.unread)
         self.part("alerts", lambda: self.no_new_score(self.shown))
+        self.part("alerts", partial(self.other_state, self.outcome.results, self.shown))
         if self.prices is not None:
             self.prices.blocked = self.blocked()                 # before the basis: the thread may take both at any moment
             self.prices.older_rules = self.hourly.first_state or block if self.hourly is not None and self.older_rules() and self.says_scores() else None
@@ -416,6 +419,12 @@ class Service:
         for key in self.alerts.open():
             if key.split(":")[0] in ("held", "fell", "expired") and key not in now:                         # also the one row for all of them of 0.2.9
                 self.alerts(key, None)
+
+    def other_state(self, made: Iterable[Result], see: Shown) -> None:
+        """does the site show a number where the newest value is "not due" or "0% cut", or the other way round, for a second time in a row? Then something put an old value in its place (1 Jan, held.py)"""
+        odd = {r.sid for r in odd_states(made, see)}
+        again, self.odd_before = odd & self.odd_before, odd
+        self.alerts("shown", ", ".join(f"SN{s.netuid}" for s in sorted(again, key=lambda s: s.netuid)) if again else None)
 
     def every(self) -> int:
         """seconds from the start of a score block to the start of the next"""
@@ -793,6 +802,7 @@ class Service:
     def daily_trends(self) -> None:
         """asked in every round: what a finished run made goes up, the packs first and then their name in prices.json; the next run begins behind the first score of a UTC day. Nothing waits for it"""
         if self.trends is None or self.trend_packs is None:
+            self.alerts("trends:empty", None)                       # switched off: nobody would close it
             return
         try:
             self._trend_run = self.trends.ready() or self._trend_run
@@ -803,6 +813,8 @@ class Service:
                         self.prices.tell_trends(self.trend_packs.online or self.outcome.block, self.trend_packs.online_n)
                 self.trends.start(busy=self.charts is not None and self.charts.running)
             self.alerts("trends", self.trends.problem())
+            if self.trends.sudden is not None:
+                self.alerts("trends:empty", self.trends.sudden or None)
         except Exception as e:  # noqa: BLE001 - no reason to stop scores and prices
             log.exception("alignment trends")
             self.alerts("trends", f"The alignment trends could not be made: {clean(f'{type(e).__name__}: {e}')[:200]}.")
@@ -1342,7 +1354,7 @@ def build(s: Settings, run: bool = False) -> Service:
         log.info("%s days of the release for the alignment trends stored", n)
     if done := svc.at_start("kind of the locks after a key swap", lambda: right_modes(points)):
         log.info("the kind of a lock after a key swap is set right on %s", ", ".join(done))
-    if run and (n := svc.at_start("first days of the release", lambda: day_rows.bring(points))):                # before all that puts something into stored days. bootstrap.py works all of its days out itself
+    if run and (n := svc.at_start("first days of the release", lambda: day_rows.bring(points, since=trend_days.reach(points)))):                # before all that puts something into stored days. bootstrap.py works all of its days out itself
         log.info("%s days before the first stored ones came with the release", n)
     if n := svc.at_start("stake of the routers", lambda: router_ends.bring(points)):
         log.info("%s days have the stake of their routers now", n)

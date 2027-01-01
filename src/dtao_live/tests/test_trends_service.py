@@ -31,10 +31,10 @@ class Run:
     def is_alive(self):
         return self.alive
 
-    def end(self, docs, block=5, lacks=0):
+    def end(self, docs, block=5, lacks=0, **more):
         self.alive = False
         with open(self.outs[-1][1], "w") as f:
-            json.dump({"block": block, "time": "2026-12-30T00:01:00Z", "docs": docs, "lacks": lacks, "stored": len(docs), "faults": {}}, f)
+            json.dump({"block": block, "time": "2026-12-30T00:01:00Z", "docs": docs, "lacks": lacks, "stored": len(docs), "faults": {}, **more}, f)
 
 
 @pytest.fixture
@@ -104,6 +104,21 @@ def test_no_run_beside_the_price_charts_and_a_fault_stops_nothing(s, monkeypatch
     assert "trends" in svc.alerts.open() and s.step()
 
 
+def test_days_without_values_are_told_once_a_run_has_ended(s, monkeypatch):
+    """nothing before the first run after a start has ended: it is the one that fills the days"""
+    said = []
+    monkeypatch.setattr(s.svc, "alerts", lambda key, text, since=None: said.append((key, text)) if key == "trends:empty" else None)
+    s.svc.daily_trends()
+    s.svc.daily_trends()
+    assert said == []
+    s.run.end({"1": DOC}, sudden="Owner cut lock on 2026-12-29 (104 subnets)")
+    s.svc.daily_trends()
+    assert said[-1] == ("trends:empty", "Owner cut lock on 2026-12-29 (104 subnets)")
+    s.svc.trends.sudden = ""
+    s.svc.daily_trends()
+    assert said[-1] == ("trends:empty", None)
+
+
 def test_switched_off_the_files_go_and_nobody_is_told_of_them(s):
     svc = s.svc
     svc.daily_trends()
@@ -112,6 +127,10 @@ def test_switched_off_the_files_go_and_nobody_is_told_of_them(s):
     folder = svc.trend_packs.folder
     svc.trends, svc.trend_packs, svc.prices.trends = None, SV.trend_files(svc.publisher, folder, 0), None
     svc.trend_packs.clock = lambda: s.now
+    svc.alerts("trends:empty", "Owner cut lock on 2026-12-29 (104 subnets)")
+    assert "trends:empty" in svc.alerts.open()
+    svc.daily_trends()
+    assert "trends:empty" not in svc.alerts.open(), "nobody else would close it"
     (s.out / "prices.json").write_text(json.dumps({"schema": "dtao-prices/1"}))
     for _ in range(3):
         svc.old_files()

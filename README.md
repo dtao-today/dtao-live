@@ -44,7 +44,7 @@ sold: its sale counts in Owner flow. Alpha sent to a listed exchange counts as s
 
 ## Run it
 
-**State (January 2027):** the scoring code is that of release 0.2.19 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
+**State (January 2027):** the scoring code is that of release 0.2.20 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
 The short test ran through twice, on 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15 ([what came out](INSTALL.md#a-short-test-first)). The
 steps for the whole past ran one by one on 27 December, some of them with helper scripts and parts of them with earlier code
 ([what ran how](INSTALL.md#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet.

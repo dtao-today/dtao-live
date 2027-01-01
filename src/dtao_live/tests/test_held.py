@@ -16,6 +16,8 @@ from dtao_live.detect import UNDECIDED, Detection
 from dtao_live.held import by_rule
 from dtao_live.model import RAO, CheckValue, Cls, Member, SubnetId, View, WalletPoint
 from dtao_live.reads import ss58
+from dtao_live.regrade import OLD_CUT
+from dtao_live.rule_code import RULES
 from dtao_live.tests import test_db_reads as TR
 from dtao_live.tests.test_service import REG, START, w  # noqa: F401 - the fixture
 
@@ -245,6 +247,37 @@ def test_a_score_never_ends_by_age_and_its_grades_have_the_limits_of_now(old, ru
     assert (got.results[0].cut.value, got.results[0].cut.grade) == (95.0, 10)
 
 
+@pytest.mark.parametrize("part, why", [("nothing_due", RULES.NOTHING_DUE_REASON), ("nothing_kept", RULES.NOTHING_KEPT_REASON)])
+@pytest.mark.parametrize("graded", [True, False])
+def test_a_check_with_a_grade_is_known_also_without_a_value(old, part, why, graded):
+    """SN57, 133, 136, 139 on 1 Jan: "not due" became the 0% of the block before. With a score it would have stood for ever"""
+    now = CheckValue(None, RULES.BEST, why, parts={part: 1.0})
+    new = replace(old, block=old.block + 300, cut=now, **({"grade": 4} if graded else {"grade": None, "why_unrated": "new"}))
+    got = SV.shown(new.block, [new], {}, {}, Past(replace(old, cut=CheckValue(0.0, 4))))
+    assert got.results == [new] and not got.held and not got.used
+
+
+@pytest.mark.parametrize("now, then", [(CheckValue(None, 10, "nothing due"), CheckValue(0.0, 0)), (CheckValue(None, 0, "nothing kept"), CheckValue(40.0, 4)), (CheckValue(40.0, 4), CheckValue(None, 10, "nothing due"))])
+def test_the_owner_is_told_when_the_site_shows_another_state_than_the_newest_value(scored, old, monkeypatch, now, then):
+    """SN57, 133, 136, 139 showed a number for two hours where "not due" had been worked out. Once can be chance, twice in a row cannot"""
+    svc, said = scored.svc, []
+    monkeypatch.setattr(svc, "alerts", lambda key, text, since=None: said.append((key, text)))
+    new = replace(old, block=old.block + 300, cut=now)
+    wrong, right = H.Shown([replace(new, cut=then)], {}, {(SID, View.L30): H.Held(("cut",), old.block, "x")}), H.Shown([new], {})
+    for see in (wrong, right, wrong, wrong, right):
+        svc.other_state([new], see)
+    assert said == [("shown", None)] * 3 + [("shown", "SN1"), ("shown", None)]
+
+
+def test_an_older_score_or_a_check_that_is_missing_is_no_other_state(old):
+    """a whole older score stands with its own numbers and date; what has no grade is not known; another number is no other state"""
+    new = replace(old, block=old.block + 300, cut=CheckValue(None, 10, "nothing due"))
+    assert H.odd_states([new], H.Shown([old], {}, {(SID, View.L30): H.Held(("score",), old.block, "x")})) == []
+    assert H.odd_states([new], H.Shown([old], {})) == [new]
+    assert H.odd_states([replace(new, cut=CheckValue(None, None, "x"))], H.Shown([old], {})) == [] == H.odd_states([replace(new, cut=CheckValue(3.0, 0))], H.Shown([old], {}))
+    assert H.odd_states([new], H.Shown([], {})) == []
+
+
 @pytest.mark.parametrize("rules", ["7.2", "7.4", "7.5", "8.0"])
 def test_an_owner_cut_lock_of_the_rules_before_8_1_is_never_held(old, rules):
     """it is another number: neither as a check that is missing in a new score, nor in a whole older score. Then the subnet says what is missing"""
@@ -312,7 +345,8 @@ def test_a_score_made_under_a_hold_is_never_the_last_settled_one(scored, by_hand
         w.svc.cycle.older_rules = lambda: True
     w.step()
     r = [r for r in w.source.points.results(w.chain.head) if r.sid == SID]
-    assert all(x.grade is None or "hold was open" in x.why_unrated for x in r) and any(x.grade is not None for x in r)
+    assert all(x.grade is None or "hold was open" in x.why_unrated for x in r) and any(x.grade is not None for x in r) is by_hand
+    assert by_hand or all(x.cut.value is None and x.cut.grade is None and x.cut.why_null == OLD_CUT for x in r), "never the rules of today beside the Owner cut lock of before"
     assert w.source.points.last_with(SID, View.L30, w.chain.head + 1, "grade").block == good and w.svc.audit().ok
 
 

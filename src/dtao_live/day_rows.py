@@ -56,15 +56,15 @@ def former(path: Path = PACKED) -> dict[SubnetId, list[DayPart]]:
     return out
 
 
-def bring(points: Points, path: Path = PACKED) -> int:
-    """how many days were missing in what Owner cut lock needs at the last score block, and are there now"""
+def bring(points: Points, path: Path = PACKED, since: int | None = None) -> int:
+    """how many days were missing in what Owner cut lock needs at the last score block, and are there now. since: an earlier value is to be worked out too, whose days begin there (trends.reach)"""
     block = points.last_state_block()
     if block is None:
         return 0
     have: dict[SubnetId, list[tuple[int, int]]] = {}
     for n, reg, a, b in points.conn.execute("SELECT netuid, reg_block, from_block, to_block FROM day_part").fetchall():
         have.setdefault(SubnetId(n, reg), []).append((a, b))
-    lo = period_start(block)
+    lo = min(period_start(block), period_start(block) if since is None else since)
     gaps = {s for s, days in have.items() if min(a for a, _b in days) > lo}                      # a young subnet too: that it has nothing before is seen below
     if not gaps:
         return 0

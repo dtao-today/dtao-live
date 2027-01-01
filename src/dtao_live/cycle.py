@@ -36,6 +36,7 @@ from .old_questions import CONTRACT, MINER, PRICES, UPLOADER, USED, OldQuestions
 from .pgsource import PgSource, address
 from .pool_grid import PoolGrid
 from .publish import SCORES_ONLY
+from .regrade import OLD_CUT
 from .reads import REG_UNREAD, Link, Lost, Pin, PinnedReader, ReadError, State, Subnet, read_deposits, read_state, read_subnets, trading, with_deposits
 from .score import score
 from .settings import Settings
@@ -658,7 +659,7 @@ class Cycle:
             out.withheld.setdefault(sid, f"the pool could not be read at block {out.block}")
         if doubt := sorted(self.points.open_holds().keys() & SCORES_ONLY | ({"rules"} if self.older_rules() else set())):     # somebody doubts them, or they are made with values of older rules: such a score is never "the last settled one"
             out.results = [r if r.grade is None else dataclasses.replace(r, why_unrated=f"made while a hold was open: {', '.join(doubt)}") for r in out.results]
-        self.points.save_results(out.results)
+        self.points.save_results([self._one_rule(r) for r in out.results])
 
     def _read_ledger(self, asks: Sequence[Any], until: float) -> bool:
         """is there anything new for the subnets that asked? Whatever goes wrong here costs no subnet its score"""
@@ -677,7 +678,12 @@ class Cycle:
         self.alive()
         block = self.points.last_state_block()
         assert block is not None
-        return self.score_one(self.source.bundle(sid, block))
+        return {v: self._one_rule(r) for v, r in self.score_one(self.source.bundle(sid, block)).items()}
+
+    def _one_rule(self, r: Result) -> Result:
+        """what is stored: while the values of older rules are not made again, a score would say the rules of today and have the Owner cut lock of before. 1 Jan: four subnets that are too new for a score
+        then showed that 0% for two hours, because a check of a subnet without a score is taken from its last stored row"""
+        return dataclasses.replace(r, grade=None, cut=CheckValue(None, None, why_null=OLD_CUT)) if self.older_rules() else r
 
     def _reconcile(self, sid: SubnetId, prev: State | None, now: State) -> list[Any]:
         if prev is None:

@@ -157,10 +157,9 @@ def judged(t: Doc) -> float | None:
     return t["total"] if kept is None or not new else kept / new
 
 
-def judged_line(t: Doc) -> str:
-    """the line under Owner cut lock: "of 18% kept, 60d", what it judges and how many days it looks back; a row of before rules 8.1: "of 18% cut" """
-    x, days = fp(judged(t) or 0.0), t.get("period_days")
-    return f"of {x} cut" if t.get("period_kept") is None or not days else f"of {x} kept, {days:.0f}d"
+def cut_line(t: Doc) -> str:
+    """the line under Owner cut lock: "of 18% cut", the number of the card Owner cut for the same window and tracing: one number for one thing. What the lock judges is `judged`, in the hint"""
+    return f"of {fp(max(t['total'] or 0.0, 0.0))} cut"
 
 
 def _cut(s: Doc, on: bool, auto_lock: bool | None, traded: bool) -> list[Any]:
@@ -177,8 +176,8 @@ def _cut(s: Doc, on: bool, auto_lock: bool | None, traded: bool) -> list[Any]:
         flags = [0 if x is None else off, "" if mine == "0%" or not total or total <= 1e-9 else mine]
         return [f"{fp(max(of, 0.0))} cut", "good nk", "", "nokept", *flags]
     if later:
-        return ["not due", NEUTRAL, judged_line(t), "notdue", off, "" if mine == "0%" else mine]
-    return [pct(x, False, "nc"), tone(s["check_grades"]["nc"]), judged_line(t), "", off, "" if mine == "0%" else mine]
+        return ["not due", NEUTRAL, cut_line(t), "notdue", off, "" if mine == "0%" else mine]
+    return [pct(x, False, "nc"), tone(s["check_grades"]["nc"]), cut_line(t), "", off, "" if mine == "0%" else mine]
 
 
 def view(row: Doc, auto_lock: bool | None, traded: bool, young: bool) -> Doc:

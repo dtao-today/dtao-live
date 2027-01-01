@@ -9,6 +9,7 @@ Not held:
   a check we do know got worse       its grade is below the held score: the new checks are shown and the score says "pending". (A check that is at 0 for
                                      certain already makes the score 0 in score.py.) For a subnet that is out its new checks are in doubt: all "pending"
   the pool was not read              there is no price either; the next cycle reads it again
+  a check that has a grade           it is known, also without a value: nothing is due yet, or nothing was kept (RULES 10.14)
   a new subnet's check               it has no score, but its last values of the last two hours stay in place of a check that could not be read
 
 There is no time limit: the last settled score stays, with the date it is from, until there is a new one. Only Owner cut lock of the rules before 8.1 is
@@ -162,10 +163,17 @@ def young(r: Result) -> bool:
     return (r.why_unrated == RULES.NEW_VIEW_REASON or "-day window start" in (r.why_unrated or "")) and not any("former owner" in (getattr(r, k).why_null or "") for k in CHECKS)
 
 
+def odd_states(made: Iterable[Result], see: Shown) -> list[Result]:
+    """the results whose Owner cut lock is known and is shown as something else: a number against "not due" or "0% cut". A whole older score is another thing: it stands with its own numbers and its date"""
+    now = {(r.sid, r.view): r.cut for r in see.results}
+    return [r for r in made if r.cut.grade is not None and (c := now.get((r.sid, r.view))) is not None and c.grade is not None and (c.value is None) != (r.cut.value is None)
+            and ("score",) != getattr(see.held.get((r.sid, r.view)), "what", None)]
+
+
 def _checks(out: Shown, block: int, r: Result, store: Store, unrated: bool = False) -> Result:
     for k in CHECKS:
         c: CheckValue = getattr(r, k)
-        if c.value is None and not by_rule(c.why_null) and (old := store.last_with(r.sid, r.view, r.block, k, unrated)) is not None \
+        if c.value is None and c.grade is None and not by_rule(c.why_null) and (old := store.last_with(r.sid, r.view, r.block, k, unrated)) is not None \
                 and not (unrated and block - old.block > YOUNG_MAX) and getattr(now := graded_now(old), k).value is not None:               # Owner cut lock of older rules is none of today
             out.used.add(old.block)
             had = out.held.get((r.sid, r.view))

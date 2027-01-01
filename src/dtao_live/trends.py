@@ -54,6 +54,9 @@ ALL = (*STATES.values(), *LONG.values())
 CHECK = {"rug": "rug", "imp": "flow", "size": "lock", "nc": "cut", "core": "core_flow"}        # name in the file (that of live.json) -> part of a stored score: Rug risk, Owner flow, Owner alpha lock, Owner cut lock, Core flow
 LONG_CHECK = {"imp180": "flow", "nc180": "cut", "core180": "core_flow"}                        # the same over 180 days. Rug risk and Owner alpha lock have no window
 SERIES = (*CHECK, *LONG_CHECK)
+GRADED = {"": ("rug", "imp", "size", "nc"), "180": ("rug", "imp180", "size", "nc180")}          # the checks a score is the lowest of, over 30 and 180 days
+MANY, LOOK_DAYS = 5, 30                          # so many more subnets without a value than on the day before are told; so many days are looked at
+WORDS = {"Rug risk": ("rug",), "Owner flow": ("imp", "imp180"), "Owner alpha lock": ("size",), "Owner cut lock": ("nc", "nc180"), "Core flow": ("core", "core180")}
 CUTS = {"nc": STATES, "nc180": LONG}             # Owner cut lock -> the views it comes from
 MARKS = {"none": "", "none180": "180"}          # field with the days that have no score -> what its state is called in Day.none: "on", "on180"
 NOTHING_KEPT, NOTHING_DUE = "c", "d"            # Owner cut lock: "0% cut" and "nothing due yet", not judged
@@ -295,17 +298,135 @@ def _large(detail: Mapping[str, Any], name: Callable[[str], str]) -> set[str] | 
     return None if rug.get("value") is None else {name(r["coldkey"]) for r in rug.get("rows") or () if r.get("group") == "large_holder"}
 
 
+def _day_point(points: Points, block: int) -> int | None:
+    """the last day point at or before a score block, when its chain values are stored"""
+    at: int | None = points.conn.execute("SELECT max(block) FROM score_read WHERE block <= %s AND block > %s AND mod(block - %s, %s) = 0", (block, block - DAY, G0, DAY)).fetchone()[0]
+    return at
+
+
 def cut_at(points: Points, source: PgSource, sid: SubnetId, block: int) -> dict[str, float | str | None]:
     """view -> Owner cut lock by today's rules at the last day point before a score block, from the stored days; none where that point or a day is not stored. For scores of the rules before 8.1"""
     from . import cut, former_days
     from .score import sets_of
-    at = points.conn.execute("SELECT max(block) FROM score_read WHERE block <= %s AND block > %s AND (block - %s) %% %s = 0", (block, block - DAY, G0, DAY)).fetchone()[0]
+    at = _day_point(points, block)
     if at is None or sid not in source.subnets(at):
         return {}
     b = source.bundle(sid, at, days=True)
     b = replace(b, day_parts=former_days.joined(b.day_parts, b.changes, source.former_days(sid)))
-    s = sets_of(b)
-    return {v: _cut(dataclasses.asdict(cut.owner_cut_lock(b, View(v), s))) for v in ALL}
+    s, out = sets_of(b), dict[str, float | str | None]()
+    for v in ALL:
+        c = cut.owner_cut_lock(b, View(v), s)
+        if (x := _cut(dataclasses.asdict(c))) is None and "lock_start_" in (c.why_null or ""):     # only the new locks of the window need the locks at its first block, the value does not
+            j = cut.judged(b, View(v).tracing, s)[View(v).days]
+            x = NOTHING_KEPT if j.nothing_kept else NOTHING_DUE if j.nothing_due else j.value
+        out[v] = x
+    return out
+
+
+# ---- own days that lack it: an update to other rules came before they were stored, and the days they need were not there
+@dataclass(frozen=True, slots=True)
+class Gap:
+    sid: SubnetId
+    day: date
+    block: int                                  # of the score the day is from
+    at: int | None                              # the day point its Owner cut lock is of; None = its chain values are not stored any more
+    body: Mapping[str, Any]
+
+
+def gaps(points: Points) -> list[Gap]:
+    """own days from scores of the rules before 8.1 without Owner cut lock, where the other checks are known"""
+    out, seen = [], dict[int, int | None]()
+    for n, reg, day, block, raw, rules in points.conn.execute(
+            "SELECT netuid, reg_block, day, block, body, (SELECT min(s.rules) FROM score s WHERE s.netuid = t.netuid AND s.reg_block = t.reg_block AND s.block = t.block) "
+            "FROM trend_day t WHERE ours AND block IS NOT NULL ORDER BY block, netuid").fetchall():
+        v = (body := _json(raw))["v"]
+        if not other_cut(rules or "") or all(v[s][SERIES.index(k)] is not None for s in STATES for k in CUTS) or all(v[s][SERIES.index("rug")] is None for s in STATES):
+            continue
+        if block not in seen:
+            seen[block] = _day_point(points, block)
+        out.append(Gap(SubnetId(n, reg), day, block, seen[block], body))
+    return out
+
+
+def reach(points: Points) -> int | None:
+    """the first block the days of Owner cut lock must go back to for gaps() (day_rows.bring)"""
+    from .cut import period_start
+    return min((period_start(g.at) for g in gaps(points) if g.at is not None), default=None)
+
+
+def fill_gaps(points: Points, source: PgSource, faults: dict[int, str]) -> int:
+    """how many of them have it now. Only what is empty gets a value, subnet by subnet: a run that is stopped goes on with the rest"""
+    n = 0
+    for g in gaps(points):
+        if g.at is None:
+            continue
+        try:
+            new = cut_at(points, source, g.sid, g.block)
+        except Exception as e:  # noqa: BLE001 - one subnet must not take the days of the others
+            faults[g.sid.netuid] = clean(f"Owner cut lock of {g.day}: {type(e).__name__}: {e}")[:200]
+            continue
+        v = {s: list(g.body["v"][s]) for s in STATES}
+        for k, of in CUTS.items():
+            for s in STATES:
+                if v[s][SERIES.index(k)] is None:
+                    v[s][SERIES.index(k)] = new.get(of[s])
+        if v != g.body["v"]:
+            none = {k: m for k, m in (g.body.get("none") or {}).items() if m != OPEN or not _only_cut(points, g, k, v)}
+            points.conn.execute("UPDATE trend_day SET body = %s WHERE netuid = %s AND reg_block = %s AND day = %s AND ours",
+                                (json.dumps({**g.body, "v": v, "none": none}, separators=(",", ":"), sort_keys=True), g.sid.netuid, g.sid.reg_block, g.day))
+            n += 1
+    return n
+
+
+def _only_cut(points: Points, g: Gap, mark: str, v: Mapping[str, Sequence[Any]]) -> bool:
+    """the day had no score in this view for want of its Owner cut lock alone, and that is there now: then it has one"""
+    state, long_ = mark.removesuffix("180"), mark.endswith("180")
+    row = points.conn.execute("SELECT why FROM score WHERE netuid = %s AND reg_block = %s AND view = %s AND block = %s", (g.sid.netuid, g.sid.reg_block, (LONG if long_ else STATES)[state], g.block)).fetchone()
+    return row is not None and bool(row[0]) and all(x.startswith("cut: ") for x in row[0].split("; ")) and all(v[state][SERIES.index(k)] is not None for k in GRADED["180" if long_ else ""])
+
+
+def _some(days: Sequence[str]) -> str:
+    return ", ".join(days[:3]) + (f" and {len(days) - 3} more days" if len(days) > 3 else "")
+
+
+def without(points: Points, since: date, packed: bool = False, but: Collection[tuple[SubnetId, date]] = ()) -> dict[date, dict[str, int]]:
+    """day -> check -> how many subnets have no value of it: for the line of the installer, the log and the alert. A subnet that does not trade yet has never had one and is not counted, one that is too new for a score
+    lacks no score. packed: the days of the release's file too. but: these are on their way"""
+    out, trades = dict[date, dict[str, int]](), set[SubnetId]()
+    for n, reg, day, raw in points.conn.execute("SELECT netuid, reg_block, day, body FROM trend_day WHERE day >= %s AND (ours OR %s) ORDER BY day", (since, packed)).fetchall():
+        v, none = (body := _json(raw))["v"], body.get("none", {})
+        known = {k: all(v[s][SERIES.index(k)] is not None for s in STATES) for k in SERIES}
+        per = out.setdefault(day, {})
+        if known["rug"] or known["size"] or known["nc"]:
+            trades.add(SubnetId(n, reg))
+        if SubnetId(n, reg) not in trades or (SubnetId(n, reg), day) in but:
+            continue
+        lack = [name for name, keys in WORDS.items() if not all(known[k] for k in keys)]
+        if any((mark := none.get(s + m)) == OPEN or mark is None and _no_score(dict(zip(SERIES, v[s], strict=True)), keys) for s in STATES for m, keys in GRADED.items()):
+            lack.insert(0, "Score")
+        for name in lack:
+            per[name] = per.get(name, 0) + 1
+    return out
+
+
+def _no_score(x: Mapping[str, float | str | None], keys: Sequence[str]) -> bool:
+    """as the chart has it (trend.js, score): with a check missing there is none, unless another one is at 0"""
+    return any(x[k] is None for k in keys) and not any(isinstance(y := x[k], int | float) and RULES.check_grade(k.removesuffix("180"), y) == 0 for k in keys)
+
+
+def sudden(points: Points, today: date) -> str:
+    """for the owner's daily message: days of the last 30 on which a check is missing for clearly more subnets than on the day before, in words; "" = none. What is still being made is not counted"""
+    waits = {(g.sid, g.day) for g in gaps(points) if g.at is not None}
+    days = without(points, today - timedelta(days=LOOK_DAYS + 1), True, waits)
+    usual, bad = dict[str, int](), dict[str, list[str]]()
+    for i, (day, per) in enumerate(days.items()):
+        for name in ("Score", *WORDS):
+            n = per.get(name, 0)
+            if i and n - usual.get(name, 0) >= MANY:                                    # against the last day that was as usual: three bad days in a row are three
+                bad.setdefault(name, []).append(f"{day} ({n} subnets)")
+            else:
+                usual[name] = n
+    return "; ".join(f"{name} on {_some(per)}" for name, per in bad.items())
 
 
 def _cut(c: Mapping[str, Any]) -> float | str | None:
@@ -353,6 +474,9 @@ class Made:
     lacks: int = 0                               # subnets without a value for yesterday: looked for again
     stored: int = 0                              # days that are new in the table
     faults: dict[int, str] = field(default_factory=dict)        # netuid -> why a day of it could not be made
+    filled: int = 0                              # own days of before that have their Owner cut lock now
+    empty: str = ""                              # the days on which a check has no value, in words
+    sudden: str = ""                             # those on which it is clearly more subnets than before, for the owner
 
 
 class Failed:
@@ -440,10 +564,29 @@ def _fill_day(points: Points, source: PgSource, day: date, done: set[SubnetId], 
 def make(points: Points, source: PgSource, now: datetime, failed: Failed | None = None) -> Made:
     """fills the table and makes the files of all subnets"""
     stored, lacks, faults = fill(points, source, now, failed)
+    filled = fill_gaps(points, source, faults)
     block = points.conn.execute("SELECT max(block) FROM score_read").fetchone()[0]
     at = points.block_time(block) or now
     docs = {s.netuid: d for s in points.current_subnets() if s.netuid and (d := document(s, kept(points, s, now.date() - timedelta(days=KEEP_DAYS)), block, stamp(at))) is not None}
-    return Made(block, stamp(at), docs, lacks, stored, faults)
+    return Made(block, stamp(at), docs, lacks, stored, faults, filled, _lack_words(points, now.date()), sudden(points, now.date()))
+
+
+def _lack_words(points: Points, today: date, then: bool = False) -> str:
+    """"" = every own day of the last 30 has every check. then: and what will become of the Owner cut lock that is missing"""
+    lack, since = dict[str, list[str]](), today - timedelta(days=LOOK_DAYS)
+    for d, per in without(points, since).items():
+        for name, n in per.items():
+            lack.setdefault(name, []).append(f"{d} ({n} subnets)")
+    if not lack:
+        return ""
+    text = "without a value: " + "; ".join(f"{name} on {_some(per)}" for name, per in lack.items())
+    if then and (open_ := [g for g in gaps(points) if g.day >= since]):
+        can = {g.day for g in open_ if g.at is not None}
+        if can:
+            text += f". The service works out Owner cut lock of {', '.join(map(str, sorted(can)))} within about half an hour after its start, where the stored values allow it"
+        if late := sorted({g.day for g in open_} - can):
+            text += f". It is too late for Owner cut lock of {', '.join(map(str, late))}: the chain values of these days are deleted, so they stay empty"
+    return text
 
 
 def words(points: Points, now: datetime) -> str:
@@ -453,7 +596,7 @@ def words(points: Points, now: datetime) -> str:
     while day < now.date():
         (own if ends(points, day)[1] else missing).append(day)
         day += timedelta(days=1)
-    return (f"Trends: packed days {packed[0]} to {packed[-1]}, own days {f'{own[0]} to {own[-1]}' if own else 'none'}, missing: {', '.join(map(str, missing)) or 'none'}"
+    return (f"Trends: packed days {packed[0]} to {packed[-1]}, own days {f'{own[0]} to {own[-1]}' if own else 'none'}, missing: {', '.join(map(str, missing)) or 'none'}" + (f", {w}" if (w := _lack_words(points, now.date(), True)) else "")
             + (". The day before today counts as missing until there is a score of this morning" if missing and missing[-1] == now.date() - timedelta(days=1) and now.hour < UNTIL else ""))
 
 
@@ -479,7 +622,7 @@ def work(settings: Settings, now: float, out: str, bounds: Mapping[str, Sequence
         limits.use(bounds)
         points = Points(EventStore(connect(settings)))
         m = make(points, open_source(points), datetime.fromtimestamp(now, UTC), Failed(Path(out).with_name("failed.json")))
-        doc: dict[str, Any] = {"block": m.block, "time": m.time, "docs": m.docs, "lacks": m.lacks, "stored": m.stored, "faults": m.faults}
+        doc: dict[str, Any] = {"block": m.block, "time": m.time, "docs": m.docs, "lacks": m.lacks, "stored": m.stored, "faults": m.faults, "filled": m.filled, "empty": m.empty, "sudden": m.sudden}
     except Exception as e:                       # noqa: BLE001 - told by the service
         doc = {"error": clean(f"{type(e).__name__}: {e}")[:300]}
     Path(out + ".tmp").write_text(json.dumps(doc, separators=(",", ":")))
@@ -496,6 +639,7 @@ class Trends:
     note: str = "none yet"
     good: float = 0.0
     faults: dict[int, str] = field(default_factory=dict)
+    sudden: str | None = None                    # Made.sudden of the last run; None = none has ended since the start
     _run: tuple[Any, float] | None = None
     _next: float = 0.0
 
@@ -548,9 +692,10 @@ class Trends:
         if "error" in doc:
             self._next, self.note = self.clock() + AGAIN_S, str(doc["error"])
             return None
-        self.faults = {int(n): why for n, why in doc["faults"].items()}
+        self.faults, self.sudden = {int(n): why for n, why in doc["faults"].items()}, doc.get("sudden", "")
         self._again(began, whole=not doc["lacks"] and not self.faults)
-        self.note = f"{doc['stored']} days stored, {len(doc['docs'])} subnets, {self.clock() - began:.0f} s" + (f", {len(self.faults)} with a fault" if self.faults else "")
+        self.note = f"{doc['stored']} days stored, {len(doc['docs'])} subnets, {self.clock() - began:.0f} s" + (f", {len(self.faults)} with a fault" if self.faults else "") \
+            + (f", {doc['filled']} older days got their Owner cut lock" if doc.get("filled") else "") + (f", {doc['empty']}" if doc.get("empty") else "")
         log.info("trends: %s", self.note)
         self.good = self.clock()
         return Made(doc["block"], doc["time"], {int(n): d for n, d in doc["docs"].items()}, doc["lacks"], doc["stored"], self.faults)

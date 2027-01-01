@@ -144,6 +144,8 @@ RULES: dict[str, Rule] = {
     "chain": Rule(DAILY, "nothing stops and nothing changes by itself; it can wait for the morning", "The chain has changed, please open an issue with this line: {text}"),
     "lent": Rule(DAILY, "no market cap on a few subnets; read again every minute", "No market cap, because open longs could not be read: {subnets}", wait=3600),
     "trends": Rule(DAILY, "only the card Alignment trends is older, and a missed day is made later", "The alignment trends are not up to date", wait=3600),
+    "trends:empty": Rule(DAILY, "only the card Alignment trends shows a gap", "The alignment trends have days without values: {text}", wait=3600),
+    "shown": Rule(DAILY, "the score is right, one number beside it is old", "The site shows an older Owner cut lock than the one just worked out: {text}", wait=600),
     "trends:old": Rule(DAILY, "no page asks for these files", "Old copies of the alignment trends could not be deleted", wait=24 * 3600),
     "charts": Rule(DAILY, "only the price charts are older", "The price charts are not up to date", wait=3600),
     "parts:late": Rule(LOUD, "wallet lists of a few subnets are old", "Some subnet pages show older wallet lists: {subnets}", "Their scores and prices are live. The lists say from when they are.",
