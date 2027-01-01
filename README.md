@@ -44,7 +44,7 @@ sold: its sale counts in Owner flow. Alpha sent to a listed exchange counts as s
 
 ## Run it
 
-**State (January 2027):** the scoring code is that of release 0.2.20 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
+**State (January 2027):** the scoring code is that of release 0.2.21 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
 The short test ran through twice, on 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15 ([what came out](INSTALL.md#a-short-test-first)). The
 steps for the whole past ran one by one on 27 December, some of them with helper scripts and parts of them with earlier code
 ([what ran how](INSTALL.md#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet.
@@ -150,7 +150,7 @@ Paths are inside `src/dtao_live/`, except `rules/`.
   - 40 old proxy accounts that an earlier version wrongly counted as owner keys
     ([old_proxies.json](src/dtao_live/old_proxies.json)). This list can only take a link away.
   - The text of the rules speaks of one list (10.9, 10.23), the exchanges. It is frozen; these two lists are what the code has.
-- Three files with facts from the chain come with this repository. The first is `owner_trail.json.xz`. For transfers up to block 9,818,417 it says what the
+- Four files with facts from the chain come with this repository. The first is `owner_trail.json.xz`. For transfers up to block 9,818,417 it says what the
   receiving wallet had mined in the 30 days before and whether it had a UID, so that your installation doesn't have to read all that anew. For
   subnets that changed their owner without a key swap it has what the former owner held and earned, and the 45 wallets linked to him, on 7
   subnets: SN3, 18, 20, 24, 72, 74 and 81. A search from today finds only the wallets of the present owner. The entries name subnet, wallet and
@@ -168,6 +168,9 @@ Paths are inside `src/dtao_live/`, except `rules/`.
 - The third file is `trend_days.json.xz`: the values of the checks of each subnet at the end of each day from 14 August to 28 December 2026,
   as the site worked them out. They fill the card Alignment trends and are in no score. Every later day comes from the scores of your
   installation. `trends = false` in `config/config.toml` switches this off.
+- The fourth file is `old_takes.json.gz`: for days from 30 June to 5 October 2026 on SN4, 8, 23, 34, 51 and 100, how much alpha some wallets of the owner side
+  got as validators, with the wrong amount that versions before 0.2.19 stored and the right one. It sets such days right. A newer installation
+  has the right amounts already.
 - Owner cut lock looks at the window and the 30 days before it, but never further back than 28 May 2026, when locks came to the chain. Alpha
   kept before that is old stock: a lock of it counts in Owner alpha lock, not here.
 - An address that is used again after its coldkey was swapped counts as part of the new key's wallet: for the owner's alpha, for miner pay and

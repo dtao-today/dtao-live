@@ -1,6 +1,6 @@
 """Chain values behind the day parts of the Owner cut lock and Core flow: which storage key at which block, and the reading of them.
 
-A value is named by a label: "INC|64" = Incentive[64], "SH|64|5hk|5ck" = AlphaV2[5hk, 5ck, 64].
+A value is named by a label: "INC|64" = Incentive[64], "SH|64|5hk|5ck" = AlphaV2[5hk, 5ck, 64]. Until block OLD_SHARES a share can still be in the map before it, `Alpha`: then "SH" is that one.
 A label that was not read is NotRead, never 0; None = the key is absent at the block, said by two connections."""
 from __future__ import annotations
 
@@ -31,9 +31,9 @@ KINDS: dict[str, tuple[str, tuple[int, ...], tuple[str, ...]]] = {
     "MS": ("MechanismEmissionSplit", (0,), (T,)), "MC": ("MechanismCountCurrent", (0,), (T,)), "UID": ("Uids", (0, 1), (N, A)), "OH": ("OwnedHotkeys", (0,), (A,)), "STH": ("StakingHotkeys", (0,), (A,)),
     "LOCK": ("Lock", (0, 1, 2), (A, N, A)), "DL": ("DecayingLock", (0, 1), (A, N)), "TAO": ("SubnetTAO", (0,), (N,)), "AIN": ("SubnetAlphaIn", (0,), (N,)),
     "PA": ("SubnetProtocolAlpha", (0,), (N,)), "PF": ("SubnetProtocolFlow", (0,), (N,)), "TIE": ("SubnetTaoInEmission", (0,), (N,)), "EXT": ("SubnetExcessTao", (0,), (N,))}
+OLD_SHARES, OLD_MAP = 9_217_506, "Alpha"        # the last block at which a share was still there: the chain moved them one by one to AlphaV2; no wallet was ever in both
 LOCKS, STAKE = "LOCKS", "SI"                    # not storage keys: every lock of the block; stake rows of one coldkey ("SI|<coldkey>")
 FIRST_LOCK = 8_283_940                           # the block before the first lock of the chain
-OLD_SHARES_TO = 9_217_507                       # from this block on (5 Oct 2026) the chain's older maps of stake shares are empty; before it a part of the shares was in them alone
 AT_ONCE = 48                                    # blocks read together; each finished block is stored by itself
 Plan = Mapping[int, Collection[str]]
 
@@ -56,14 +56,14 @@ def key(label: str) -> str:
 
 
 def old_share_key(label: str) -> str:
-    """where the chain had a stake share (TS, SH) before it moved them one by one to the maps of KINDS"""
-    kind, n, *who = label.split("|")
-    return prefix(SM, "TotalHotkeyShares" if kind == "TS" else "Alpha") + b"".join(_hash(A, bytes.fromhex(ss58_decode(x))) for x in who).hex() + int(n).to_bytes(2, "little").hex()
+    """the same share in the map before AlphaV2"""
+    return prefix(SM, OLD_MAP) + key(label)[len(prefix(SM, KINDS["SH"][0])):]
 
 
-def old_share(raw: bytes | None) -> bytes | None:
-    """a share of the older maps (fixed point, 64 bits behind the point) in the form of the newer ones, {mantissa u128, exponent i64}"""
-    return (int.from_bytes(raw[:16], "little") >> 64).to_bytes(16, "little") + bytes(8) if raw and any(raw) else None
+def as_new_share(raw: bytes | None) -> bytes | None:
+    """a number with 64 bits behind the point as AlphaV2 has it: {mantissa u128, exponent i64}. What is behind the point is less than 1 rao"""
+    whole = int.from_bytes(raw or b"", "little") >> 64
+    return whole.to_bytes(16, "little") + bytes(8) if whole else None
 
 
 def rows_from(start: int) -> int:
@@ -186,9 +186,9 @@ def read_plan(link: Link, plan: Plan, values: Values, hash_of: Callable[[int], s
         keys = {lb: key(lb) for lb in labels if lb != LOCKS}
         got = twice(r, list(dict.fromkeys(keys.values()))) if keys else {}
         out: dict[str, bytes | None] = {lb: got[k] for lb, k in keys.items()}
-        if block < OLD_SHARES_TO and (old := {lb: old_share_key(lb) for lb, v in out.items() if v is None and lb[:3] in ("TS|", "SH|")}):
-            had = twice(r, list(dict.fromkeys(old.values())))
-            out |= {lb: old_share(had[k]) for lb, k in old.items()}
+        if block <= OLD_SHARES and (absent := {lb: old_share_key(lb) for lb, v in out.items() if lb.startswith("SH|") and v is None}):
+            old = twice(r, list(absent.values()))
+            out |= {lb: as_new_share(old[k]) for lb, k in absent.items()}
         if LOCKS in labels:
             out[LOCKS] = json.dumps(read_lock_map(r)).encode()
         return block, out

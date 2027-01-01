@@ -27,7 +27,7 @@ from datetime import time as clock_time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import limits
+from . import limits, old_takes
 from .contracts import final_keys
 from .cut_reads import DAY, G0
 from .held import stamp
@@ -124,10 +124,11 @@ class Day:
     about: bool = False                         # Rug risk is rebuilt from holdings before and after the day
     ours: bool = False                          # made from a score of the service
     block: int | None = None
+    takes: bool = False                         # Owner cut lock was worked out from days whose old validator take is right (retake)
 
     def body(self) -> dict[str, Any]:
         return {"v": {s: [self.values[s].get(k) for k in SERIES] for s in STATES}, "none": {s: x for s in SCORES if (x := self.none.get(s))},
-                "why": {s: [list(c) for c in self.why.get(s, ())] for s in STATES if self.why.get(s)}, **({"about": True} if self.about else {})}
+                "why": {s: [list(c) for c in self.why.get(s, ())] for s in STATES if self.why.get(s)}, **({"about": True} if self.about else {}), **({"takes": 1} if self.takes else {})}
 
     @classmethod
     def of(cls, day: date, body: Mapping[str, Any], ours: bool, block: int | None) -> Day:
@@ -371,11 +372,93 @@ def fill_gaps(points: Points, source: PgSource, faults: dict[int, str]) -> int:
                 if v[s][SERIES.index(k)] is None:
                     v[s][SERIES.index(k)] = new.get(of[s])
         if v != g.body["v"]:
+            right = {"takes": 1} if old_takes.since(points, g.sid) is not None and g.body["v"]["on"][SERIES.index("nc180")] is None else {}            # from days that are right already: retake() leaves it
             none = {k: m for k, m in (g.body.get("none") or {}).items() if m != OPEN or not _only_cut(points, g, k, v)}
             points.conn.execute("UPDATE trend_day SET body = %s WHERE netuid = %s AND reg_block = %s AND day = %s AND ours",
-                                (json.dumps({**g.body, "v": v, "none": none}, separators=(",", ":"), sort_keys=True), g.sid.netuid, g.sid.reg_block, g.day))
+                                (json.dumps({**g.body, "v": v, "none": none, **right}, separators=(",", ":"), sort_keys=True), g.sid.netuid, g.sid.reg_block, g.day))
             n += 1
     return n
+
+
+# ---- own days of subnets whose old validator take was set right since (old_takes.py): Owner cut lock over 180 days
+class Stays(Exception):
+    """a day can never be worked out again: what it needs is not stored any more, or its value is another thing than the one worked out"""
+
+
+def retake(points: Points, source: PgSource) -> tuple[int, list[str]]:
+    """(how many of them have the right value now, those that stay as they were). The chain values of their day points are gone after three nights, but the score block a day is from stays for ever. So the value
+    is worked out twice from that block, with the old and with the right amounts, both at the day point before it, and the stored one moves by the difference. Each day once: body["takes"] = 1, or 0 = it stays.
+    Not before the days of the subnet are right; a value made after the repair is right already"""
+    wants = old_takes.want()
+    ready = {s: at for s, rows in wants.items() if (at := old_takes.since(points, s)) is not None and old_takes.right(points, s, rows)}
+    n, stays = 0, list[str]()
+    for netuid, reg, day, block, raw in points.conn.execute("SELECT netuid, reg_block, day, block, body FROM trend_day WHERE ours AND block IS NOT NULL AND netuid = ANY(%s) ORDER BY day, netuid",
+                                                            (sorted(s.netuid for s in ready),)).fetchall():
+        sid, body = SubnetId(netuid, reg), _json(raw)
+        if sid not in ready or body.get("takes") == 1:
+            continue
+        if body.get("takes") == 0:
+            stays.append(f"SN{netuid} on {day}")
+            continue
+        v, done = {s: list(body["v"][s]) for s in STATES}, 1
+        try:
+            if old_takes.made_with_old(_cut_of(points, sid, block), block, ready[sid]):
+                for s, (was, now) in take_change(source, sid, block, wants[sid]).items():
+                    v[s][SERIES.index("nc180")] = moved(v[s][SERIES.index("nc180")], was, now)
+        except Stays as e:
+            log.warning("trends: the validator take of SN%s on %s stays as it was: %s", netuid, day, e)
+            v, done = body["v"], 0
+            stays.append(f"SN{netuid} on {day}")
+        except Exception as e:  # noqa: BLE001 - perhaps it works the next time; the other days go on
+            log.warning("trends: the validator take of SN%s on %s is for the next run: %s", netuid, day, clean(f"{type(e).__name__}: {e}")[:200])
+            continue
+        points.conn.execute("UPDATE trend_day SET body = %s WHERE netuid = %s AND reg_block = %s AND day = %s AND ours",
+                            (json.dumps({**body, "v": v, "takes": done}, separators=(",", ":"), sort_keys=True), netuid, reg, day))
+        n += v != body["v"]
+    return n, stays
+
+
+def _cut_of(points: Points, sid: SubnetId, block: int) -> Mapping[str, Any]:
+    """Owner cut lock over 180 days of a score, as it is stored"""
+    row = points.conn.execute("SELECT detail FROM score WHERE netuid = %s AND reg_block = %s AND block = %s AND view = 'L180'", (sid.netuid, sid.reg_block, block)).fetchone()
+    return ((_json(row[0]) if row else None) or {}).get("cut") or {}
+
+
+def take_change(source: PgSource, sid: SubnetId, block: int, rows: old_takes.Want) -> dict[str, tuple[float | str | None, float | str | None]]:
+    """state -> Owner cut lock over 180 days at the last day point before a score block: with the amounts of before, and with the right ones. The state of the chain is that of the score block"""
+    from . import cut, former_days
+    from .cut_reads import day_point
+    from .score import sets_of
+    try:
+        there = sid in source.subnets(block)
+    except KeyError:
+        there = False
+    if not there:
+        raise Stays(f"the chain values of block {block} are not stored")
+    b = source.bundle(sid, block, days=True)
+    if not b.day_parts:
+        raise Stays("its days are not stored")
+    b, old = replace(b, block=day_point(block)), old_takes.before(b.day_parts, rows)
+    out = {}
+    for state, view in LONG.items():
+        pair = []
+        for days in ([old.get(d.from_block, d) for d in b.day_parts], b.day_parts):
+            x = replace(b, day_parts=former_days.joined(days, b.changes, source.former_days(sid)))
+            j = cut.judged(x, View(view).tracing, sets_of(x))[View(view).days]               # new sets each time: they keep what was worked out with them
+            pair.append(NOTHING_KEPT if j.nothing_kept else NOTHING_DUE if j.nothing_due else j.value)
+        out[state] = pair[0], pair[1]
+    return out
+
+
+def moved(had: float | str | None, was: float | str | None, now: float | str | None) -> float | str | None:
+    """a stored value after the change from `was` to `now`"""
+    if was == now or had is None:
+        return had
+    if isinstance(had, str) or isinstance(was, str) or isinstance(now, str) or was is None or now is None:
+        if had == was:
+            return now
+        raise Stays(f"the stored value is {had}, worked out again it is {was}")
+    return min(100.0, max(0.0, had + now - was))
 
 
 def _only_cut(points: Points, g: Gap, mark: str, v: Mapping[str, Sequence[Any]]) -> bool:
@@ -477,6 +560,8 @@ class Made:
     filled: int = 0                              # own days of before that have their Owner cut lock now
     empty: str = ""                              # the days on which a check has no value, in words
     sudden: str = ""                             # those on which it is clearly more subnets than before, for the owner
+    retaken: int = 0                             # own days whose Owner cut lock moved with the validator take of old days (old_takes.py)
+    stays: str = ""                              # those that could not be worked out again, in words
 
 
 class Failed:
@@ -548,7 +633,8 @@ def _fill_day(points: Points, source: PgSource, day: date, done: set[SubnetId], 
                     cuts = cut_at(points, source, sid, x.block)
                 except Exception as e:  # noqa: BLE001 - the other values are right without it
                     cuts, faults[sid.netuid] = {}, clean(f"Owner cut lock of {day}: {type(e).__name__}: {e}")[:200]
-            made.append((sid, day_of(day, x, was, trades, lambda ck, m=name: m.get(ck, ck), cuts)))           # type: ignore[misc]
+            d = day_of(day, x, was, trades, lambda ck, m=name: m.get(ck, ck), cuts)                            # type: ignore[misc]
+            made.append((sid, replace(d, takes=cuts is not None and old_takes.since(points, sid) is not None)))
         except Exception as e:  # noqa: BLE001 - one subnet must not take the day of the others
             faults[sid.netuid] = clean(f"{day}: {type(e).__name__}: {e}")[:200]
     bad = len(made) < len(new)
@@ -565,10 +651,11 @@ def make(points: Points, source: PgSource, now: datetime, failed: Failed | None 
     """fills the table and makes the files of all subnets"""
     stored, lacks, faults = fill(points, source, now, failed)
     filled = fill_gaps(points, source, faults)
+    retaken, stays = retake(points, source)
     block = points.conn.execute("SELECT max(block) FROM score_read").fetchone()[0]
     at = points.block_time(block) or now
     docs = {s.netuid: d for s in points.current_subnets() if s.netuid and (d := document(s, kept(points, s, now.date() - timedelta(days=KEEP_DAYS)), block, stamp(at))) is not None}
-    return Made(block, stamp(at), docs, lacks, stored, faults, filled, _lack_words(points, now.date()), sudden(points, now.date()))
+    return Made(block, stamp(at), docs, lacks, stored, faults, filled, _lack_words(points, now.date()), sudden(points, now.date()), retaken, _some(stays))
 
 
 def _lack_words(points: Points, today: date, then: bool = False) -> str:
@@ -622,7 +709,7 @@ def work(settings: Settings, now: float, out: str, bounds: Mapping[str, Sequence
         limits.use(bounds)
         points = Points(EventStore(connect(settings)))
         m = make(points, open_source(points), datetime.fromtimestamp(now, UTC), Failed(Path(out).with_name("failed.json")))
-        doc: dict[str, Any] = {"block": m.block, "time": m.time, "docs": m.docs, "lacks": m.lacks, "stored": m.stored, "faults": m.faults, "filled": m.filled, "empty": m.empty, "sudden": m.sudden}
+        doc: dict[str, Any] = {"block": m.block, "time": m.time, "docs": m.docs, "lacks": m.lacks, "stored": m.stored, "faults": m.faults, "filled": m.filled, "empty": m.empty, "sudden": m.sudden, "retaken": m.retaken, "stays": m.stays}
     except Exception as e:                       # noqa: BLE001 - told by the service
         doc = {"error": clean(f"{type(e).__name__}: {e}")[:300]}
     Path(out + ".tmp").write_text(json.dumps(doc, separators=(",", ":")))
@@ -695,7 +782,7 @@ class Trends:
         self.faults, self.sudden = {int(n): why for n, why in doc["faults"].items()}, doc.get("sudden", "")
         self._again(began, whole=not doc["lacks"] and not self.faults)
         self.note = f"{doc['stored']} days stored, {len(doc['docs'])} subnets, {self.clock() - began:.0f} s" + (f", {len(self.faults)} with a fault" if self.faults else "") \
-            + (f", {doc['filled']} older days got their Owner cut lock" if doc.get("filled") else "") + (f", {doc['empty']}" if doc.get("empty") else "")
+            + (f", {doc['filled']} older days got their Owner cut lock" if doc.get("filled") else "") + (f", {doc['retaken']} with the right validator take" if doc.get("retaken") else "") + (f", with the validator take of before: {doc['stays']}" if doc.get("stays") else "") + (f", {doc['empty']}" if doc.get("empty") else "")
         log.info("trends: %s", self.note)
         self.good = self.clock()
         return Made(doc["block"], doc["time"], {int(n): d for n, d in doc["docs"].items()}, doc["lacks"], doc["stored"], self.faults)

@@ -1,6 +1,6 @@
 # Installing dtao-live
 
-**Not proven yet:** the scoring code is that of release 0.2.20 of the backend of https://dtao.today. The short test ran through twice, on
+**Not proven yet:** the scoring code is that of release 0.2.21 of the backend of https://dtao.today. The short test ran through twice, on
 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15, both times without containers. The steps for the whole past ran one by one, partly with helper scripts
 ([below](#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet, and some times below are
 estimates. Reports are welcome, with the last lines of the log:
@@ -93,7 +93,7 @@ The steps, as you see them:
 | later | the events since the last day | SQD |
 
 At the end you have the page http://127.0.0.1:8080 with all subnets and the wallets behind each number, the JSON files it reads
-(`/live.json`, `/sn/51.json`) and the status of the service (`/status/`). On a server, look at it through
+(`/live.json`, `/sn/51.json`) and the status of the service (`/status/`), with a graph of how old its numbers were, up to 90 days back. On a server, look at it through
 `ssh -L 8080:127.0.0.1:8080 yourserver`.
 
 ## The whole past, so far
@@ -143,10 +143,6 @@ file has some. Differences you can expect:
 - Owner cut lock and Core flow of windows that reach back before 1 January 2027: what miners earned on a day is taken from the chain's payout
   events since release 0.2.19. The site keeps its older days as they were made, from the incentive at one to four points of the day; a new
   installation takes the events for every day that has them. For the days before the first of them it takes the miners' part of the new alpha,
-- Owner cut lock and the Owner cut of SN51, SN100, SN34 and SN23, for days from 30 June to 5 October 2026: a part of the stake shares was
-  then still in an older map of the chain. A new installation reads that map, the site's stored days were made without it. So the validator take is lower here.
-  For the day from block 8,528,609, in alpha, the site and then a new installation: SN51 128.4 and 15.5, SN100 109.4 and 28.8, SN34 21.8 and 14.5, SN23 61.9 and 55.4; the owner's
-  slot of that day is 1,296. From block 9,217,507 on the older map is empty,
 - Core flow of windows that reach back before 14 December 2026: the site read those old days at one to three points, a new
   installation takes the payouts. It matters where a subnet changed its payouts within such a day (SN136 in an earlier test of 20 days:
   12 TAO here, 6 there),

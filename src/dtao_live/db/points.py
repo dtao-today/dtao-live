@@ -14,7 +14,7 @@ from typing import Any
 
 from .. import value_mark
 from ..redact import clean
-from ..cut_reads import DAY, Values, rows_from
+from ..cut_reads import DAY, G0, Values, rows_from
 from ..model import CheckValue, Cls, DayPart, Hour, LockMove, LockPoint, Member, PoolPoint, Result, SubnetId, View, WalletPoint
 from ..owner_links import Seen
 from ..reads import State, Subnet, ss58
@@ -691,6 +691,19 @@ class Points:
 
     def drop_hour_values(self, before: int, since: int = 0) -> None:
         self.conn.execute("DELETE FROM hour_read WHERE block >= %s AND block < %s", (since, before))
+
+    def last_kept_cut(self, sid: SubnetId) -> int | None:
+        """the block of its newest Owner cut lock over 180 days that a score can use, of an hour, a day or an epoch. Subnet by subnet: a stop in the middle of an hour leaves some that have it
+        already and some that do not"""
+        block: int | None = self.conn.execute("SELECT max(block) FROM kept_check WHERE netuid = %s AND reg_block = %s AND name = 'cut' AND view = 'L180'", (sid.netuid, sid.reg_block)).fetchone()[0]
+        epoch = self.epoch_checks(sid, "cut", 2**31 - 1).get(View.L180)
+        return max((x for x in (block, epoch and epoch[0]) if x is not None), default=None)
+
+    def forget_hour_at_day_point(self, sid: SubnetId) -> None:
+        """Owner cut lock over 180 days as the hours had it at a day point, where a later hour has it too: the days were set right since, and the daily check would find another value than it did"""
+        self.conn.execute("DELETE FROM kept_check WHERE netuid = %s AND reg_block = %s AND name = 'cut' AND view IN ('L180', 'K180') AND source = 'hourly' AND mod(block - %s, %s) = 0 AND EXISTS "
+                          "(SELECT 1 FROM kept_check k WHERE k.netuid = kept_check.netuid AND k.reg_block = kept_check.reg_block AND k.name = 'cut' AND k.view = kept_check.view AND k.block > kept_check.block)",
+                          (sid.netuid, sid.reg_block, G0, DAY))
 
     def prune_hours(self, before: int) -> None:
         self.conn.execute("DELETE FROM kept_check WHERE source = 'hourly' AND block < %s", (before,))

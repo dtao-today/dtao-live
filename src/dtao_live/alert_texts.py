@@ -168,6 +168,7 @@ RULES: dict[str, Rule] = {
     "trail:files": Rule(DAILY, "only the tracing page shows older files, it says of which block", "The files of the tracing page are not up to date: {text}", wait=0),
     "trail": Rule(DAILY, "the last score of the subnet stays, with its date; it is asked for again every hour", "No node could answer for a day what Owner flow needs from an old block: {text}", wait=0),
     "old_data": Rule(DAILY, "the site runs with the data of before; only price changes and charts of old days are less exact", "The update could not repair the old data, please forward: {text}", wait=0),
+    "old_takes": Rule(DAILY, "Owner cut and Owner cut lock over 180 days stay as they were there, up to about half a point off", "Old days of some subnets are not as the release expects them, please forward: {text}", wait=0),
     "pools:other": Rule(DAILY, "the first read is kept and used from then on", "A pool was read twice with different values, please forward: {text}", wait=0),
     "sqd": Rule(DAILY, "our own nodes count, nothing on the site waits for it", "SQD has other events than our nodes, please forward: {text}", wait=0),
     "second:node": Rule(DAILY, "the other checks of the audit passed", "No second node has confirmed the stored events for more than a day", wait=0),

@@ -193,19 +193,6 @@ def test_the_epochs_of_a_short_tempo_on_a_day_without_payout_events(monkeypatch)
     assert B.short_epochs(link, a, a + 7200, [7]) == {}
 
 
-def test_a_stake_share_that_was_not_moved_yet_comes_from_the_older_map(monkeypatch):
-    hk, ck = TR.ck(1), TR.ck(2)
-    here, there = Values(), CR.OLD_SHARES_TO
-    new = {CR.key(f"TS|5|{hk}"): (900).to_bytes(16, "little") + bytes(8)}
-    old = {CR.old_share_key(f"SH|5|{hk}|{ck}"): ((70 << 64) + 5).to_bytes(16, "little"), CR.old_share_key(f"TS|5|{hk}"): (1 << 64).to_bytes(16, "little")}
-    monkeypatch.setattr(CR, "twice", lambda _r, keys: {k: (new | old).get(k) for k in keys})
-    monkeypatch.setattr(CR, "hashes", lambda _l, blocks: dict.fromkeys(blocks, "0x1"))
-    link = SimpleNamespace(each=lambda f, xs: [f(None, x) for x in xs])
-    labels = [f"TS|5|{hk}", f"SH|5|{hk}|{ck}", f"SH|5|{ck}|{hk}", "MC|5"]
-    assert CR.read_plan(link, {there - 1: labels, there: labels}, here, lambda _b: None, lambda *_a: None)
-    assert [here.share(there - 1, x) for x in labels[:3]] == [900, 70, 0] and [here.share(there, x) for x in labels[:3]] == [900, 0, 0], "the newer map counts first, and later the older one is not asked"
-
-
 def test_before_the_first_lock_there_is_none():
     empty = lambda x: SimpleNamespace(pin=SimpleNamespace(block=x), keys=lambda *_a: [])  # noqa: E731
     assert CR.read_lock_map(empty(B.LOCKS_SINCE)) == {"locks": {}, "modes": {}, "pledged": {}}

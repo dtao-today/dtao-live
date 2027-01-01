@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import trends as trend_days
-from . import audit, day_rows, disks, first_prices, hung, limits, lock_maps, miner_lists, old_data, owner_positions, owner_trail, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
+from . import audit, day_rows, disks, first_prices, hung, limits, lock_maps, miner_lists, old_data, old_takes, owner_positions, owner_trail, page_parts, paid_miners, past, pool_grid, pool_path, preflight, publish, repair, router_ends, second_mech, slot_change, status_page, uids, watch
 from .held import COLUMN, Shown, odd_states, shown, stamp
 from .alert_texts import GOOD, NAME, Tag
 from .alerts import Alerts, InTable, Telegram, Teller, ping
@@ -49,6 +49,7 @@ from .db.points import CLEAN_LIMIT_S, Points
 from .db.store import Block, EventStore
 from .events_check import DIFFERS, SqdOnce
 from .follower import UNREAD, Follower, ProcessFetch, ThreadFetch, repair_range
+from .lag import Lag
 from .latency import Latency
 from .ledger_feed import LedgerFeed
 from .ledger_reads import LedgerReads
@@ -189,6 +190,7 @@ class Service:
     shown: Shown | None = None                              # what the public file shows, with the scores that are held
     prices: PriceStep | None = None                         # prices.json every minute, in a thread of its own
     latency: Latency = field(default_factory=Latency)       # from the chain to the site
+    lag: Lag | None = None                                  # how old what is online was, hour by hour, for the graph of the status page
     online: int | None = None                                # block of the last live.json we sent
     begun_at: int | None = None                              # block of the first one of this process: what happened before it had to wait for the start
     started_at: float = 0.0
@@ -990,6 +992,8 @@ class Service:
         self.tell_broken()
         self.part("messages", self.alerts.tick)
         self.told_at = self.clock()
+        if not self.full:
+            self.part("age of what is online", lambda: self.lag and self.lag.step(self.points.conn, self.publisher.sink.mode))
         self.part("status page", lambda: status_page.write(self))
 
     def repair_one(self) -> None:
@@ -1356,6 +1360,7 @@ def build(s: Settings, run: bool = False) -> Service:
         log.info("the kind of a lock after a key swap is set right on %s", ", ".join(done))
     if run and (n := svc.at_start("first days of the release", lambda: day_rows.bring(points, since=trend_days.reach(points)))):                # before all that puts something into stored days. bootstrap.py works all of its days out itself
         log.info("%s days before the first stored ones came with the release", n)
+    svc.at_start("old validator take", lambda: old_takes.step(points, alerts))                                     # behind the days of the release: they have the old amounts
     if n := svc.at_start("stake of the routers", lambda: router_ends.bring(points)):
         log.info("%s days have the stake of their routers now", n)
     if n := svc.at_start("pools of the score blocks", lambda: points.fill_grid()):
@@ -1414,7 +1419,7 @@ def build(s: Settings, run: bool = False) -> Service:
     if svc.sets is not None:
         svc.prices.record = svc.sets.stored()
     svc.sqd = SqdOnce(source, s.sqd_url) if s.sqd_url else None
-    svc.sizes = Sizes(s.data_dir)
+    svc.sizes, svc.lag = Sizes(s.data_dir), Lag(svc.clock)
     if run:
         prices, sets = svc.prices, svc.sets
         svc.guard = hung.Guard(s.data_dir, store.conn.cancel, {"prices.json": lambda: prices.round_at, "the sets of files": lambda: sets.round_at if sets is not None else None})

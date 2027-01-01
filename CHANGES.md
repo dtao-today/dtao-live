@@ -1,6 +1,6 @@
 # Differences from the backend of dtao.today
 
-The backend of the site, release 0.2.20, has the same code for rules, scores, chain reads, events and the service as this repository,
+The backend of the site, release 0.2.21, has the same code for rules, scores, chain reads, events and the service as this repository,
 together with the parts that belong to the site alone. The differences:
 
 - **Installation:** `bootstrap.py` makes the whole past from public sources, and `docker/` runs everything in containers. The
@@ -9,10 +9,24 @@ together with the parts that belong to the site alone. The differences:
   (`past.py`, `docker/dtao.sh start --short`).
 - **The step "days" of `bootstrap.py` works out 210 days,** because Owner cut lock looks 30 days further back since rules 8.1. The site took the days it lacked from a
   file. This repository has the file too (`day_rows.json.xz`), for installations from before; while a new past is made it isn't used.
-  For the oldest of these days the program has three more things to do. It works out what miners earned from the new alpha and the weights, where the chain has no payout event yet, and
-  the epochs of a subnet with a short tempo (SN1) from the chain's count (`bootstrap.py`: `OldEvents`, `short_epochs`). It reads a stake share that the chain hadn't moved yet from the older map (`cut_reads.py`).
+  For the oldest of these days the program has two more things to do. It works out what miners earned from the new alpha and the weights, where the chain has no payout event yet, and
+  the epochs of a subnet with a short tempo (SN1) from the chain's count (`bootstrap.py`: `OldEvents`, `short_epochs`).
 - **Removed:** unused code for manual decisions, since all links come from the rules. Also the page builder and the design of the
   site, and the installer of its host.
+
+## Release 0.2.21, January 2027
+
+The rules, the limits and the settings stay those of 0.2.20.
+
+- **Validator take of old days** (`cut_reads.py`, `old_takes.py`). Until block 9,217,506 (5 October 2026) the stake share of some wallets was still in an older map of the chain. Both maps are read now. In this
+  repository that was so since 0.2.19; the site's days from 30 June to 5 October on SN4, 8, 23, 34, 51 and 100 had taken such a share as 0. The release has the right amounts (`old_takes.json.gz`), compares each with what is stored and
+  sets it right at the start. Owner cut and Owner cut lock over 180 days with Tracing on change by it, on SN34 by about half a point, on the others by less. On the site no score changed.
+  An installation made with 0.2.19 or later has the right amounts already. When a stored amount is neither the wrong nor the right one, the subnet stays as it is, and the log names it.
+- **The past days of the trends are exact now** (`trend_days.json.xz`). Some holdings had been worked out back from later days; now they are read from the chain at each day. Rug risk and Owner alpha lock move on most subnets,
+  mostly a little. The score of a past day moves by more than 1 point on SN31, 49, 61, 73, 90, 96, 106 and 110, between 25 August and 21 November 2026. Today's scores don't change by it.
+- **How old the numbers were:** a graph on the status page, up to 90 days back (`lag.py`), for prices and scores, with the median and the longest age in each step of 6 hours. It is worked out from the log of the files the
+  service wrote, once an hour, and begins where that log begins. An hour that isn't known is a gap.
+- **An installation from before:** `git pull`, then `docker/dtao.sh start`. There is one new small table, and the scores don't wait. From a version before 0.2.20 the steps of 0.2.19 below apply too.
 
 ## Release 0.2.20, January 2027
 

@@ -79,7 +79,7 @@ def collect(svc: Service) -> dict[str, Any]:
         "not_read": [[n, ck, sign, since, "does not count" if off else "its score waits"] for n, ck, sign, since, off in svc.points.unread_rows(UNREAD_MAX)]
                     + [[n, ck, "link", "", f"stays as it is: {why}"] for n, per in sorted(svc.cycle.open_links.items()) for ck, why in sorted(per.items())]
                     + [[n, ck, "link", "", f"stays as it is: {why}"] for n, ck, why in svc.cycle.old.words()],
-        "seconds_from_the_chain_to_the_site": svc.latency.words(now),
+        "seconds_from_the_chain_to_the_site": svc.latency.words(now), "age_of_what_was_online_24_hours": svc.lag.last_day if svc.lag else {},
         "owner_positions": svc.positions.note if svc.positions else "off",
         "messages": "delivered" if not svc.alerts.deaf_for() else f"Telegram takes no message since {svc.alerts.deaf_for() / 60:.0f} minutes", "open_alerts": {k: x.text for k, x in svc.alerts.open().items()},
         "subnets": {str(x.netuid): {"status": states[x].status, "reason": states[x].reason, "attempts": states[x].attempts} if x in states
@@ -96,7 +96,7 @@ def links(points: Any, cursor: int) -> list[list[Any]]:
     return [[*r, what] for what, rows in (("controlled now", new), ("no longer", ended)) for r in rows]
 
 
-def render(d: dict[str, Any]) -> str:
+def render(d: dict[str, Any], graph: str = "") -> str:
     def cell(v: Any) -> str:
         return html.escape(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
 
@@ -104,7 +104,7 @@ def render(d: dict[str, Any]) -> str:
         return "<table>" + "".join("<tr>" + "".join(f"<td>{cell(c)}</td>" for c in r) + "</tr>" for r in rows) + "</table>"
     bad = [(f"SN{n}", x["status"], f"{x.get('attempts')} attempts", x["reason"]) for n, x in d["subnets"].items() if x["status"] != "ok"]
     head = [(k.replace("_", " "), d[k]) for k in (*(("short_test",) if "short_test" in d else ()), "time", "block", "head", "behind_blocks", "score_block", "node", "nodes", "publishing", "holds", "last_settled_score_shown", "daily_checks", "seconds_from_the_chain_to_the_site", "messages", "last_audit", "events_second_node", "events_SQD", "oldest_wallet_search_min", "all_hotkeys", "database_tables", "disk_free_gb", "backup_age_h")]
-    parts = [("Service", table(head)), ("Open problems", table(sorted(d["open_alerts"].items())) if d["open_alerts"] else "none"),
+    parts = [("Service", table(head)), *([("Age of the prices and scores online", graph)] if graph else []), ("Open problems", table(sorted(d["open_alerts"].items())) if d["open_alerts"] else "none"),
              ("Links of the last 7 days", table([(f"SN{n}", *r) for n, *r in d["links"]]) if d["links"] else "none"),
              ("Wallets that could not be read", table([(f"SN{n}", *r) for n, *r in d["not_read"]]) if d["not_read"] else "none"),
              (f"Subnets: {len(d['subnets']) - len(bad)} of {len(d['subnets'])} ok", table(bad) if bad else "all ok"),
@@ -116,7 +116,7 @@ def render(d: dict[str, Any]) -> str:
 
 def write(svc: Service) -> None:
     d = clean_doc(json.loads(json.dumps(collect(svc))))
-    for name, text in (("status.json", json.dumps(d, indent=1)), ("status.html", render(d))):
+    for name, text in (("status.json", json.dumps(d, indent=1)), ("status.html", render(d, svc.lag.graph if svc.lag else ""))):
         target = Path(svc.settings.status_dir) / name
         tmp = target.with_name(name + ".tmp")
         tmp.write_text(text)
