@@ -802,10 +802,10 @@ def test_every_connection_plans_each_query_for_its_own_values():
 
 
 def test_nobody_else_opens_a_connection():
-    """only service.connect(): the setting above would be missing elsewhere. The loader and the migrations ask none of these queries"""
+    """only service.connect(): the setting above would be missing elsewhere. The loader and the migrations ask none of these queries, the program of the big moves sets it itself"""
     root = Path(SV.__file__).parent
     found = sorted(p.relative_to(root).as_posix() for p in root.rglob("*.py") if "psycopg.connect(" in p.read_text() and "/tests/" not in str(p))
-    assert found == ["bootstrap.py", "db/load_archive.py", "db/migrate.py", "service.py"]
+    assert found == ["big_moves.py", "bootstrap.py", "db/load_archive.py", "db/migrate.py", "service.py"]
 
 
 # ---- the miner deposits

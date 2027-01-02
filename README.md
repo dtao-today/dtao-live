@@ -44,7 +44,7 @@ sold: its sale counts in Owner flow. Alpha sent to a listed exchange counts as s
 
 ## Run it
 
-**State (January 2027):** the scoring code is that of release 0.2.21 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
+**State (January 2027):** the scoring code is that of release 0.2.22 of the backend of dtao.today ([CHANGES.md](CHANGES.md)).
 The short test ran through twice, on 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15 ([what came out](INSTALL.md#a-short-test-first)). The
 steps for the whole past ran one by one on 27 December, some of them with helper scripts and parts of them with earlier code
 ([what ran how](INSTALL.md#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet.
@@ -113,6 +113,7 @@ Paths are inside `src/dtao_live/`, except `rules/`.
 | Signs that the owner controls a wallet (10.22) | `signs.py`: `repeat_transfers`, `first_tao`, `payment_router`; together: `detect_signs.py`: `controlled`, `routers_of` |
 | When a wallet belongs to another owner (10.22) | `detect_signs.py`: `shared` |
 | Who got the owner's alpha (10.3, 10.9) | `ledger.py`: `Ledger.accounts`, `Ledger.trail` (one `Hop` for each transfer), `way_to`; as a file: `trail_file.py` |
+| Large trades and locks of the owner side in the last 9 days, as one file (not part of a score) | `big_moves.py`; the checks as they would be without such a move: `move_effect.py` |
 | One value a day of each check, for the card Alignment trends of the site | `trends.py` |
 | What happens when an input can't be read (10.24) | `score.py`: `Missing`; `held.py` |
 | From events to purchases, sales and transfers | `db/codec.py`, `events.py` |

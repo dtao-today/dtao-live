@@ -1,6 +1,6 @@
 # Installing dtao-live
 
-**Not proven yet:** the scoring code is that of release 0.2.21 of the backend of https://dtao.today. The short test ran through twice, on
+**Not proven yet:** the scoring code is that of release 0.2.22 of the backend of https://dtao.today. The short test ran through twice, on
 26 December 2026 with the code of 0.2.13 and on 28 December with that of 0.2.15, both times without containers. The steps for the whole past ran one by one, partly with helper scripts
 ([below](#the-whole-past-so-far)). In one go, with this version, or in containers nothing has been run yet, and some times below are
 estimates. Reports are welcome, with the last lines of the log:
@@ -217,6 +217,13 @@ And run it:
 
 For the short test write `bootstrap run --short 14` in place of `bootstrap run`; the other lines stay as they are. `bootstrap plan --short 14`
 shows before that what it needs. When `once` ends with code 1, an answer didn't come: type it again, it goes on from there.
+
+**The large moves of the owner sides as one file,** when you want them: type this whenever you need a new one.
+
+    .venv/bin/python -m dtao_live.big_moves "dbname=dtao user=dtao_read host=/big/dtao/run port=5434" moves.json
+
+It reads the database and changes nothing in it. What stands in the file is at the top of `src/dtao_live/big_moves.py`. With a file that is less than 40 minutes old
+it says "next time" while the service works on an hour or a day, and leaves the file as it is: then type it again a little later.
 
 ## Settings
 

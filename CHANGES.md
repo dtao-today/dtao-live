@@ -1,6 +1,6 @@
 # Differences from the backend of dtao.today
 
-The backend of the site, release 0.2.21, has the same code for rules, scores, chain reads, events and the service as this repository,
+The backend of the site, release 0.2.22, has the same code for rules, scores, chain reads, events and the service as this repository,
 together with the parts that belong to the site alone. The differences:
 
 - **Installation:** `bootstrap.py` makes the whole past from public sources, and `docker/` runs everything in containers. The
@@ -11,8 +11,19 @@ together with the parts that belong to the site alone. The differences:
   file. This repository has the file too (`day_rows.json.xz`), for installations from before; while a new past is made it isn't used.
   For the oldest of these days the program has two more things to do. It works out what miners earned from the new alpha and the weights, where the chain has no payout event yet, and
   the epochs of a subnet with a short tempo (SN1) from the chain's count (`bootstrap.py`: `OldEvents`, `short_epochs`).
+- **Left out of 0.2.22:** the unit that starts the file of the large moves every 10 minutes on the host of the site, and a check of that host in `watch.py`. Neither touches a score.
 - **Removed:** unused code for manual decisions, since all links come from the rules. Also the page builder and the design of the
   site, and the installer of its host.
+
+## Release 0.2.22, January 2027
+
+No score changes. The rules stay 8.1, and the limits, the settings and the tables of the database stay those of 0.2.21.
+
+- **New: a small file with the large moves of the owners** (`big_moves.py`). For each subnet it lists what the owner side bought, sold, locked, unlocked and sent to an exchange in the last 9 days, if that was
+  large enough. Beside the moves stand the scores before each of them and now, and what the checks would be without it (`move_effect.py`).
+- **It only reads.** The program takes everything from your database, changes nothing in it and asks no node. No score needs the file.
+- **Nothing starts it by itself.** You make the file when you want it (INSTALL.md, "Without containers"). In containers this hasn't been tried.
+- **An installation from before:** `git pull`, then `docker/dtao.sh start`. From 0.2.21 there is no new table, and the scores don't wait. From an older version the steps of the releases below apply too.
 
 ## Release 0.2.21, January 2027
 
